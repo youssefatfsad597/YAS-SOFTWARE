@@ -99,6 +99,18 @@ class AtCommandTransport(private val context: Context) : Closeable {
         // resort, but still far short of the old 8s.
         const val POWRESET_DETACH_WAIT_MS = 2000L
         private const val READ_BUF = 256
+
+        // Remembers which USB interface answered AT commands last time, per physical device,
+        // so a repeat "Read Info" / CSC / serial call doesn't re-probe every candidate
+        // interface from scratch. Probing a wrong interface still only costs the "quick" ~0.3s
+        // (see [exchange]), but most phones expose 2-4 candidates, so skipping straight to the
+        // one that is known to work turns a cold multi-probe into a single exchange on repeat
+        // calls. Keyed by vendor/product/device-path since UsbDevice itself isn't stable across
+        // re-enumeration; a stale entry (device re-enumerated with different interface numbers,
+        // or a different phone plugged in) is harmless -- it is just tried first and falls back
+        // to the normal full scan like any other candidate if it turns out not to answer.
+        private val lastGoodInterfaceId = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        private fun deviceKey(device: UsbDevice) = "${device.vendorId}:${device.productId}:${device.deviceName}"
     }
 
     /** Optional progress callback (0f..1f) so callers can show a loading bar instead of raw command logs. */
@@ -143,9 +155,12 @@ class AtCommandTransport(private val context: Context) : Closeable {
         }
     }
 
-    /** Candidate interfaces: CDC-ACM / CDC-DATA / vendor-specific, each with a bulk IN+OUT pair. */
-    private fun candidateInterfaces(device: UsbDevice): List<UsbInterface> =
-        (0 until device.interfaceCount).map { device.getInterface(it) }.filter { intf ->
+    /** Candidate interfaces: CDC-ACM / CDC-DATA / vendor-specific, each with a bulk IN+OUT pair.
+     *  The interface that answered last time (if any) is moved to the front -- see
+     *  [lastGoodInterfaceId] -- so repeat calls try the known-good port first instead of
+     *  re-probing every candidate from scratch. */
+    private fun candidateInterfaces(device: UsbDevice): List<UsbInterface> {
+        val all = (0 until device.interfaceCount).map { device.getInterface(it) }.filter { intf ->
             val looksSerial = intf.interfaceClass == UsbConstants.USB_CLASS_COMM ||
                 intf.interfaceClass == UsbConstants.USB_CLASS_CDC_DATA ||
                 intf.interfaceClass == UsbConstants.USB_CLASS_VENDOR_SPEC
@@ -160,6 +175,15 @@ class AtCommandTransport(private val context: Context) : Closeable {
                 (intf.interfaceClass == UsbConstants.USB_CLASS_VENDOR_SPEC && intf.interfaceSubclass == 0xFF)
             looksSerial && hasBulkPair && !isAdb && !isMtp
         }
+        val cachedId = lastGoodInterfaceId[deviceKey(device)] ?: return all
+        return all.sortedByDescending { it.id == cachedId }
+    }
+
+    /** Call after a candidate interface answers successfully, so the next call on this
+     *  physical device tries it first (see [lastGoodInterfaceId]). */
+    private fun rememberGoodInterface(device: UsbDevice, intf: UsbInterface) {
+        lastGoodInterfaceId[deviceKey(device)] = intf.id
+    }
 
     private fun bulkIn(intf: UsbInterface) =
         (0 until intf.endpointCount).map { intf.getEndpoint(it) }
@@ -263,6 +287,7 @@ class AtCommandTransport(private val context: Context) : Closeable {
                         val reply = exchange(conn, epIn, epOut, cmd)
                         if (reply.isNotBlank() && !isRejected(reply)) result[cmd] = reply
                     }
+                    if (result.isNotEmpty()) rememberGoodInterface(device, intf)
                 } finally {
                     runCatching { conn.releaseInterface(intf) }
                 }
@@ -289,7 +314,7 @@ class AtCommandTransport(private val context: Context) : Closeable {
                     val epIn = runCatching { bulkIn(intf) }.getOrNull() ?: continue
                     val epOut = runCatching { bulkOut(intf) }.getOrNull() ?: continue
                     val reply = exchange(conn, epIn, epOut, cmd)
-                    if (reply.isNotBlank()) return reply
+                    if (reply.isNotBlank()) { rememberGoodInterface(device, intf); return reply }
                 } finally {
                     runCatching { conn.releaseInterface(intf) }
                 }
@@ -467,6 +492,7 @@ class AtCommandTransport(private val context: Context) : Closeable {
                         if (bad) allOk = false
                         if (i < commands.size - 1) kotlinx.coroutines.delay(delayMs)
                     }
+                    rememberGoodInterface(device, intf)
                     return allOk
                 } finally {
                     runCatching { conn.releaseInterface(intf) }
@@ -660,6 +686,7 @@ class AtCommandTransport(private val context: Context) : Closeable {
                         if (isRejected(reply)) allOk = false
                         if (i < commands.size - 1) kotlinx.coroutines.delay(delayMs)
                     }
+                    rememberGoodInterface(device, intf)
                     return allOk
                 } finally {
                     runCatching { conn.releaseInterface(intf) }
