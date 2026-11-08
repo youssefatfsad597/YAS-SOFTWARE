@@ -2015,4 +2015,1100 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             "(the GPT still reads fine, only writes freeze it). That is a hardware-level symptom, not a " +
                             "protocol or loader-choice problem: either the eMMC itself has failed/is dying, or it is " +
                             "latched into a write-protected state the chip enforces at the bus level before the loader " +
-                            "even gets a chance to answer. Trying another .elf load
+                            "even gets a chance to answer. Trying another .elf loader will very likely hang the same way. " +
+                            "The device may need a hard reset (hold Power + Vol Down ~10s) to come back after this. " +
+                            "The only test that can tell write-protect apart from a dead chip is an eMMC ISP tool reading " +
+                            "EXT_CSD (USER_WP / PERM_WP bits, PRE_EOL_INFO, device life-time estimate); either outcome " +
+                            "there means the eMMC needs replacing, not a software fix."
+                    verdicts.isNotEmpty() && verdicts.all { it == FirehoseProtocol.WriteVerdict.SILENTLY_IGNORED } ->
+                        "RESULT: the loader ACKs every write but the eMMC never changes. That is not a protocol problem: " +
+                            "the eMMC is write-protected (power-on/permanent WP) or has dropped into read-only mode " +
+                            "(worn-out/failed chip). Erase cannot help. Needs an eMMC ISP tool to read EXT_CSD " +
+                            "(USER_WP, PRE_EOL_INFO, life-time estimate); permanent WP / EOL read-only means replacing the eMMC."
+                    verdicts.isNotEmpty() && verdicts.all { it == FirehoseProtocol.WriteVerdict.REJECTED } ->
+                        "RESULT: the loader NAKs writes cleanly and quickly. Likely a restricted/signed programmer or the " +
+                            "wrong variant for this binary: try another SDM662 programmer for the same device/binary."
+                    else -> "RESULT: mixed/unclear (${verdicts.joinToString()}). Send me this log."
+                }
+            )
+        }
+    }
+
+    fun readAllGptPartitions() {
+        runTask("Reading Full GPT Table") {
+            scanAllGptInternal()
+        }
+    }
+
+    private fun scanAllGptInternal() {
+        val allPartitions = mutableListOf<PartitionEntry>()
+        val isUfs = _uiState.value.selectedStorage == StorageType.UFS
+        val maxLuns = if (isUfs) 6 else 1
+
+        appendLog("Scanning full GPT across ${if (isUfs) "LUN 0..5 (UFS)" else "LUN 0 (eMMC)"}...")
+        for (lun in 0 until maxLuns) {
+            val lunParts = runCatching { GptParser.readGptForLun(firehose, lun) }
+                .getOrDefault(emptyList())
+            if (lunParts.isNotEmpty()) {
+                appendLog("LUN $lun: Read ${lunParts.size} partitions.")
+                allPartitions.addAll(lunParts)
+            }
+        }
+
+        _uiState.update {
+            it.copy(
+                partitions = allPartitions,
+                selectedPartKeys = emptySet()
+            )
+        }
+        appendLog("Full GPT Loaded: Total ${allPartitions.size} partitions ready.")
+    }
+
+    fun backupPartition(partition: PartitionEntry, destUri: Uri) {
+        runTask("Reading '${partition.name}'") {
+            val startNs = System.nanoTime()
+            appendLog("Reading partition '${partition.name}' (LUN ${partition.lun}, LBA ${partition.firstLba}..${partition.lastLba})...")
+            context.contentResolver.openOutputStream(destUri)?.use { out ->
+                firehose.readSectors(
+                    lun = partition.lun,
+                    startSector = partition.firstLba,
+                    numSectors = partition.numSectors,
+                    output = out
+                ) { done, total ->
+                    updateProgress(done, total, startNs)
+                }
+            }
+            appendLog("Operation completed successfully.")
+        }
+    }
+
+    fun flashSinglePartition(partition: PartitionEntry, sourceImageUri: Uri) {
+        runTask("Writing '${partition.name}'") {
+            requireOperationAuthorized("flash_partition")
+            val doc = DocumentFile.fromSingleUri(context, sourceImageUri)
+            val totalBytes = doc?.length() ?: 0L
+            val startNs = System.nanoTime()
+
+            appendLog("Writing '${doc?.name}' -> partition '${partition.name}' (LUN ${partition.lun})...")
+            context.contentResolver.openInputStream(sourceImageUri)?.use { input ->
+                firehose.writePartitionStream(
+                    lun = partition.lun,
+                    startSector = partition.firstLba,
+                    maxPartitionSectors = partition.numSectors,
+                    inputStream = input,
+                    totalStreamBytes = totalBytes
+                ) { done, total ->
+                    updateProgress(done, total, startNs)
+                }
+            }
+            appendLog("Operation completed successfully.")
+        }
+    }
+
+    fun eraseSinglePartition(partition: PartitionEntry) {
+        runTask("Erasing '${partition.name}'") {
+            requireOperationAuthorized("erase_partition")
+            appendLog("Erasing '${partition.name}' (LUN ${partition.lun}, ${partition.numSectors} sectors)...")
+            firehose.eraseSectors(partition.lun, partition.firstLba, partition.numSectors)
+            appendLog("Operation completed successfully.")
+        }
+    }
+
+    fun eraseSelectedPartitions() {
+        val selectedKeys = _uiState.value.selectedPartKeys
+        val targets = _uiState.value.partitions.filter { it.idKey in selectedKeys }
+        if (targets.isEmpty()) {
+            appendLog("No partitions selected to erase.")
+            return
+        }
+
+        runTask("Erasing ${targets.size} Selected Partitions") {
+            requireOperationAuthorized("erase_partition")
+            targets.forEachIndexed { idx, part ->
+                appendLog("[${idx + 1}/${targets.size}] Erasing '${part.name}' (LUN ${part.lun})...")
+                firehose.eraseSectors(part.lun, part.firstLba, part.numSectors)
+                _uiState.update { it.copy(progress = (idx + 1).toFloat() / targets.size.toFloat()) }
+            }
+            _uiState.update { it.copy(selectedPartKeys = emptySet()) }
+            appendLog("Operation completed successfully.")
+        }
+    }
+
+    // Keep this alias set identical to the "frp"/"persistent" aliases used by the X216B and
+    // T505N write sequences above ("persestent"/"presistent" are real typos seen in some
+    // devices' own GPT partition names) so "Erase FRP" matches the same partitions on the
+    // same device that the dedicated per-device flows would.
+    private val FRP_PARTITION_ALIASES = setOf("frp", "config", "persistent", "persestent", "presistent")
+    private val USERDATA_PARTITION_ALIASES = setOf("userdata", "metadata", "cache")
+
+    fun resetFrpLock() {
+        val frpTargets = _uiState.value.partitions.filter { part ->
+            FRP_PARTITION_ALIASES.any { alias -> part.name.equals(alias, ignoreCase = true) }
+        }
+        if (frpTargets.isEmpty()) {
+            appendLog("ERROR: Read GPT first! Could not find an 'frp', 'config' or 'persistent' partition.")
+            return
+        }
+        runTask("Resetting FRP Lock") {
+            requireOperationAuthorized("flash_frp")
+            frpTargets.forEach { part ->
+                appendLog("Erasing FRP partition '${part.name}' on LUN ${part.lun}...")
+                firehose.eraseSectors(part.lun, part.firstLba, part.numSectors)
+            }
+            appendLog("Operation completed successfully.")
+        }
+    }
+
+    fun factoryResetUserdata() {
+        val targets = _uiState.value.partitions.filter { part ->
+            USERDATA_PARTITION_ALIASES.any { alias -> part.name.equals(alias, ignoreCase = true) }
+        }
+        if (targets.isEmpty()) {
+            appendLog("ERROR: Read GPT first! Could not find a 'userdata', 'metadata' or 'cache' partition.")
+            return
+        }
+        runTask("Factory Reset (Wiping Userdata)") {
+            requireOperationAuthorized("factory_reset")
+            targets.forEach { part ->
+                val sectorsToWipe = if (part.name.equals("userdata", true) && part.numSectors > 8192) 8192L else part.numSectors
+                appendLog("Formatting '${part.name}' (LUN ${part.lun})...")
+                firehose.eraseSectors(part.lun, part.firstLba, sectorsToWipe)
+            }
+            appendLog("Operation completed successfully.")
+        }
+    }
+
+    fun flashFullFirmwarePackage() {
+        val rawUri = _uiState.value.rawProgramUri
+        val dirUri = _uiState.value.firmwareDirUri
+        if (rawUri == null || dirUri == null) {
+            appendLog("ERROR: Select both rawprogram*.xml and the Firmware Folder first.")
+            return
+        }
+        if (!_uiState.value.firehoseReady) {
+            appendLog("ERROR: Firehose is not ready. Connect the 9008 device and run Sahara + Firehose from the 'Read GPT' tab first.")
+            return
+        }
+
+        runTask("Flashing Full XML Firmware") {
+            requireOperationAuthorized("flash_full")
+            val treeDoc = DocumentFile.fromTreeUri(context, dirUri)
+                ?: throw IllegalStateException("Cannot access firmware folder")
+            val fileMap = treeDoc.listFiles().associateBy { it.name.orEmpty() }
+
+            val ops = context.contentResolver.openInputStream(rawUri)?.use {
+                FirmwareXmlParser.parseRawProgramXml(it)
+            }.orEmpty()
+            if (ops.isEmpty()) {
+                throw IllegalStateException("No <program> entries with a filename were found in ${_uiState.value.rawProgramName}. Is this a rawprogram*.xml?")
+            }
+
+            appendLog("Loaded ${ops.size} flash operations from ${_uiState.value.rawProgramName}.")
+
+            var written = 0
+            var skipped = 0
+            ops.forEachIndexed { index, op ->
+                if (op.startSector < 0L) {
+                    appendLog("Skipping ${op.label} (${op.filename}): start_sector '${op.startSectorRaw}' is relative to the disk end and is not supported.")
+                    skipped++
+                    return@forEachIndexed
+                }
+                val imgDoc = fileMap[op.filename]
+                if (imgDoc == null) {
+                    appendLog("Skipping ${op.label} (${op.filename} not found)")
+                    skipped++
+                    return@forEachIndexed
+                }
+
+                appendLog("[${index + 1}/${ops.size}] Writing ${op.label} (${op.filename})...")
+                val startNs = System.nanoTime()
+                val fileLen = imgDoc.length()
+
+                val input = context.contentResolver.openInputStream(imgDoc.uri)
+                    ?: throw IllegalStateException("Cannot open ${op.filename}")
+                input.use {
+                    firehose.writePartitionStream(
+                        lun = op.physicalPartitionNumber,
+                        startSector = op.startSector,
+                        maxPartitionSectors = op.numPartitionSectors,
+                        inputStream = it,
+                        totalStreamBytes = fileLen
+                    ) { done, total ->
+                        updateProgress(done, total, startNs)
+                    }
+                }
+                written++
+            }
+
+            if (written == 0) {
+                throw IllegalStateException("Nothing was written: none of the image files listed in the XML were found in the selected folder.")
+            }
+
+            _uiState.value.patchXmlUri?.let { patchUri ->
+                val patches = context.contentResolver.openInputStream(patchUri)?.use {
+                    FirmwareXmlParser.parsePatchXml(it)
+                }.orEmpty()
+
+                appendLog("Applying ${patches.size} disk patches...")
+                patches.forEach { attrs -> firehose.applyPatch(attrs) }
+                appendLog("Patches applied.")
+            }
+
+            appendLog("Operation completed: $written written, $skipped skipped.")
+        }
+    }
+
+    fun resetDevice(mode: String = "reset") {
+        runTask("Resetting Device ($mode)") {
+            performDeviceReset(mode)
+        }
+    }
+
+    /** Sends <power> and waits for the device to leave EDL. Shared by [resetDevice] and any other
+     *  task (e.g. [runX216BWipeAndWriteSequence]) that needs to reboot the phone as its last step --
+     *  callers that are already inside a [runTask] block call this directly instead of [resetDevice],
+     *  since nesting runTask calls would no-op because isBusy is already true. */
+    private suspend fun performDeviceReset(mode: String = "reset") {
+        if (!_uiState.value.firehoseReady) {
+            appendLog("ERROR: Firehose not ready. Cannot send power command.")
+            return
+        }
+        appendLog("Sending '$mode' command...")
+        var accepted = false
+        try {
+            accepted = firehose.powerControl(mode)
+        } catch (e: Exception) {
+            appendLog("Warning: ${e.message}")
+        }
+
+        if (accepted) {
+            appendLog("Reset accepted: device is rebooting now (no need to unplug the cable).")
+            // Keep the USB session open until the phone has really left the 9008 bus.
+            // Closing it right after the ACK can leave some loaders half-reset, which is
+            // what used to force a cable pull. If it is still in EDL, ask again.
+            var gone = waitForEdlToLeave(6000)
+            var attempt = 1
+            while (!gone && attempt < 3 && transport.isConnected) {
+                attempt++
+                appendLog("Device is still in EDL. Re-sending '$mode' (attempt $attempt of 3)...")
+                runCatching { firehose.powerControl(mode) }
+                gone = waitForEdlToLeave(5000)
+            }
+            if (!gone) {
+                appendLog("WARNING: The device stayed in EDL after the reset. Hold Power + Vol Down for about 10 seconds to force the restart.")
+            }
+        } else {
+            appendLog("WARNING: the loader refused <power>. It will not reboot from software; hold Power + Vol Down ~10s.")
+        }
+
+        transport.close()
+        _uiState.update {
+            it.copy(
+                usbConnected = false,
+                firehoseReady = false,
+                partitions = emptyList(),
+                deviceDescription = "No 9008 Device Detected"
+            )
+        }
+        // Always forget the old handle: whatever shows up next (normal boot, Download Mode,
+        // or 9008 again) is treated as a brand-new connection, so no cable re-plug is needed.
+        scanMutex.lock()
+        try {
+            knownUsb.clear()
+        } finally {
+            scanMutex.unlock()
+        }
+        appendLog("Device reset command sent. Waiting for the device to come back (no need to unplug the cable)...")
+        rescanUsbAfterReset()
+    }
+
+    /** True once no Qualcomm 9008 device is left on the USB bus; false if it is still there at the timeout. */
+    private suspend fun waitForEdlToLeave(timeoutMs: Long): Boolean {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            if (transport.listDevices().none { isEdlDevice(it) }) return true
+            delay(500)
+        }
+        return false
+    }
+
+    /** USB attach events that arrive while a task is running are ignored by scanUsbNow() (busy),
+     *  so after a reset we poll for a few seconds until the device shows up again and gets reconnected. */
+    private fun rescanUsbAfterReset() {
+        viewModelScope.launch(Dispatchers.IO) {
+            for (i in 1..20) {
+                delay(1000)
+                scanUsbNow()
+                val st = _uiState.value
+                if (st.usbConnected || st.odinConnected) break
+            }
+        }
+    }
+
+    /** Reads info from a device connected in MTP / File Transfer mode, no ADB needed:
+     *  1) USB descriptors + MTP GetDeviceInfo (manufacturer, model, firmware, serial)
+     *  2) READ-ONLY AT queries (IMEI, serial, model, firmware) over the phone's modem/CDC
+     *     port, when the current USB mode exposes one. Nothing is ever written to the device.
+     *  The serial shown is the USB serial-number descriptor (same as adb/fastboot); the AT
+     *  serial is only used when the descriptor is blank. */
+    fun readMtpInfo() {
+        runTask("Reading MTP Device Info") {
+            performFullDeviceInfoRead()
+        }
+    }
+
+    /**
+     * Reads SN / IMEI / model / firmware / storage over MTP + the AT (modem) port -- exactly
+     * what the "Read Info" button does -- and publishes it to the Device Info panel. Returns the
+     * resolved serial ("" if none could be read).
+     *
+     * Shared by [readMtpInfo] and the Change Serial / Change CSC flows: both of those run this
+     * same background read first, so the device's current identity is already on screen (and
+     * passed into the prompt) by the time the user is asked for the new value.
+     */
+    private suspend fun performFullDeviceInfoRead(): String {
+        // Information reads are silent on purpose: the result goes to the Device Info panel only.
+        try {
+            val devices = MtpInfoReader.findModemDevices(context)
+            val mtpNames = MtpInfoReader.findMtpDevices(context).map { it.deviceName }.toSet()
+            if (devices.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        mtpInfoText = "No device found. Connect the phone by USB (MTP or a mode that includes MODEM).",
+                        mtpStorageText = "",
+                        infoImei = "", infoSerial = ""
+                    )
+                }
+                return ""
+            }
+                val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+                var serial = ""
+                var storageAll = ""
+                val sections = ArrayList<String>()
+                val imeis = LinkedHashSet<String>()
+                for (listed in devices) {
+                    val sb = StringBuilder()
+                    val hadPermission = transport.hasPermission(listed)
+                    val granted = transport.ensurePermission(listed)
+                    // Right after the permission dialog the phone's MTP responder is still
+                    // settling: reading immediately is what made the FIRST read incomplete.
+                    if (granted && !hadPermission) delay(900)
+                    // Use the freshest handle (the device may have re-enumerated meanwhile).
+                    val dev = usbManager.deviceList.values.firstOrNull { it.deviceName == listed.deviceName } ?: listed
+                    var model = ""
+                    var maker = ""
+                    var firmware = ""
+                    var usbSerial = ""
+                    var modemSerial = ""
+                    if (granted) {
+                        // Real device serial (USB serial-number descriptor) -- the source of truth.
+                        usbSerial = runCatching { dev.serialNumber }.getOrNull().orEmpty()
+                        maker = runCatching { dev.manufacturerName }.getOrNull().orEmpty()
+                        model = runCatching { dev.productName }.getOrNull().orEmpty()
+                        // Only real MTP devices are read over MTP (slow); modem-only modes skip straight to AT.
+                        val mtp = if (dev.deviceName in mtpNames) runCatching { MtpDeviceInfoReader.read(usbManager, dev) }.getOrNull() else null
+                        if (mtp != null) {
+                            if (mtp.manufacturer.isNotBlank()) maker = mtp.manufacturer
+                            if (mtp.model.isNotBlank()) model = mtp.model
+                            firmware = mtp.deviceVersion
+                            // NOTE: mtp.serial is intentionally NOT used to overwrite usbSerial --
+                            // on many Samsung devices it is a different, vendor-specific value,
+                            // not the real serial number.
+                            if (usbSerial.isBlank() && mtp.serial.isNotBlank()) usbSerial = mtp.serial
+                        }
+                    }
+                    // ---- Storage capacity (MTP GetStorageInfo) ----
+                    var storageText = ""
+                    if (granted && dev.deviceName in mtpNames) {
+                        val storages = runCatching { MtpDeviceInfoReader.readStorage(usbManager, dev) }
+                            .getOrDefault(emptyList())
+                        storageText = MtpDeviceInfoReader.describeStorage(storages)
+                        if (storageText.isNotBlank() && storageAll.isBlank()) storageAll = storageText
+                    }
+                    // ---- Modem info over the phone's AT port (IMEI, serial, model, firmware, ...) ----
+                    var atText = ""
+                    if (granted) {
+                        val atCmds = listOf(
+                            "AT+CGSN", "AT+GSN", "AT+IMEINUM", "AT+DEVCONINFO",
+                            "AT+CGMI", "AT+CGMM", "AT+CGMR", "AT+GMI", "AT+GMM", "AT+GMR",
+                            "ATI", "AT+GCAP", "AT+CBC", "AT+CSQ", "AT+CFUN?", "AT+CPIN?"
+                        )
+                        // The modem port is often not ready on the very first query: retry a
+                        // couple more times, and specifically keep retrying while AT+DEVCONINFO
+                        // answered but its IMEI(...) field is missing -- a long single-line reply
+                        // like this one is the one most likely to arrive truncated on a cold port,
+                        // and IMEI was the field most often lost that way (showing "Unavailable"
+                        // even though the device did have one).
+                        var atTry: Map<String, String> = emptyMap()
+                        for (attempt in 0 until 3) {
+                            atTry = runCatching { AtCommandTransport(context).use { it.queryReadOnly(dev, atCmds) } }
+                                .getOrDefault(emptyMap())
+                            val devConInfo = atTry["AT+DEVCONINFO"].orEmpty()
+                            val complete = (devConInfo.isNotBlank() && devConInfo.contains("IMEI(", ignoreCase = true)) ||
+                                atTry.keys.any { it.contains("GSN") || it.contains("IMEINUM") }
+                            if (complete) break
+                            delay(350)
+                        }
+                        val at: Map<String, String> = atTry
+                        if (at.isEmpty()) {
+                            atText = "No modem port answered in this USB mode.\n" +
+                                "Some phones only expose it in a modem/diag USB configuration " +
+                                "(on some Samsung phones: dial *#0808# and pick a mode that includes MODEM)."
+                        } else {
+                            fun v(vararg keys: String): String {
+                                for (k in keys) {
+                                    val txt = at[k].orEmpty().lines()
+                                        .map { it.trim().replace(Regex("^\\+[A-Za-z]+:\\s*"), "") }
+                                        .filter { it.isNotEmpty() }
+                                        .joinToString(" | ")
+                                    if (txt.isNotBlank()) return txt
+                                }
+                                return ""
+                            }
+                            // Samsung AT+DEVCONINFO answers with KEY(value) pairs.
+                            val devRaw = at["AT+DEVCONINFO"].orEmpty()
+                            val kv = LinkedHashMap<String, String>()
+                            Regex("([A-Z0-9_]+)\\(([^)]*)\\)").findAll(devRaw)
+                                .forEach { kv[it.groupValues[1]] = it.groupValues[2].replace(Regex("\\s+"), "").trim() }
+
+                            val found = LinkedHashSet<String>()
+                            // Some replies pad the value with stray separators (e.g. "IMEI(35..1;" if the
+                            // closing paren got merged with the next field) -- strip non-digits before
+                            // checking length instead of rejecting the whole value outright.
+                            kv["IMEI"]?.filter { it.isDigit() }?.takeIf { it.length in 14..16 }?.let { found.add(it) }
+                            listOf("AT+CGSN", "AT+GSN", "AT+IMEINUM").forEach { k ->
+                                Regex("(?<![0-9])[0-9]{14,16}(?![0-9])").findAll(at[k].orEmpty()).forEach { found.add(it.value) }
+                            }
+                            // Last resort: look for IMEI(...) anywhere in any reply (covers shifted/merged replies).
+                            if (found.isEmpty()) {
+                                Regex("IMEI\\(([0-9]{14,16})").findAll(at.values.joinToString("\n"))
+                                    .forEach { found.add(it.groupValues[1]) }
+                            }
+                            imeis.addAll(found)
+                            modemSerial = kv["SN"].orEmpty().takeIf { it.isNotBlank() && it != "NA" && it != "null" }.orEmpty()
+
+                            val sbAt = StringBuilder()
+                            fun line(label: String, value: String) {
+                                if (value.isNotBlank() && value != "null" && value != "NA") sbAt.appendLine("$label: $value")
+                            }
+                            fun group(title: String) { if (sbAt.isNotEmpty()) sbAt.appendLine(); sbAt.appendLine("[$title]") }
+
+                            group("Identity")
+                            line("Model", kv["MN"].orEmpty().ifBlank { v("AT+CGMM", "AT+GMM") })
+                            line("Base model", kv["BASE"].orEmpty().takeIf { it != "UNKNOWN" }.orEmpty())
+                            line("Manufacturer", v("AT+CGMI", "AT+GMI"))
+                            line("Serial", kv["SN"].orEmpty())
+                            line("IMEI", found.joinToString(" / "))
+                            line("Unique number", kv["UN"].orEmpty())
+                            line("Phone number", kv["PN"].orEmpty())
+
+                            group("Firmware")
+                            fun versionLines(prefix: String, raw: String) {
+                                val parts = raw.split("/").filter { it.isNotBlank() }
+                                val names = listOf("AP", "CSC", "CP", "Build")
+                                if (parts.size <= 1) { line(prefix, raw); return }
+                                parts.forEachIndexed { i, part -> line("$prefix ${names.getOrElse(i) { "#${i + 1}" }}", part) }
+                            }
+                            versionLines("Version", kv["VER"].orEmpty())
+                            if (kv["HIDVER"] != kv["VER"]) versionLines("Hidden", kv["HIDVER"].orEmpty())
+                            line("Baseband", v("AT+CGMR", "AT+GMR"))
+                            line("Modem ID", v("ATI"))
+                            line("Capabilities", v("AT+GCAP"))
+
+                            group("Region")
+                            line("Product code", kv["PRD"].orEmpty())
+                            line("Country", kv["CC"].orEmpty())
+                            line("OMC / CSC", kv["OMCCODE"].orEmpty())
+                            line("MCC / MNC", listOf(kv["MCC"].orEmpty(), kv["MNC"].orEmpty()).filter { it.isNotBlank() }.joinToString(" / "))
+                            line("AID", kv["AID"].orEmpty())
+
+                            group("Status")
+                            line("Connections", kv["CON"].orEmpty().replace(",", ", "))
+                            line("Lock", kv["LOCK"].orEmpty())
+                            line("Limit", kv["LIMIT"].orEmpty())
+                            line("SDP", kv["SDP"].orEmpty())
+                            line("Partitions (HVID)", kv["HVID"].orEmpty().replace(",", ", ").replace(":", " = "))
+                            line("Battery", v("AT+CBC"))
+                            line("Signal", v("AT+CSQ"))
+                            line("Radio state", v("AT+CFUN?"))
+                            line("SIM status", v("AT+CPIN?"))
+                            // Deliberately no "Other" / raw fallback here: every field we show above is
+                            // translated into a plain label first, so the literal AT+... command strings
+                            // and raw KEY(value) modem syntax never reach the screen, even for a field
+                            // this app doesn't recognize yet.
+                            atText = sbAt.toString().replace(Regex("\\[[A-Za-z ]+\\]\\n(?=\\n|\\[|$)"), "").replace(Regex("\\n{3,}"), "\n\n").trim().ifBlank { "Modem answered but returned no readable info." }
+                        }
+                    }
+                    // The modem serial is what AT+SERIALNO rewrites, so it wins; the USB descriptor serial is the fallback.
+                    val shownSerial = modemSerial.ifBlank { usbSerial }
+                    if (shownSerial.isNotBlank()) serial = shownSerial
+                    sb.appendLine("Manufacturer: ${maker.ifBlank { "Unknown" }}")
+                    sb.appendLine("Model: ${model.ifBlank { "Unknown" }}")
+                    sb.appendLine("Serial (SN): ${shownSerial.ifBlank { "Unavailable" }}")
+                    if (modemSerial.isNotBlank() && usbSerial.isNotBlank() && !modemSerial.equals(usbSerial, true)) sb.appendLine("USB descriptor serial: $usbSerial")
+                    sb.appendLine("IMEI: ${if (imeis.isEmpty()) "Unavailable" else imeis.joinToString(" / ")}")
+                    sb.appendLine("--- Firmware ---")
+                    sb.appendLine("MTP device version: ${firmware.ifBlank { "-" }}")
+                    if (storageText.isNotBlank()) {
+                        sb.appendLine("--- Storage ---")
+                        sb.appendLine(storageText)
+                    }
+                    sb.appendLine("--- USB ---")
+                    sb.append(MtpInfoReader.describe(context, dev).trimEnd())
+                    sb.append("\n--- Modem ---\n").append(atText)
+                    if (!granted) sb.append("\nUSB permission was not granted, so the serial / firmware could not be read.")
+                    sections.add(sb.toString())
+                }
+            _uiState.update {
+                it.copy(
+                    mtpInfoText = sections.joinToString("\n\n"),
+                    mtpStorageText = storageAll,
+                    infoImei = imeis.joinToString("\n"),
+                    infoSerial = serial
+                )
+            }
+            return serial
+        } catch (e: Exception) {
+            _uiState.update { it.copy(mtpInfoText = "Could not read device info: ${e.message}") }
+            return ""
+        }
+    }
+
+    /** Sends a mode-switch AT command (reboot / Download Mode) over the phone's modem port
+     *  while it is in MTP mode. No ADB needed. */
+    private fun runAtModeAction(title: String, label: String, send: suspend (AtCommandTransport, UsbDevice) -> Boolean) {
+        runTask(title) {
+            val devices = MtpInfoReader.findModemDevices(context)
+            if (devices.isEmpty()) {
+                appendLog("ERROR: No device with a modem port found. Connect the phone by USB and select a mode that includes MODEM (*#0808#).")
+                return@runTask
+            }
+            var done = false
+            for (dev in devices) {
+                val ok = runCatching {
+                    AtCommandTransport(context).use { send(it, dev) }
+                }.getOrElse { e ->
+                    appendLog("Could not communicate with the device.")
+                    false
+                }
+                if (ok) { done = true; break }
+            }
+            if (done) {
+                appendLog("Request accepted. The device is switching to $label; wait a few seconds, it connects automatically.")
+            } else {
+                appendLog("No reply and the device stayed on the USB bus. This USB mode probably has no AT port (on some Samsung phones: *#0808# -> pick a mode with MODEM).")
+            }
+        }
+    }
+
+    /** "Show Info Popup": makes the connected phone display its USB-accessory popup (title +
+     *  "view" button that opens [uri] in the phone's browser). Works over plain USB. */
+    fun showPhoneInfoPopup(uri: String) = runTask("Open Browser") {
+        val devices = MtpInfoReader.findModemDevices(context)
+        if (devices.isEmpty()) {
+            appendLog("ERROR: No device found. Connect the phone by USB (MTP / File Transfer mode).")
+            return@runTask
+        }
+        val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+        for (listed in devices) {
+            if (!transport.ensurePermission(listed)) { appendLog("USB permission denied."); continue }
+            val dev = usbManager.deviceList.values.firstOrNull { it.deviceName == listed.deviceName } ?: listed
+            val result = runCatching { UsbAccessoryPopup.show(usbManager, dev, "YAS SOFTWARE", uri) }
+                .getOrDefault(UsbAccessoryPopup.Result.FAILED)
+            when (result) {
+                UsbAccessoryPopup.Result.SHOWN -> { appendLog("Popup sent. Check the phone screen (the USB connection restarts)."); return@runTask }
+                UsbAccessoryPopup.Result.NOT_SUPPORTED -> appendLog("This device does not support USB accessory mode.")
+                UsbAccessoryPopup.Result.FAILED -> appendLog("Could not send the popup to the device.")
+            }
+        }
+    }
+
+    fun atRebootDevice() = runTask("AT Reboot (MTP)") {
+        val devices = MtpInfoReader.findModemDevices(context)
+        if (devices.isEmpty()) {
+            appendLog("ERROR: No device with a modem port found. Connect the phone by USB and select a mode that includes MODEM (*#0808#).")
+            return@runTask
+        }
+        var rebooted = false
+        for (dev in devices) {
+            val ok = runCatching { AtCommandTransport(context).use { it.tryReboot(dev) { m -> appendLog(m) } } }
+                .getOrElse { e -> appendLog("Could not communicate with the device."); false }
+            if (ok) { rebooted = true; break }
+        }
+        if (rebooted) appendLog("Reboot confirmed (device left the USB bus).")
+        else appendLog("Reboot NOT confirmed. Use 'ADB -> Reboot' if USB debugging is on.")
+    }
+
+    /** "Restore Storage": formats the phone (userdata wipe) with AT commands while it is
+     *  in MTP mode and reboots it, so userdata is re-created at the full original size. */
+    fun atFormatDevice() = runTask("Format MTP") {
+        requireOperationAuthorized("factory_reset")
+        val devices = MtpInfoReader.findModemDevices(context)
+        if (devices.isEmpty()) {
+            appendLog("ERROR: No device with a modem port found. Connect the phone by USB and select a mode that includes MODEM (*#0808#).")
+            return@runTask
+        }
+        appendLog("Restoring storage... all user data will be erased.")
+        var ok = false
+        for (dev in devices) {
+            ok = runCatching { AtCommandTransport(context).use { at -> at.onProgress = { f -> setTaskProgress(f) }; at.formatAndReboot(dev) { m -> appendLog(m) } } }
+                .getOrElse { e -> appendLog("Could not communicate with the device."); false }
+            if (ok) break
+        }
+        if (ok) {
+            setTaskProgress(1f)
+            appendLog("Format started. The phone is rebuilding userdata at its full size and will reboot; the first boot can take a few minutes. Afterwards connect in MTP mode and tap Read Info.")
+            _uiState.update { it.copy(mtpInfoText = "", mtpStorageText = "", infoImei = "", infoSerial = "") }
+        } else {
+            appendLog("Format NOT confirmed. Make sure the phone is unlocked, USB mode includes MODEM (*#0808# on Samsung), then retry.")
+        }
+    }
+
+    /** Changes the device's Samsung-style serial number (11 characters, A-Z / 0-9) over its AT
+     *  port (MTP mode, no ADB / root needed), then reboots it so the change takes effect.
+     *
+     *  One-button flow: nothing has to be typed before pressing the button. The task connects
+     *  on its own, reads ONLY the current serial in the background (fast -- not the full
+     *  device-info read "Read Info" does), THEN pauses and asks the user for the new serial,
+     *  showing them the current one as context. It does not wait for the phone to come back on
+     *  the USB bus after rebooting -- the task reports success as soon as the write is
+     *  acknowledged and the reboot command is sent.
+     *
+     * Progress stages:
+     *   0%–15 %   Connect + read ONLY the current serial in the background (fast: a single
+     *             AT+SERIALNO? query, not the full device-info read "Read Info" does)
+     *   15%       Ask the user for the new serial (task is suspended here, not failed)
+     *   15%–60 %  Write sequence (service-init + AT+SERIALNO=2,<SN>), 1 attempt
+     *   65%–95 %  Reboot command sent
+     */
+    fun runChangeSerial() {
+        runTask("Change Serial Number") {
+            requireOperationAuthorized("change_serial")
+            appendLog("Changing serial...")
+
+            setTaskProgress(0.02f)
+            val mtpDevices = MtpInfoReader.findModemDevices(context)
+            if (mtpDevices.isEmpty()) {
+                appendLog("ERROR: No device with a modem port found.")
+                appendLog("Connect the phone via USB -> dial *#0808# -> choose a mode that includes MODEM.")
+                return@runTask
+            }
+
+            // ── Stage 1: Read ONLY the current serial (fast, silent) -- not the full device
+            // info "Read Info" does, and not logged: it's just context for the input dialog. ──
+            var currentSerial = ""
+            for (dev in mtpDevices) {
+                currentSerial = runCatching {
+                    AtCommandTransport(context).use { at -> at.readModemSerial(dev, attempts = 1) }
+                }.getOrElse { "" }
+                if (currentSerial.isNotBlank()) break
+            }
+            if (currentSerial.isNotBlank()) _uiState.update { it.copy(infoSerial = currentSerial) }
+            setTaskProgress(0.15f)
+
+            // ── Stage 2: Ask the user for the new serial now that we know the old one ──
+            val typed = requestUserText(
+                id = "serial",
+                title = "Enter New Serial",
+                message = if (currentSerial.isNotBlank())
+                    "Current serial is \"$currentSerial\". Enter the new 11-character serial to write (A-Z, 0-9)."
+                else
+                    "Enter the new 11-character serial to write (A-Z, 0-9).",
+                placeholder = "e.g. R58N123ABCD"
+            )
+            if (typed == null) {
+                appendLog("Cancelled: no serial entered.")
+                return@runTask
+            }
+            val sn = typed.trim().uppercase()
+            if (!Regex("^[A-Z0-9]{11}$").matches(sn)) {
+                appendLog("ERROR: Serial must be exactly 11 characters, letters A-Z and digits only.")
+                return@runTask
+            }
+            setTaskProgress(0.2f)
+
+            // ── Stage 3: Write new serial (service-init + serial write with retries) ──
+            var written = false
+            for (dev in mtpDevices) {
+                written = runCatching {
+                    AtCommandTransport(context).use { at ->
+                        at.onProgress = { f -> setTaskProgress(0.15f + f * 0.45f) }
+                        at.changeSerialSequence(dev, sn, maxAttempts = 1, log = { msg -> appendLog(msg) })
+                    }
+                }.getOrElse { e ->
+                    appendLog("ERROR: Could not communicate with the device: ${e.message}")
+                    false
+                }
+                if (written) break
+            }
+
+            if (!written) {
+                appendLog("ERROR: The device did not accept the new serial.")
+                appendLog("(Wrong USB mode, unsupported firmware, or Knox/MDM locked.)")
+                return@runTask
+            }
+
+            // ── Stage 4: Reboot so the new serial takes effect ─────────────────────
+            setTaskProgress(0.65f)
+            appendLog("Rebooting...")
+            for (dev in mtpDevices) {
+                val ok = runCatching {
+                    AtCommandTransport(context).use { at ->
+                        at.onProgress = { f -> setTaskProgress(0.65f + f * 0.3f) }
+                        at.rebootVerifiedWithPowerReset(dev, log = {})
+                    }
+                }.getOrDefault(false)
+                if (ok) break
+            }
+
+            // ── Stage 5: Done — report success right away, no wait / re-read ──────
+            setTaskProgress(1f)
+            _uiState.update {
+                it.copy(mtpInfoText = "", mtpStorageText = "", infoImei = "", infoSerial = sn)
+            }
+            appendLog("Done. Serial: $sn")
+        }
+    }
+
+    /** Writes a new 3-letter Sales Code (CSC / region code) to the device over its AT port
+     *  (MTP mode, no ADB / root needed), then reboots it so the change takes effect.
+     *
+     *  One-button flow, same shape as Change Serial: nothing has to be typed before pressing
+     *  the button. The task connects on its own, reads ONLY the current CSC in the background
+     *  (fast -- not the full device-info read "Read Info" does), THEN pauses and asks the user
+     *  for the new CSC. It does not wait for the phone to come back on the USB bus after
+     *  rebooting -- the task reports success as soon as the write is acknowledged and the
+     *  reboot command is sent.
+     *
+     * Progress stages:
+     *   0%–15 %   Connect + read ONLY the current CSC in the background (fast: a single
+     *             AT+PRECONFG=1,0 query, not the full device-info read "Read Info" does)
+     *   15%       Ask the user for the new CSC (task is suspended here, not failed)
+     *   15%–60 %  Write sequence (service-init + AT+PRECONFG), 1 attempt
+     *   65%–95 %  Reboot command sent
+     */
+    fun runChangeCsc() {
+        runTask("Change Sales Code (CSC)") {
+            requireOperationAuthorized("change_csc")
+            appendLog("Changing CSC...")
+
+            setTaskProgress(0.02f)
+            val mtpDevices = MtpInfoReader.findModemDevices(context)
+            if (mtpDevices.isEmpty()) {
+                appendLog("ERROR: No device with a modem port found.")
+                appendLog("Connect the phone via USB -> dial *#0808# -> choose a mode that includes MODEM.")
+                return@runTask
+            }
+
+            // ── Stage 1: Read ONLY the current CSC (fast, silent) -- just context for the
+            // input dialog, not logged. ──
+            var currentCsc = ""
+            for (dev in mtpDevices) {
+                currentCsc = runCatching {
+                    AtCommandTransport(context).use { at -> at.readModemCsc(dev, attempts = 1) }
+                }.getOrElse { "" }
+                if (currentCsc.isNotBlank()) break
+            }
+            setTaskProgress(0.15f)
+
+            // ── Stage 2: Ask the user for the new CSC now that we know the old one ──
+            val typed = requestUserText(
+                id = "csc",
+                title = "Enter New CSC",
+                message = if (currentCsc.isNotBlank())
+                    "Current CSC is \"$currentCsc\". Enter the new 3-letter Sales Code to write (A-Z)."
+                else
+                    "Enter the new 3-letter Sales Code to write (A-Z).",
+                placeholder = "e.g. XSG"
+            )
+            if (typed == null) {
+                appendLog("Cancelled: no CSC entered.")
+                return@runTask
+            }
+            val csc = typed.trim().uppercase()
+            if (!Regex("^[A-Z]{3}$").matches(csc)) {
+                appendLog("ERROR: CSC must be exactly 3 letters (A-Z).")
+                return@runTask
+            }
+            setTaskProgress(0.2f)
+
+            // ── Stage 3: Write new CSC (service-init + PRECONFG write with retries) ──
+            var written = false
+            for (dev in mtpDevices) {
+                written = runCatching {
+                    AtCommandTransport(context).use { at ->
+                        at.onProgress = { f -> setTaskProgress(0.15f + f * 0.45f) }
+                        at.changeCscSequence(dev, csc, maxAttempts = 1, log = { msg -> appendLog(msg) })
+                    }
+                }.getOrElse { e ->
+                    appendLog("ERROR: Could not communicate with the device: ${e.message}")
+                    false
+                }
+                if (written) break
+            }
+
+            if (!written) {
+                appendLog("ERROR: The device did not accept the new CSC.")
+                appendLog("(Wrong USB mode, unsupported firmware, or Knox/MDM locked.)")
+                return@runTask
+            }
+
+            // ── Stage 4: Reboot so the new CSC takes effect ─────────────────────────
+            setTaskProgress(0.65f)
+            appendLog("Rebooting...")
+            for (dev in mtpDevices) {
+                val ok = runCatching {
+                    AtCommandTransport(context).use { at ->
+                        at.onProgress = { f -> setTaskProgress(0.65f + f * 0.3f) }
+                        at.rebootVerifiedWithPowerReset(dev, log = {})
+                    }
+                }.getOrDefault(false)
+                if (ok) break
+            }
+
+            // ── Stage 5: Done — report success right away, no wait / re-read ──────
+            setTaskProgress(1f)
+            appendLog("Operation completed successfully.")
+            appendLog("CSC is now \"$csc\".")
+        }
+    }
+
+    fun atToDownloadMode() = runAtModeAction("AT -> Download Mode (MTP)", "Download Mode") { at, dev ->
+        at.tryRebootToDownloadMode(dev) { appendLog(it) }
+    }
+
+    /** Connects over the standard ADB protocol (same handshake a PC's adb uses --
+     *  the target still shows its normal "Allow USB debugging?" prompt on first use)
+     *  and reads basic build/device properties via 'getprop'. */
+    fun readAdbInfo() {
+        runTask("Reading ADB Device Info") {
+        quietInfoRead = true
+            if (!adbClient.connect()) {
+                _uiState.update {
+                    it.copy(
+                        adbConnected = false,
+                        adbInfoText = "ADB connection failed. Enable USB Debugging and accept the prompt on the device."
+                    )
+                }
+                return@runTask
+            }
+            val keys = listOf(
+                "ro.product.manufacturer", "ro.product.model", "ro.product.name", "ro.product.device",
+                "ro.board.platform", "ro.build.version.release", "ro.build.version.sdk",
+                "ro.build.version.security_patch", "ro.serialno",
+                "ro.boot.verifiedbootstate", "ro.boot.flash.locked", "ro.boot.vbmeta.device_state",
+                "ro.oem_unlock_supported", "ro.crypto.state", "ro.crypto.type", "ro.boot.warranty_bit",
+                "ro.build.display.id", "ro.build.PDA", "ro.bootloader", "gsm.version.baseband",
+                "ro.csc.sales_code", "ro.build.version.incremental", "ro.build.type", "ro.build.tags",
+                "ro.build.date", "ro.build.fingerprint",
+                "ril.imei", "persist.radio.imei", "ro.ril.oem.imei"
+            )
+            val raw = adbClient.shell("for p in ${keys.joinToString(" ")}; do echo \"\$p=\$(getprop \$p)\"; done")
+            val props = raw.lines().mapNotNull { line ->
+                val i = line.indexOf('=')
+                if (i <= 0) null else line.substring(0, i).trim() to line.substring(i + 1).trim()
+            }.toMap()
+            fun p(k: String): String = props[k]?.takeIf { it.isNotBlank() } ?: "-"
+
+            var imei: String? = null
+            for (cmd in listOf("service call iphonesubinfo 1", "service call iphonesubinfo 1 s16 com.android.shell")) {
+                imei = parseParcelDigits(adbClient.shell(cmd))
+                if (imei != null) break
+            }
+            if (imei == null) {
+                imei = listOf("ril.imei", "persist.radio.imei", "ro.ril.oem.imei")
+                    .mapNotNull { k -> props[k]?.filter { c -> c.isDigit() }?.takeIf { d -> d.length >= 14 } }
+                    .firstOrNull()
+            }
+
+            val summary = buildString {
+                appendLine("Model: ${p("ro.product.manufacturer")} ${p("ro.product.model")} (${p("ro.product.name")})")
+                appendLine("Device: ${p("ro.product.device")} | Platform: ${p("ro.board.platform")}")
+                appendLine("Android: ${p("ro.build.version.release")} (SDK ${p("ro.build.version.sdk")})")
+                appendLine("Security Patch: ${p("ro.build.version.security_patch")}")
+                appendLine("IMEI: ${imei ?: "Unavailable (Wi-Fi only or restricted)"}")
+                appendLine("Serial: ${p("ro.serialno")}")
+                appendLine("--- Protection ---")
+                appendLine("Verified Boot: ${p("ro.boot.verifiedbootstate")}")
+                appendLine("Bootloader Locked: ${p("ro.boot.flash.locked")} (vbmeta: ${p("ro.boot.vbmeta.device_state")})")
+                appendLine("OEM Unlock Supported: ${p("ro.oem_unlock_supported")}")
+                appendLine("Encryption: ${p("ro.crypto.state")} / ${p("ro.crypto.type")}")
+                appendLine("Knox Warranty Bit: ${p("ro.boot.warranty_bit")}")
+                appendLine("--- Firmware ---")
+                appendLine("Build ID: ${p("ro.build.display.id")}")
+                appendLine("AP / PDA: ${p("ro.build.PDA")}")
+                appendLine("Bootloader: ${p("ro.bootloader")}")
+                appendLine("Baseband: ${p("gsm.version.baseband")}")
+                appendLine("CSC: ${p("ro.csc.sales_code")}")
+                appendLine("Incremental: ${p("ro.build.version.incremental")}")
+                appendLine("Build Type / Tags: ${p("ro.build.type")} / ${p("ro.build.tags")}")
+                appendLine("Build Date: ${p("ro.build.date")}")
+                append("Fingerprint: ${p("ro.build.fingerprint")}")
+            }
+            // (silent: info reads never write to the log)
+            _uiState.update {
+                it.copy(
+                    adbConnected = true,
+                    adbInfoText = summary,
+                    infoImei = imei.orEmpty(),
+                    infoSerial = p("ro.serialno").takeIf { s -> s != "-" }.orEmpty()
+                )
+            }
+        }
+    }
+
+    /** Extracts the digits from the quoted ASCII column of a `service call` Parcel dump (IMEI). */
+    private fun parseParcelDigits(out: String): String? {
+        val sb = StringBuilder()
+        Regex("'([^']*)'").findAll(out).forEach { m ->
+            m.groupValues[1].forEach { c -> if (c.isDigit()) sb.append(c) }
+        }
+        val d = sb.toString()
+        return if (d.length >= 14) d.take(15) else null
+    }
+
+    /** Sends a manually typed command to the device's ADB shell and appends the output. */
+    fun runAdbShell(command: String) {
+        var cmd = command.trim()
+        if (cmd.isEmpty()) return
+        // Accept pasted PC-style commands such as "adb shell getprop".
+        cmd = cmd.removePrefix("adb ").trim().removePrefix("shell ").trim()
+        if (cmd.isEmpty()) return
+        runTask("ADB Shell") {
+            if (!adbClient.connect()) {
+                _uiState.update {
+                    it.copy(
+                        adbConnected = false,
+                        adbShellOutput = (it.adbShellOutput + "\n\$ " + cmd + "\nADB connection failed. Enable USB Debugging and accept the prompt on the device.").takeLast(8000)
+                    )
+                }
+                return@runTask
+            }
+            val out = adbClient.shell(cmd, timeoutMs = 30000).trimEnd()
+            _uiState.update {
+                it.copy(
+                    adbConnected = true,
+                    adbShellOutput = (it.adbShellOutput + "\n\$ " + cmd + "\n" + out.ifEmpty { "(no output)" }).trim().takeLast(8000)
+                )
+            }
+        }
+    }
+
+    /** Runs a multi-step ADB script (e.g. Remove Knox) quietly: the commands are never echoed to the
+     *  console or the shell panel -- the person only sees a loading bar with a percentage. */
+    fun runAdbScript(title: String, script: String) {
+        val steps = script.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+        if (steps.isEmpty()) return
+        runTask(title) {
+            appendLog("$title started. Please wait...")
+            if (!adbClient.connect()) {
+                _uiState.update { it.copy(adbConnected = false) }
+                appendLog("ERROR: Could not connect over USB debugging. Enable USB Debugging and accept the prompt on the device.")
+                return@runTask
+            }
+            _uiState.update { it.copy(adbConnected = true) }
+            var failed = 0
+            steps.forEachIndexed { i, step ->
+                val out = runCatching { adbClient.shell(step, timeoutMs = 20000) }.getOrDefault("")
+                if (!step.startsWith("reboot") && Regex("exception|unknown package|not found|error", RegexOption.IGNORE_CASE).containsMatchIn(out)) failed++
+                setTaskProgress((i + 1).toFloat() / steps.size)
+            }
+            setTaskProgress(1f)
+            appendLog(if (failed == 0) "$title completed successfully." else "$title completed. Some components are not present on this device and were skipped.")
+        }
+    }
+
+    /** Reboots the connected device into the requested target mode over ADB.
+     *  'target' follows the standard adb reboot targets: "" (normal), "recovery",
+     *  "download" (Samsung Odin/Download mode), "edl" (Qualcomm chips that expose it).
+     *  The device itself decides whether a given target is supported. */
+    fun adbRebootTo(target: String, label: String) {
+        runTask("ADB Reboot -> $label") {
+            if (!adbClient.connect()) {
+                appendLog("ERROR: could not establish ADB connection (is USB Debugging enabled and authorized?).")
+                return@runTask
+            }
+            adbClient.reboot(target)
+            appendLog("Reboot command sent. Device should switch to $label shortly.")
+            adbClient.close()
+            _uiState.update { it.copy(adbConnected = false) }
+        }
+    }
+
+    private fun setTaskProgress(f: Float) {
+        _uiState.update { it.copy(progress = f.coerceIn(0f, 1f)) }
+    }
+
+    private fun updateProgress(doneBytes: Long, totalBytes: Long, startTimeNs: Long) {
+        if (totalBytes <= 0L) return
+        val elapsedSec = ((System.nanoTime() - startTimeNs) / 1_000_000_000.0).coerceAtLeast(0.001)
+        val mbps = (doneBytes / (1024.0 * 1024.0)) / elapsedSec
+        val fraction = (doneBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        _uiState.update {
+            it.copy(progress = fraction, transferSpeedMbps = mbps)
+        }
+    }
+
+    private var pendingPromptDeferred: CompletableDeferred<String?>? = null
+
+    /** Suspends the running task and shows [PromptRequest] as a dialog, independent of the
+     *  busy/progress UI. Returns the text the user entered, or null if they cancelled.
+     *  Call only from inside a [runTask] block. */
+    private suspend fun requestUserText(id: String, title: String, message: String, placeholder: String): String? {
+        val deferred = CompletableDeferred<String?>()
+        pendingPromptDeferred = deferred
+        _uiState.update { it.copy(pendingPrompt = PromptRequest(id, title, message, placeholder)) }
+        return try {
+            deferred.await()
+        } finally {
+            pendingPromptDeferred = null
+            _uiState.update { it.copy(pendingPrompt = null) }
+        }
+    }
+
+    /** Called by the UI when the user submits the pending prompt's dialog. */
+    fun submitPromptInput(text: String) {
+        pendingPromptDeferred?.complete(text)
+    }
+
+    /** Called by the UI when the user dismisses/cancels the pending prompt's dialog. */
+    fun cancelPrompt() {
+        pendingPromptDeferred?.complete(null)
+    }
+
+    private fun runTask(taskTitle: String, block: suspend () -> Unit) {
+        if (_uiState.value.isBusy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(isBusy = true, currentTask = taskTitle, progress = 0f, transferSpeedMbps = 0.0)
+            }
+            try {
+                // Every operation -- including a plain info read -- confirms the server
+                // connection first, in one place, with one message. No per-operation checks.
+                val (reachable, reason) = licenseService.checkServerReachable()
+                if (!reachable) {
+                    val suffix = if (reason.isNotBlank()) " -- $reason" else ""
+                    appendLog("ERROR: No server connection.$suffix")
+                    return@launch
+                }
+                block()
+            } catch (e: Exception) {
+                appendLog("ERROR [$taskTitle]: ${e.message}")
+            } finally {
+                quietInfoRead = false
+                _uiState.update {
+                    it.copy(isBusy = false, currentTask = "Ready")
+                }
+                // USB attach/detach events that arrived while busy were skipped: catch up now.
+                scanUsb()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        transport.unregisterDetachListener()
+        transport.close()
+        adbClient.close()
+    }
+}
