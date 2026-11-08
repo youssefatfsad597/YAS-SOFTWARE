@@ -1664,9 +1664,9 @@ private fun T509Tab(
     }
     if (showFormatConfirm) {
         YASConfirmDialog(
-            title = "Format + FRP?",
-            message = "Uploads FDL1 / FDL2 over BROM and erases userdata, FRP and persist on the connected T509. User data will be lost.",
-            confirmText = "Format + FRP",
+            title = "FRP + MDM?",
+            message = "Uploads FDL1 / FDL2 over BROM and writes misc, persistent, sec_efs and splloader on the connected T509. These four partitions will be overwritten; userdata is not touched.",
+            confirmText = "FRP + MDM",
             danger = true,
             onConfirm = {
                 showFormatConfirm = false
@@ -1725,9 +1725,9 @@ private fun T509Tab(
                 style = BtnStyle.Secondary,
                 enabled = !state.isBusy && state.t509BromConnected
             )
-            Hint("Force BROM: puts the device into BROM mode. Fix Handshake: resets USB and retries the BROM handshake. Exit BROM: sends a normal reset so the device leaves BROM and boots normally, without touching any data.")
+            Hint("Force BROM: puts the device into BROM mode. Fix Handshake: resets USB and retries the BROM handshake. Exit BROM: writes splloader (if staged on the server) and resets, so a device stuck looping in BROM boots normally again; falls back to a bare reset otherwise. Neither touches userdata.")
             YASButton(
-                "Format + FRP",
+                "FRP + MDM",
                 { showFormatConfirm = true },
                 Modifier.fillMaxWidth(),
                 style = BtnStyle.Danger,

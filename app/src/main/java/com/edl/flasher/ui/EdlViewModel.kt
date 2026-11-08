@@ -170,8 +170,29 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     private val T505N_FRP_SLUG = "t505n/frp.bin"
     private val T505N_PERSISTENT_SLUG = "t505n/persistent.bin"
     private val T505N_MISC_SLUG = "t505n/misc.bin"
-    private val T509_FDL1_SLUG = "t509/fdl1-sign.bin"
-    private val T509_FDL2_SLUG = "t509/fdl2-sign.bin"
+    // Matches github.com/SM-T509/Unisoc_T618_Source's own file names exactly
+    // (loaders/T509/fdl1-dl.bin, loaders/T509/fdl2.bin) -- NOT the old "fdl1-sign.bin" /
+    // "fdl2-sign.bin" names this app used before. Rename on the server to match if you
+    // already uploaded under the old slugs, or re-run tools/upload_firmware.py with these.
+    private val T509_FDL1_SLUG = "t509/fdl1-dl.bin"
+    private val T509_FDL2_SLUG = "t509/fdl2.bin"
+    // Added to match github.com/SM-T509/Unisoc_T618_Source's actual T509 flow: "Exit BROM"
+    // there writes splloader.bin (not just a bare reset) and "FRP + MDM" writes these four
+    // partition images -- it does NOT erase userdata. None of these four files exist in this
+    // repo yet; see the T509 section of the chat reply for where to source them.
+    private val T509_SPLLOADER_SLUG = "t509/splloader.bin"
+    private val T509_MISC_SLUG = "t509/misc.bin"
+    private val T509_PERSISTENT_SLUG = "t509/persistent.bin"
+    private val T509_SEC_EFS_SLUG = "t509/sec_efs.bin"
+    // Per docs/T509_ENGINE.md (github.com/SM-T509/Unisoc_T618_Source, confirmed from a real
+    // captured trace): FDL1 / boot SPL and the 128-byte recovery stub share the SAME startup
+    // chain (upload FDL1 -> upload stub, no END_DATA -> one EXEC_DATA runs the stub, which
+    // bypasses BROM's signature check and jumps into FDL1). T509_Fix.bin is the alternate
+    // image for the SAME fdl1-dl.bin / 0x5500
+    // slot, used only to repair a desynced handshake (see t509FixHandshake()).
+    private val T509_SIG_BYPASS_SLUG = "t509/custom_exec_no_verify_3ee8.bin"
+    private const val T509_SIG_BYPASS_ADDR = 0x3EE8
+    private val T509_FIX_SLUG = "t509/T509_Fix.bin"
 
     private val context get() = getApplication<Application>().applicationContext
     private val transport = EdlUsbTransport(context)
@@ -345,9 +366,22 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkT509Firmware() {
         viewModelScope.launch(Dispatchers.IO) {
-            val (ready, status) = remoteCatalogHasAll(listOf(T509_FDL1_SLUG, T509_FDL2_SLUG))
-            _uiState.update { it.copy(t509FirmwareReady = ready, t509FirmwareStatus = status) }
-            if (ready) appendLog("T509 firmware ready (server).")
+            // FDL1/FDL2 are the minimum to even talk to BROM; the other four are only
+            // needed by "Exit BROM" (splloader) and "FRP + MDM" (all four), so report them
+            // separately rather than blocking the FDL-only status on files those two
+            // specific actions need.
+            val (fdlReady, fdlStatus) = remoteCatalogHasAll(listOf(T509_FDL1_SLUG, T509_FDL2_SLUG))
+            val (imagesReady, imagesStatus) = remoteCatalogHasAll(
+                listOf(T509_SPLLOADER_SLUG, T509_MISC_SLUG, T509_PERSISTENT_SLUG, T509_SEC_EFS_SLUG)
+            )
+            val status = when {
+                !fdlReady -> fdlStatus
+                !imagesReady -> "FDL1/FDL2 ready. $imagesStatus (needed by Exit BROM / FRP + MDM)."
+                else -> "Ready (server)"
+            }
+            _uiState.update { it.copy(t509FirmwareReady = fdlReady, t509FirmwareStatus = status) }
+            if (fdlReady) appendLog("T509 FDL1/FDL2 ready (server).")
+            if (!imagesReady) appendLog(imagesStatus)
         }
     }
 
@@ -421,23 +455,100 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
             sprdFdl.connect(maxAttempts = 5)
             _uiState.update { it.copy(t509BromConnected = true, usbConnected = true, deviceDescription = "Unisoc BROM") }
-            appendLog("Handshake confirmed.")
+            appendLog("Raw BROM handshake confirmed.")
+
+            // Per docs/T509_ENGINE.md: "the boot SPL capture is preferred for handshake
+            // repair" -- T509_Fix.bin goes in FDL1's own 0x5500 slot, through the same
+            // stub+EXEC chain, specifically to repair a desynced session. Only runs if that
+            // file is actually staged; a bare BROM reconnect above is often enough on its own.
+            val hasFix = try {
+                RemoteFirmware.catalog(context, licenseService).any { it.slug == T509_FIX_SLUG }
+            } catch (_: Exception) {
+                false
+            }
+            if (hasFix) {
+                appendLog("=== T509_Fix.bin staged: repairing the FDL1 session too ===")
+                t509EnterBromAndLoadFdl(fdl1Slug = T509_FIX_SLUG)
+                appendLog("Handshake repaired, FDL1/FDL2 running.")
+            } else {
+                appendLog("T509_Fix.bin not staged on the server -- stopped at the raw BROM handshake.")
+            }
         }
     }
 
-    /** Leaves BROM mode on its own, with no format/erase attached: sends the BSL
-     *  "normal reset" command (device reboots into its regular bootloader/Android,
-     *  same as a real Unisoc download tool's "Exit"/"Disconnect" action) and then
-     *  releases the USB handle and clears the BROM-connected flag so the UI reflects
-     *  that the device is no longer sitting in BROM. Safe to call any time the BROM
-     *  port shows connected -- it does not touch FDL, partitions or user data. */
+    /** Opens BROM (if not already open) and brings up FDL1 -> FDL2, matching the real
+     *  captured T509 chain: if a recovery-stub payload is staged on the server, FDL1 is
+     *  started THROUGH the stub (see [SprdFdlProtocol.uploadFdl1WithRecoveryStub] -- upload
+     *  FDL1, upload the stub with no END_DATA, one EXEC_DATA runs the stub which bypasses
+     *  BROM's signature check and jumps into FDL1). Otherwise falls back to the plain
+     *  load-and-run shape, for a BROM build that accepts a signed FDL1 directly. Shared by
+     *  [t509ExitBrom] and [t509FormatFrp] so both go through BROM the same way.
+     *
+     *  [fdl1Slug] lets [t509FixHandshake] substitute T509_Fix.bin in FDL1's own 0x5500 slot
+     *  -- per docs/T509_ENGINE.md, that capture is "preferred for handshake repair". */
+    private suspend fun t509EnterBromAndLoadFdl(fdl1Slug: String = T509_FDL1_SLUG) {
+        if (!_uiState.value.t509BromConnected) {
+            val bromDevice = transport.findSprdBromDevice()
+                ?: throw IllegalStateException("No Unisoc BROM device detected. Use 'Force BROM' first.")
+            val opened = transport.requestPermissionAndOpen(bromDevice)
+            if (!opened) throw IllegalStateException("Could not open the BROM USB interface.")
+            sprdFdl.connect()
+            _uiState.update { it.copy(t509BromConnected = true, usbConnected = true, deviceDescription = "Unisoc BROM") }
+        }
+
+        val hasStub = try {
+            RemoteFirmware.catalog(context, licenseService).any { it.slug == T509_SIG_BYPASS_SLUG }
+        } catch (_: Exception) {
+            false
+        }
+
+        appendLog("=== Starting FDL1 ===")
+        if (hasStub) {
+            sprdFdl.uploadFdl1WithRecoveryStub(
+                fdl1Bytes = remoteFirmwareBytes(fdl1Slug),
+                stubBytes = remoteFirmwareBytes(T509_SIG_BYPASS_SLUG),
+                stubAddr = T509_SIG_BYPASS_ADDR
+            )
+        } else {
+            sprdFdl.uploadFdl1(remoteFirmwareBytes(fdl1Slug))
+        }
+
+        appendLog("=== Loading FDL2 ===")
+        sprdFdl.uploadFdl2(remoteFirmwareBytes(T509_FDL2_SLUG))
+    }
+
+    /** Leaves BROM mode the way github.com/SM-T509/Unisoc_T618_Source's "Exit BROM (No
+     *  Format)" actually does it: load FDL1/FDL2, write splloader.bin (this is what
+     *  recovers a device that is stuck looping back into BROM because its bootloader is
+     *  missing/corrupt -- a bare reset only works if splloader is already fine), then
+     *  reset. No partition other than splloader is touched; userdata is never erased.
+     *
+     *  Falls back to a bare BSL reset (the old behavior) only if splloader.bin is not
+     *  staged on the server yet, since that at least still works for a device that is in
+     *  BROM for a reason OTHER than a broken splloader. */
     fun t509ExitBrom() {
         runTask("T509 Exit BROM") {
-            if (!_uiState.value.t509BromConnected) {
+            if (!_uiState.value.t509BromConnected && transport.findSprdBromDevice() == null) {
                 appendLog("Not in BROM mode -- nothing to exit.")
                 return@runTask
             }
-            appendLog("Sending normal reset to leave BROM mode...")
+
+            val hasSplloader = try {
+                RemoteFirmware.catalog(context, licenseService).any { it.slug == T509_SPLLOADER_SLUG }
+            } catch (_: Exception) {
+                false
+            }
+
+            if (hasSplloader) {
+                t509EnterBromAndLoadFdl()
+                appendLog("=== Writing splloader ===")
+                sprdFdl.writePartitionByName("splloader", remoteFirmwareBytes(T509_SPLLOADER_SLUG))
+            } else {
+                appendLog("splloader.bin is not staged on the server -- sending a bare reset instead.")
+                appendLog("This only brings the device back if it was not stuck in BROM because of a broken bootloader.")
+            }
+
+            appendLog("=== Rebooting ===")
             sprdFdl.reset()
             sprdFdl.resetSession()
             transport.close()
@@ -446,34 +557,42 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Full T509 service flow: FDL1 -> FDL2 -> erase userdata/frp/persist -> reset. */
+    /** "FRP + MDM": matches github.com/SM-T509/Unisoc_T618_Source's actual flow exactly --
+     *  it writes misc, persistent, sec_efs and splloader with fixed images in one verified
+     *  FDL session. It does NOT erase userdata (the previous version of this function did;
+     *  that was a mismatch against the reference project this is meant to match, and far
+     *  more destructive than what "FRP + MDM" is actually supposed to do). This is still
+     *  destructive to those four partitions specifically -- keep [requireOperationAuthorized]
+     *  in front of it. */
     fun t509FormatFrp() {
-        runTask("T509 Format + FRP") {
+        runTask("T509 FRP + MDM") {
             requireOperationAuthorized("flash_frp_t509")
-            if (!_uiState.value.t509BromConnected) {
-                val bromDevice = transport.findSprdBromDevice()
-                    ?: throw IllegalStateException("No Unisoc BROM device detected. Use 'Force BROM' first.")
-                val opened = transport.requestPermissionAndOpen(bromDevice)
-                if (!opened) throw IllegalStateException("Could not open the BROM USB interface.")
-                sprdFdl.connect()
-                _uiState.update { it.copy(t509BromConnected = true, usbConnected = true, deviceDescription = "Unisoc BROM") }
+
+            val targets = listOf(
+                "misc" to T509_MISC_SLUG,
+                "persistent" to T509_PERSISTENT_SLUG,
+                "sec_efs" to T509_SEC_EFS_SLUG,
+                "splloader" to T509_SPLLOADER_SLUG
+            )
+            val (allPresent, catalogStatus) = remoteCatalogHasAll(targets.map { it.second })
+            if (!allPresent) {
+                throw IllegalStateException(
+                    "$catalogStatus -- stage misc.bin/persistent.bin/sec_efs.bin/splloader.bin for this device " +
+                        "under t509/ on the server before running FRP + MDM."
+                )
             }
 
-            appendLog("=== Preparing loader ===")
-            sprdFdl.uploadFdl1(remoteFirmwareBytes(T509_FDL1_SLUG))
-            sprdFdl.uploadFdl2(remoteFirmwareBytes(T509_FDL2_SLUG))
+            t509EnterBromAndLoadFdl()
 
-            appendLog("=== Erasing userdata / FRP / persist ===")
-            listOf("userdata", "frp", "persist").forEachIndexed { idx, part ->
-                // userdata is by far the largest of the three -- give it extra time so a
-                // slow-but-still-in-progress erase isn't mistaken for a hang/failure.
-                val timeout = if (part == "userdata") 180000 else 60000
-                sprdFdl.erasePartitionByName(part, timeoutMs = timeout)
-                _uiState.update { it.copy(progress = (idx + 1).toFloat() / 3f) }
+            appendLog("=== Writing misc / persistent / sec_efs / splloader ===")
+            targets.forEachIndexed { idx, (partName, slug) ->
+                sprdFdl.writePartitionByName(partName, remoteFirmwareBytes(slug))
+                _uiState.update { it.copy(progress = (idx + 1).toFloat() / targets.size) }
             }
 
             appendLog("=== Rebooting ===")
             sprdFdl.reset()
+            sprdFdl.resetSession()
             transport.close()
             _uiState.update { it.copy(t509BromConnected = false, usbConnected = false) }
             appendLog("Operation completed successfully.")
