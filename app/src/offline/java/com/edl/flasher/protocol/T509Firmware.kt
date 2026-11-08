@@ -12,8 +12,8 @@ import java.io.InputStream
 object T509Firmware {
     private const val ASSET_DIR = "t509"
 
-    const val FDL1 = "fdl1-sign.bin"
-    const val FDL2 = "fdl2-sign.bin"
+    const val FDL1 = "fdl1-dl.bin"
+    const val FDL2 = "fdl2.bin"
     const val SPLLOADER = "splloader.bin"
 
     val ALL_FILES = listOf(FDL1, FDL2)

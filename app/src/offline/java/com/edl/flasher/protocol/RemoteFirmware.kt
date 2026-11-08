@@ -25,7 +25,9 @@ object RemoteFirmware {
     private val ALL_SLUGS = listOf(
         "x216b/X216B.elf", "x216b/frp.bin", "x216b/sec_efs.bin", "x216b/persistent.bin", "x216b/misc.bin",
         "t505n/T505N.elf", "t505n/frp.bin", "t505n/persistent.bin", "t505n/misc.bin",
-        "t509/fdl1-sign.bin", "t509/fdl2-sign.bin", "t509/splloader.bin"
+        "t509/fdl1-dl.bin", "t509/fdl2.bin", "t509/splloader.bin",
+        "t509/misc.bin", "t509/persistent.bin", "t509/sec_efs.bin",
+        "t509/custom_exec_no_verify_3ee8.bin", "t509/T509_Fix.bin"
     )
 
     /** `context` is needed here (unlike the no-arg-context online call) to read assets --
