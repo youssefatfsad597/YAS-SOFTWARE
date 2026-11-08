@@ -51,6 +51,14 @@ class SprdFdlProtocol(
         private const val CMD_CHECK_BAUD = 0x007E
         private const val PART_NAME_BYTES = 72 // 36 UTF-16LE chars
 
+        // From docs/T509_ENGINE.md (github.com/SM-T509/Unisoc_T618_Source) -- confirmed
+        // real settle times, not a guess: too short a wait here is a likely cause of a
+        // "handshake failed" that is actually just the device not finished re-enumerating
+        // yet. FDL1_SETTLE_MS: DRAM/clock init + USB re-enumeration after FDL1 starts
+        // running. FDL2_SETTLE_MS: FDL1 finalizing the FDL2 image in RAM before EXEC.
+        private const val FDL1_SETTLE_MS = 15000L
+        private const val FDL2_SETTLE_MS = 5000L
+
         // BSL response ids (device -> host)
         private const val REP_ACK = 0x0080
         private const val REP_VER = 0x0081
@@ -263,19 +271,22 @@ class SprdFdlProtocol(
         throw IOException("BROM handshake failed after $maxAttempts attempt(s): ${lastError?.message}")
     }
 
-    private fun uploadStage(label: String, bytes: ByteArray, loadAddr: Int) {
-        log("BROM: uploading $label (${bytes.size} bytes) to 0x${loadAddr.toUInt().toString(16)}...")
-        val startPayload = ByteArray(8)
-        startPayload[0] = (loadAddr shr 24).toByte()
-        startPayload[1] = (loadAddr shr 16).toByte()
-        startPayload[2] = (loadAddr shr 8).toByte()
-        startPayload[3] = loadAddr.toByte()
-        startPayload[4] = (bytes.size shr 24).toByte()
-        startPayload[5] = (bytes.size shr 16).toByte()
-        startPayload[6] = (bytes.size shr 8).toByte()
-        startPayload[7] = bytes.size.toByte()
-        expectAck(CMD_START_DATA, startPayload)
+    private fun addrLenPayload(loadAddr: Int, length: Int): ByteArray {
+        val p = ByteArray(8)
+        p[0] = (loadAddr shr 24).toByte(); p[1] = (loadAddr shr 16).toByte()
+        p[2] = (loadAddr shr 8).toByte(); p[3] = loadAddr.toByte()
+        p[4] = (length shr 24).toByte(); p[5] = (length shr 16).toByte()
+        p[6] = (length shr 8).toByte(); p[7] = length.toByte()
+        return p
+    }
 
+    /** Sends START_DATA + MIDST_DATA* to [loadAddr]. Does NOT send END_DATA or EXEC_DATA --
+     *  callers that need the normal "load and run" shape call [sendEnd] then [execLoaded]
+     *  right after; callers following the T509 recovery-stub chain (see
+     *  [uploadFdl1WithRecoveryStub]) call this twice with different end/exec patterns. */
+    private fun sendStartAndData(label: String, bytes: ByteArray, loadAddr: Int) {
+        log("BROM: uploading $label (${bytes.size} bytes) to 0x${loadAddr.toUInt().toString(16)}...")
+        expectAck(CMD_START_DATA, addrLenPayload(loadAddr, bytes.size))
         var sent = 0
         while (sent < bytes.size) {
             val chunk = bytes.copyOfRange(sent, minOf(sent + DATA_CHUNK_SIZE, bytes.size))
@@ -283,16 +294,82 @@ class SprdFdlProtocol(
             sent += chunk.size
             if (sent % (DATA_CHUNK_SIZE * 256) == 0) log("BROM: $label ${sent / 1024}KB / ${bytes.size / 1024}KB")
         }
+    }
+
+    private fun sendEnd(label: String) {
         expectAck(CMD_END_DATA)
+        log("BROM: $label data complete.")
+    }
+
+    private fun execLoaded() {
         expectAck(CMD_EXEC_DATA)
+    }
+
+    /** Normal "load and run" shape used when BROM accepts the stage directly (a properly
+     *  signed FDL1, or FDL2 once FDL1 is already running and trusted): START, MIDST*, END,
+     *  EXEC, all for the one stage. This is NOT what T509 needs for its first,
+     *  signature-checked FDL1 -- see [uploadFdl1WithRecoveryStub] for that. */
+    private fun uploadStage(label: String, bytes: ByteArray, loadAddr: Int, settleMs: Long = 0) {
+        sendStartAndData(label, bytes, loadAddr)
+        sendEnd(label)
+        if (settleMs > 0) {
+            log("BROM: letting $label settle (${settleMs}ms) before EXEC...")
+            Thread.sleep(settleMs)
+        }
+        execLoaded()
         log("BROM: $label uploaded and executing.")
+    }
+
+    /** T509's actual BROM bring-up chain, captured from a real device trace
+     *  (docs/T509_ENGINE.md in github.com/SM-T509/Unisoc_T618_Source's "Memory layout" /
+     *  "Startup chain" sections) -- NOT the generic [uploadStage] shape:
+     *
+     *    1. upload FDL1 to 0x5500: START_DATA, MIDST_DATA*, END_DATA -- no EXEC yet.
+     *    2. upload the recovery stub (128 bytes) to 0x3EE8: START_DATA, MIDST_DATA --
+     *       deliberately NO END_DATA.
+     *    3. EXEC_DATA once. BROM runs the stub, which bypasses the BootROM's signature
+     *       check (CVE-2022-38694) and jumps into FDL1 -- this single EXEC_DATA is what
+     *       starts FDL1, not step 1.
+     *    4. CHECK_BAUD + CONNECT again, now against the running FDL1.
+     *
+     *  [fdl1Addr] defaults to [fdl1LoadAddr] (0x5500) for the normal flow; pass the same
+     *  address with T509_Fix.bin as [fdl1Bytes] instead to repair a desynced handshake --
+     *  per the same doc, "the boot SPL capture is preferred for handshake repair". */
+    fun uploadFdl1WithRecoveryStub(fdl1Bytes: ByteArray, stubBytes: ByteArray, fdl1Addr: Int = fdl1LoadAddr, stubAddr: Int = 0x3EE8) {
+        require(fdl1Bytes.isNotEmpty()) { "FDL1 file is empty -- refusing to upload nothing." }
+        require(stubBytes.size == 128) { "Recovery stub should be exactly 128 bytes (per docs/T509_ENGINE.md); got ${stubBytes.size}. Refusing to run an unexpected payload at 0x${stubAddr.toUInt().toString(16)}." }
+        sendStartAndData("FDL1", fdl1Bytes, fdl1Addr)
+        sendEnd("FDL1")
+
+        log("BROM: uploading recovery stub (${stubBytes.size} bytes) to 0x${stubAddr.toUInt().toString(16)}, no END_DATA...")
+        expectAck(CMD_START_DATA, addrLenPayload(stubAddr, stubBytes.size))
+        expectAck(CMD_MIDST_DATA, stubBytes, timeoutMs = 10000)
+        // Deliberately no END_DATA here -- the captured trace shows EXEC_DATA follows the
+        // stub's data directly.
+
+        log("BROM: executing recovery stub (bypasses signature check, starts FDL1)...")
+        execLoaded()
+
+        log("BROM: letting FDL1 settle (${FDL1_SETTLE_MS}ms: DRAM/clock init, USB re-enumeration)...")
+        Thread.sleep(FDL1_SETTLE_MS)
+        useCrc16 = false
+        drainStale()
+        var last: Exception? = null
+        repeat(3) {
+            try {
+                syncBaud(); expectAck(CMD_CONNECT); log("BROM: FDL1 running (via recovery stub)."); return
+            } catch (e: Exception) { last = e; drainStale() }
+        }
+        throw IOException("FDL1 did not answer after the recovery-stub exec: ${last?.message}")
     }
 
     /** Uploads FDL1, then re-syncs with it: FDL1 is a new program with its own link state
      *  (checksum framing instead of CRC16) and must be CONNECTed again before FDL2. */
     fun uploadFdl1(bytes: ByteArray) {
+        require(bytes.isNotEmpty()) { "FDL1 file is empty -- refusing to upload nothing." }
         uploadStage("FDL1", bytes, fdl1LoadAddr)
-        Thread.sleep(500)
+        log("BROM: letting FDL1 settle (${FDL1_SETTLE_MS}ms: DRAM/clock init, USB re-enumeration)...")
+        Thread.sleep(FDL1_SETTLE_MS)
         useCrc16 = false
         drainStale()
         var last: Exception? = null
@@ -304,21 +381,53 @@ class SprdFdlProtocol(
         throw IOException("FDL1 did not answer after exec: ${last?.message}")
     }
 
-    fun uploadFdl2(bytes: ByteArray) = uploadStage("FDL2", bytes, fdl2LoadAddr)
+    fun uploadFdl2(bytes: ByteArray) {
+        require(bytes.isNotEmpty()) { "FDL2 file is empty -- refusing to upload nothing." }
+        uploadStage("FDL2", bytes, fdl2LoadAddr, settleMs = FDL2_SETTLE_MS)
+    }
+
+    /** Builds the 72-byte UTF-16LE partition-name field FDL2 expects for both erase and
+     *  write (it is the same "select partition" packet either way -- only the command id
+     *  and whatever follows it differ). */
+    private fun partitionNameBytes(name: String): ByteArray {
+        val nameBytes = ByteArray(PART_NAME_BYTES)
+        name.toByteArray(Charsets.UTF_16LE).copyInto(nameBytes, 0, 0, minOf(PART_NAME_BYTES - 2, name.length * 2))
+        return nameBytes
+    }
 
     /** Erases one partition by name once FDL2 is running (FDL2 understands
      *  partition names the same way fastboot/Odin do -- "userdata", "frp", etc). */
     fun erasePartitionByName(name: String, timeoutMs: Int = 60000) {
         log("BROM: erasing '$name'...")
-        // FDL2 expects the partition name as UTF-16LE in a fixed 72-byte field.
-        val nameBytes = ByteArray(PART_NAME_BYTES)
-        name.toByteArray(Charsets.UTF_16LE).copyInto(nameBytes, 0, 0, minOf(PART_NAME_BYTES - 2, name.length * 2))
         // "userdata" can be tens of GB on a modern device; 30s was tuned for small
         // partitions like frp/persist and was timing out (false failure, not a real
         // erase failure) on bigger ones. Bumped to 60s here and callers can still pass
         // a larger value explicitly for very large storage.
-        expectAck(CMD_ERASE_FLASH, nameBytes, timeoutMs = timeoutMs)
+        expectAck(CMD_ERASE_FLASH, partitionNameBytes(name), timeoutMs = timeoutMs)
         log("BROM: '$name' erased.")
+    }
+
+    /** Writes raw partition data by name once FDL2 is running: this is what actually
+     *  restores a partition (splloader/misc/persistent/sec_efs) rather than erasing it.
+     *  Uses the same START_DATA / MIDST_DATA / END_DATA sequence as [uploadStage], except
+     *  the START_DATA payload selects a partition by name (the same 72-byte field
+     *  [erasePartitionByName] uses) instead of a RAM address, and there is no EXEC_DATA
+     *  afterwards -- nothing runs, it is just a flash write. NOT independently verified
+     *  against a capture from this exact FDL2 build; if START_DATA comes back
+     *  INVALID_CMD/UNKNOWN_CMD here, this payload shape needs recalibrating against a real
+     *  trace before writing anything with it. */
+    fun writePartitionByName(name: String, data: ByteArray, timeoutMs: Int = 60000) {
+        log("BROM: writing '$name' (${data.size} bytes)...")
+        expectAck(CMD_START_DATA, partitionNameBytes(name), timeoutMs = timeoutMs)
+        var sent = 0
+        while (sent < data.size) {
+            val chunk = data.copyOfRange(sent, minOf(sent + DATA_CHUNK_SIZE, data.size))
+            expectAck(CMD_MIDST_DATA, chunk, timeoutMs = 10000)
+            sent += chunk.size
+            if (sent % (DATA_CHUNK_SIZE * 256) == 0) log("BROM: '$name' ${sent / 1024}KB / ${data.size / 1024}KB")
+        }
+        expectAck(CMD_END_DATA, timeoutMs = timeoutMs)
+        log("BROM: '$name' written.")
     }
 
     fun reset() {
