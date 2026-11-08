@@ -468,25 +468,32 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (hasFix) {
                 appendLog("=== T509_Fix.bin staged: repairing the FDL1 session too ===")
-                t509EnterBromAndLoadFdl(fdl1Slug = T509_FIX_SLUG)
-                appendLog("Handshake repaired, FDL1/FDL2 running.")
+                // Per docs/T509_ENGINE.md: "No partition is written in this flow" -- Fix
+                // Handshake stops at CHECK_BAUD + CONNECT against FDL1 and must NOT continue
+                // on into loading FDL2, which t509EnterBromAndLoadFdl() always does. That's
+                // an unnecessary extra ~5s settle plus another failure point that could keep
+                // a simple handshake repair from succeeding, for a step this flow doesn't need.
+                t509EnterBromAndLoadFdl1(fdl1Slug = T509_FIX_SLUG)
+                appendLog("Handshake repaired, FDL1 running.")
             } else {
                 appendLog("T509_Fix.bin not staged on the server -- stopped at the raw BROM handshake.")
             }
         }
     }
 
-    /** Opens BROM (if not already open) and brings up FDL1 -> FDL2, matching the real
-     *  captured T509 chain: if a recovery-stub payload is staged on the server, FDL1 is
-     *  started THROUGH the stub (see [SprdFdlProtocol.uploadFdl1WithRecoveryStub] -- upload
-     *  FDL1, upload the stub with no END_DATA, one EXEC_DATA runs the stub which bypasses
-     *  BROM's signature check and jumps into FDL1). Otherwise falls back to the plain
-     *  load-and-run shape, for a BROM build that accepts a signed FDL1 directly. Shared by
-     *  [t509ExitBrom] and [t509FormatFrp] so both go through BROM the same way.
+    /** Opens BROM (if not already open) and brings up FDL1 only, matching the real captured
+     *  T509 chain up through "CHECK_BAUD + CONNECT" against the running FDL1: if a
+     *  recovery-stub payload is staged on the server, FDL1 is started THROUGH the stub (see
+     *  [SprdFdlProtocol.uploadFdl1WithRecoveryStub] -- upload FDL1, upload the stub with no
+     *  END_DATA, one EXEC_DATA runs the stub which bypasses BROM's signature check and jumps
+     *  into FDL1). Otherwise falls back to the plain load-and-run shape, for a BROM build
+     *  that accepts a signed FDL1 directly. Does NOT load FDL2 and writes no partition --
+     *  see [t509EnterBromAndLoadFdl] for the full chain used by actions that do.
      *
-     *  [fdl1Slug] lets [t509FixHandshake] substitute T509_Fix.bin in FDL1's own 0x5500 slot
-     *  -- per docs/T509_ENGINE.md, that capture is "preferred for handshake repair". */
-    private suspend fun t509EnterBromAndLoadFdl(fdl1Slug: String = T509_FDL1_SLUG) {
+     *  [fdl1Slug] lets [t509FixHandshake] and [t509ExitBrom]'s splloader-missing fallback
+     *  substitute T509_Fix.bin in FDL1's own 0x5500 slot -- per docs/T509_ENGINE.md, that
+     *  capture is "preferred for handshake repair". */
+    private suspend fun t509EnterBromAndLoadFdl1(fdl1Slug: String = T509_FDL1_SLUG) {
         if (!_uiState.value.t509BromConnected) {
             val bromDevice = transport.findSprdBromDevice()
                 ?: throw IllegalStateException("No Unisoc BROM device detected. Use 'Force BROM' first.")
@@ -512,7 +519,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             sprdFdl.uploadFdl1(remoteFirmwareBytes(fdl1Slug))
         }
+    }
 
+    /** Opens BROM (if not already open) and brings up FDL1 -> FDL2, matching the real
+     *  captured T509 chain. Shared by [t509ExitBrom] and [t509FormatFrp] so both go through
+     *  BROM and load the full chain the same way -- both of those write a partition
+     *  afterwards, which needs FDL2 running. [t509FixHandshake] only needs the raw
+     *  handshake repaired, not a partition write, so it calls [t509EnterBromAndLoadFdl1]
+     *  directly instead and stops there, per docs/T509_ENGINE.md's "Fix Handshake" flow:
+     *  "No partition is written in this flow."
+     *
+     *  [fdl1Slug] is forwarded to [t509EnterBromAndLoadFdl1]. */
+    private suspend fun t509EnterBromAndLoadFdl(fdl1Slug: String = T509_FDL1_SLUG) {
+        t509EnterBromAndLoadFdl1(fdl1Slug)
         appendLog("=== Loading FDL2 ===")
         sprdFdl.uploadFdl2(remoteFirmwareBytes(T509_FDL2_SLUG))
     }
@@ -523,9 +542,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  missing/corrupt -- a bare reset only works if splloader is already fine), then
      *  reset. No partition other than splloader is touched; userdata is never erased.
      *
-     *  Falls back to a bare BSL reset (the old behavior) only if splloader.bin is not
-     *  staged on the server yet, since that at least still works for a device that is in
-     *  BROM for a reason OTHER than a broken splloader. */
+     *  Falls back to loading T509_Fix.bin into FDL1's own 0x5500 slot (same substitution
+     *  [t509FixHandshake] uses) when splloader.bin itself is not staged on the server yet --
+     *  per the reference engine, that is what it uses instead in that case, since a bare
+     *  reset does nothing for a device stuck in BROM specifically because its bootloader is
+     *  corrupt. Only if NEITHER file is staged does this fall all the way back to a bare BSL
+     *  reset (the old behavior), which at least still works for a device that is in BROM for
+     *  a reason OTHER than a broken splloader/bootloader. */
     fun t509ExitBrom() {
         runTask("T509 Exit BROM") {
             if (!_uiState.value.t509BromConnected && transport.findSprdBromDevice() == null) {
@@ -544,8 +567,18 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 appendLog("=== Writing splloader ===")
                 sprdFdl.writePartitionByName("splloader", remoteFirmwareBytes(T509_SPLLOADER_SLUG))
             } else {
-                appendLog("splloader.bin is not staged on the server -- sending a bare reset instead.")
-                appendLog("This only brings the device back if it was not stuck in BROM because of a broken bootloader.")
+                val hasFix = try {
+                    RemoteFirmware.catalog(context, licenseService).any { it.slug == T509_FIX_SLUG }
+                } catch (_: Exception) {
+                    false
+                }
+                if (hasFix) {
+                    appendLog("splloader.bin is not staged -- falling back to T509_Fix.bin in FDL1's own slot to repair the bootloader instead.")
+                    t509EnterBromAndLoadFdl(fdl1Slug = T509_FIX_SLUG)
+                } else {
+                    appendLog("Neither splloader.bin nor T509_Fix.bin is staged on the server -- sending a bare reset instead.")
+                    appendLog("This only brings the device back if it was not stuck in BROM because of a broken bootloader.")
+                }
             }
 
             appendLog("=== Rebooting ===")
