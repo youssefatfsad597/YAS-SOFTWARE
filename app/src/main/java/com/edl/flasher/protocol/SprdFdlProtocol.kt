@@ -49,6 +49,14 @@ class SprdFdlProtocol(
         private const val CMD_NORMAL_RESET = 0x0005
         private const val CMD_ERASE_FLASH = 0x000A
         private const val CMD_CHECK_BAUD = 0x007E
+        // Read-back verification (see [readPartitionByName]): CMD_READ_START selects the
+        // partition and declares how many bytes to read, then one CMD_READ_MIDST per chunk
+        // pulls data back the other way. Like the write-side partition framing below, these
+        // ids follow the documented BSL command set but have not been independently
+        // confirmed against a capture of this exact FDL2 build -- recalibrate if either
+        // comes back INVALID_CMD/UNKNOWN_CMD.
+        private const val CMD_READ_START = 0x0006
+        private const val CMD_READ_MIDST = 0x0007
         private const val PART_NAME_BYTES = 72 // 36 UTF-16LE chars
 
         // From docs/T509_ENGINE.md (github.com/SM-T509/Unisoc_T618_Source) -- confirmed
@@ -65,6 +73,7 @@ class SprdFdlProtocol(
         private const val REP_INVALID_CMD = 0x0082
         private const val REP_UNKNOWN_CMD = 0x0083
         private const val REP_OPERATION_FAILED = 0x0084
+        private const val REP_READ_DATA = 0x0085
 
         private const val DATA_CHUNK_SIZE = 1024
     }
@@ -407,6 +416,45 @@ class SprdFdlProtocol(
         log("BROM: '$name' erased.")
     }
 
+    private fun lengthPayload(length: Int): ByteArray = byteArrayOf(
+        (length shr 24).toByte(), (length shr 16).toByte(),
+        (length shr 8).toByte(), length.toByte()
+    )
+
+    /** Reads back [length] bytes previously written to partition [name] and returns them.
+     *  This is the other half of the write -> read-back comparison [writePartitionByName]
+     *  now performs on every write -- a write that is never read back can silently corrupt
+     *  a partition (bit flip, a USB hiccup mid-transfer) with the app still reporting
+     *  success. Mirrors the write path's name-selected START/MIDST/END shape, but the data
+     *  direction is reversed: CMD_READ_START selects the partition and declares how much to
+     *  read, then each CMD_READ_MIDST request pulls the next chunk back as a REP_READ_DATA
+     *  frame instead of acknowledging one we sent. Like [writePartitionByName]'s own
+     *  framing, this has not been independently verified against a capture of this exact
+     *  FDL2 build -- recalibrate if CMD_READ_START comes back INVALID_CMD/UNKNOWN_CMD. */
+    private fun readPartitionByName(name: String, length: Int, timeoutMs: Int = 60000): ByteArray {
+        expectAck(CMD_READ_START, partitionNameBytes(name) + lengthPayload(length), timeoutMs = timeoutMs)
+        val out = java.io.ByteArrayOutputStream(length)
+        var remaining = length
+        while (remaining > 0) {
+            sendFrame(CMD_READ_MIDST, ByteArray(0))
+            val (id, payload) = recvFrame(timeoutMs = 10000)
+            if (id != REP_READ_DATA) {
+                throw IOException(
+                    "BROM: expected REP_READ_DATA while reading back '$name', got 0x${id.toString(16)} " +
+                        "(${out.size()}/$length bytes read so far)"
+                )
+            }
+            if (payload.isEmpty()) {
+                throw IOException("BROM: '$name' read-back ended early (${out.size()}/$length bytes)")
+            }
+            out.write(payload)
+            remaining -= payload.size
+            if (out.size() % (DATA_CHUNK_SIZE * 256) == 0) log("BROM: '$name' read-back ${out.size() / 1024}KB / ${length / 1024}KB")
+        }
+        expectAck(CMD_END_DATA, timeoutMs = timeoutMs)
+        return out.toByteArray()
+    }
+
     /** Writes raw partition data by name once FDL2 is running: this is what actually
      *  restores a partition (splloader/misc/persistent/sec_efs) rather than erasing it.
      *  Uses the same START_DATA / MIDST_DATA / END_DATA sequence as [uploadStage], except
@@ -415,7 +463,13 @@ class SprdFdlProtocol(
      *  afterwards -- nothing runs, it is just a flash write. NOT independently verified
      *  against a capture from this exact FDL2 build; if START_DATA comes back
      *  INVALID_CMD/UNKNOWN_CMD here, this payload shape needs recalibrating against a real
-     *  trace before writing anything with it. */
+     *  trace before writing anything with it.
+     *
+     *  Every write is followed by a read-back comparison ([readPartitionByName]): without
+     *  it a corrupted write (bit corruption, a momentary USB drop mid-transfer) would be
+     *  reported as "written" even though flash actually holds something else. A mismatch
+     *  throws instead of returning normally, so a caller that only logs success on normal
+     *  return never gets to report it for data that didn't actually verify. */
     fun writePartitionByName(name: String, data: ByteArray, timeoutMs: Int = 60000) {
         log("BROM: writing '$name' (${data.size} bytes)...")
         expectAck(CMD_START_DATA, partitionNameBytes(name), timeoutMs = timeoutMs)
@@ -427,7 +481,25 @@ class SprdFdlProtocol(
             if (sent % (DATA_CHUNK_SIZE * 256) == 0) log("BROM: '$name' ${sent / 1024}KB / ${data.size / 1024}KB")
         }
         expectAck(CMD_END_DATA, timeoutMs = timeoutMs)
-        log("BROM: '$name' written.")
+        log("BROM: '$name' written, verifying with a read-back...")
+
+        val readBack = readPartitionByName(name, data.size, timeoutMs)
+        if (readBack.size != data.size) {
+            throw IOException(
+                "BROM: '$name' read-back size mismatch (wrote ${data.size} bytes, read back ${readBack.size}) " +
+                    "-- write did not verify, partition may be corrupt"
+            )
+        }
+        for (i in data.indices) {
+            if (readBack[i] != data[i]) {
+                throw IOException(
+                    "BROM: '$name' read-back mismatch at offset $i " +
+                        "(wrote 0x${"%02x".format(data[i])}, read 0x${"%02x".format(readBack[i])}) " +
+                        "-- write did not verify, partition may be corrupt"
+                )
+            }
+        }
+        log("BROM: '$name' written and verified (read-back matches).")
     }
 
     fun reset() {
