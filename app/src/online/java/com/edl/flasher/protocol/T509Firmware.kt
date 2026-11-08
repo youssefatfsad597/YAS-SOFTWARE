@@ -29,8 +29,8 @@ object T509Firmware {
     private const val ASSET_DIR = "t509"
     private const val ENC_SUFFIX = ".enc"
 
-    const val FDL1 = "fdl1-sign.bin"
-    const val FDL2 = "fdl2-sign.bin"
+    const val FDL1 = "fdl1-dl.bin"
+    const val FDL2 = "fdl2.bin"
     const val SPLLOADER = "splloader.bin"
 
     /** Required for the BROM upload sequence in [EdlViewModel.t509FormatFrp]. */
