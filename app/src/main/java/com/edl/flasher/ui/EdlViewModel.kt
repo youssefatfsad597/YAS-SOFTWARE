@@ -410,6 +410,21 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
+    /** Forces the NEXT T509 operation to start completely fresh (re-detect the device,
+     *  re-open USB, re-handshake from zero) instead of trusting whatever t509BromConnected
+     *  says. This is called whenever a T509 operation fails partway through FDL1/FDL2/a
+     *  partition write, because leaving t509BromConnected = true after that point let the
+     *  next button press skip re-opening the device entirely and try to talk FDL1 straight
+     *  into a session whose real state is now unknown (FDL2 may have halted after an
+     *  OPERATION_FAILED, or the device may have silently dropped off USB) -- this was
+     *  confirmed as the actual cause of a "no response within 1500ms" failure on an Exit
+     *  BROM run that came right after an earlier FRP + MDM run had already failed. */
+    private fun t509ResetSessionAfterFailure() {
+        runCatching { sprdFdl.resetSession() }
+        runCatching { transport.close() }
+        _uiState.update { it.copy(t509BromConnected = false, usbConnected = false) }
+    }
+
     fun t509ForceBrom() {
         runTask("T509 Force BROM") {
             if (tryOpenBrom()) return@runTask
@@ -453,7 +468,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  is done, so the button's own result is a device that actually left BROM with the
      *  repair applied, instead of one sitting in a repaired-but-idle FDL1 session. */
     fun t509FixHandshake() {
-        runTask("T509 Fix Handshake") {
+        runTask("T509 Fix Handshake") { try {
             appendLog("Resetting BROM session state...")
             sprdFdl.resetSession()
             transport.close()
@@ -500,7 +515,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             transport.close()
             _uiState.update { it.copy(t509BromConnected = false, usbConnected = false, deviceDescription = "") }
             appendLog("Device released from BROM. It should reboot into its regular bootloader/Android.")
-        }
+        } catch (e: Exception) { t509ResetSessionAfterFailure(); throw e } }
     }
 
     /** Opens BROM (if not already open) and brings up FDL1 only, matching the real captured
@@ -572,7 +587,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  reset (the old behavior), which at least still works for a device that is in BROM for
      *  a reason OTHER than a broken splloader/bootloader. */
     fun t509ExitBrom() {
-        runTask("T509 Exit BROM") {
+        runTask("T509 Exit BROM") { try {
             if (!_uiState.value.t509BromConnected && transport.findSprdBromDevice() == null) {
                 appendLog("Not in BROM mode -- nothing to exit.")
                 return@runTask
@@ -609,7 +624,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             transport.close()
             _uiState.update { it.copy(t509BromConnected = false, usbConnected = false, deviceDescription = "") }
             appendLog("Device released from BROM. It should reboot into its regular bootloader/Android.")
-        }
+        } catch (e: Exception) { t509ResetSessionAfterFailure(); throw e } }
     }
 
     /** "FRP + MDM": matches github.com/SM-T509/Unisoc_T618_Source's actual flow exactly --
@@ -620,7 +635,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  destructive to those four partitions specifically -- keep [requireOperationAuthorized]
      *  in front of it. */
     fun t509FormatFrp() {
-        runTask("T509 FRP + MDM") {
+        runTask("T509 FRP + MDM") { try {
             requireOperationAuthorized("flash_frp_t509")
 
             val targets = listOf(
@@ -651,7 +666,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             transport.close()
             _uiState.update { it.copy(t509BromConnected = false, usbConnected = false) }
             appendLog("Operation completed successfully.")
-        }
+        } catch (e: Exception) { t509ResetSessionAfterFailure(); throw e } }
     }
 
     fun setStorageType(type: StorageType) {
