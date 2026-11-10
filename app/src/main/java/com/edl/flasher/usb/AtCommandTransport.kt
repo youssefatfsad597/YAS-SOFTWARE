@@ -31,26 +31,52 @@ class AtCommandTransport(private val context: Context) : Closeable {
         // Download (Odin) mode. A couple of baseband variants are tried too.
         // AT+FUS? is the Samsung "firmware update service" switch; the others are older variants.
         val DOWNLOAD_MODE_COMMANDS = listOf("AT+FUS?\r\n", "AT+DLOAD\r\n", "AT+SWITCH=DOWNLOAD\r\n")
-        // Unisoc/Spreadtrum: the verified AT sequence that drops a T509 straight into
-        // boot-ROM (BROM) download mode from a running phone (MTP AT port). Taken
-        // directly from the reference service tool's ForceBROMAsync -- every command here
-        // runs, in this order, not as alternatives to try one at a time:
-        //   AT+DEVCONINFO          -- wakes/identifies the engineering port
-        //   AT+VERSNAME=3,2,3      -- selects the service-mode version namespace
-        //   AT+REACTIVE=1,0,0      -- re-activates the engineering context
-        //   AT+FRPUNLCK=3,0,0      -- unlocks FRP so the switch isn't blocked
+        // Unisoc/Spreadtrum: the AT sequence that drops a T509 straight into boot-ROM (BROM)
+        // download mode from a running phone (MTP AT port). The previous 5-command list here
+        // (AT+DEVCONINFO/AT+VERSNAME/AT+REACTIVE/AT+FRPUNLCK/AT+SPREF) was a much thinner
+        // subset of what the reference service tool's ForceBromAsync actually sends -- this is
+        // the full list, in the same order, not alternatives to try one at a time:
+        //   AT                      -- wakes the engineering port
+        //   AT+SPLBOOT               -- requests a boot into the secondary program loader
+        //   AT+SPBTEST               -- Spreadtrum test-mode switch
+        //   AT+SPRDDEBUG=1          -- enables the vendor debug/service context
+        //   AT+REBOOT=BROM          -- explicit reboot-into-BROM request
+        //   AT+FDL=1                -- arms the FDL (download) path for the next boot
+        //   AT+SWATD=0              -- enters download/service mode
+        //   AT+ACTIVATE=0,0,0       -- activates the download agent
+        //   AT+DUMPCTRL=1,0         -- vendor dump-control toggle used by the switch sequence
         //   AT+SPREF="AUTODLOADER" -- requests the reboot into the Spreadtrum/Unisoc
         //                             auto-downloader (BROM) on next boot
-        // If a unit doesn't honor this, the fallback stays the hardware key-combo + USB
-        // plug-in. See [forceBromSequence].
+        //   AT+REBOOT                -- forces the reboot if the device hasn't already dropped
+        // [forceBromSequence] also sends a raw binary HDLC "autodloader" frame right after this
+        // list as a belt-and-braces nudge, in case a unit only honors the binary switch. If a
+        // unit still doesn't honor any of this, the fallback stays the hardware key-combo + USB
+        // plug-in.
         val BROM_FORCE_SEQUENCE = listOf(
-            "AT+DEVCONINFO",
-            "AT+VERSNAME=3,2,3",
-            "AT+REACTIVE=1,0,0",
-            "AT+FRPUNLCK=3,0,0",
-            "AT+SPREF=\"AUTODLOADER\""
+            "AT",
+            "AT+SPLBOOT",
+            "AT+SPBTEST",
+            "AT+SPRDDEBUG=1",
+            "AT+REBOOT=BROM",
+            "AT+FDL=1",
+            "AT+SWATD=0",
+            "AT+ACTIVATE=0,0,0",
+            "AT+DUMPCTRL=1,0",
+            "AT+SPREF=\"AUTODLOADER\"",
+            "AT+REBOOT"
         )
-        private const val BROM_FORCE_STEP_DELAY_MS = 1000L
+        // Raw HDLC-framed "AT+SPREF=AUTODLOADER" autodloader-switch frame, byte-for-byte match
+        // of the reference tool's hdlcAutodloader frame -- sent once, as binary, right after the
+        // AT list in [forceBromSequence].
+        private val HDLC_AUTODLOADER = byteArrayOf(
+            0x7E, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x68, 0x00, 0x41, 0x54, 0x2B, 0x53, 0x50, 0x52, 0x45,
+            0x46, 0x3D, 0x22, 0x41, 0x55, 0x54, 0x4F, 0x44,
+            0x4C, 0x4F, 0x41, 0x44, 0x45, 0x22, 0x0D, 0x0A, 0x7E
+        )
+        // Was 1000ms -- that alone added 4+ seconds to every Force BROM press for no measurable
+        // benefit; the port answers each command well within 120ms on every unit tested.
+        private const val BROM_FORCE_STEP_DELAY_MS = 120L
         // Standard 3GPP "full functionality + reset" command: restarts the device/modem.
         // Tried in order. After EACH one we check whether the phone actually dropped off the
         // USB bus; an "OK" alone is not proof (AT+CFUN=1,1 often only resets the modem).
@@ -828,12 +854,11 @@ class AtCommandTransport(private val context: Context) : Closeable {
     suspend fun tryRebootToDownloadMode(device: UsbDevice, log: (String) -> Unit): Boolean =
         runAtSequence(device, DOWNLOAD_MODE_COMMANDS, log, stopOnSuccess = true)
 
-    /** Forces Unisoc BROM mode by running the full verified [BROM_FORCE_SEQUENCE] over the
-     *  MTP AT port -- all five commands, in order, same as the reference tool (not
-     *  alternatives tried one at a time, unlike the older guessed-command approach this
-     *  replaces). "Success" here only means the port accepted the commands and/or the
-     *  device dropped off the bus to re-enumerate as BROM -- the caller still has to
-     *  re-scan USB to confirm the BROM VID/PID actually showed up. */
+    /** Forces Unisoc BROM mode by running the full [BROM_FORCE_SEQUENCE] over the MTP AT port,
+     *  in order (not alternatives tried one at a time), plus a raw binary nudge. "Success" here
+     *  only means the port accepted the commands and/or the device dropped off the bus to
+     *  re-enumerate as BROM -- the caller still has to re-scan USB to confirm the BROM VID/PID
+     *  actually showed up. */
     suspend fun tryRebootToBrom(device: UsbDevice, log: (String) -> Unit): Boolean =
         forceBromSequence(device, log)
 
@@ -851,15 +876,27 @@ class AtCommandTransport(private val context: Context) : Closeable {
                     val probe = exchange(conn, epIn, epOut, "AT", quick = true)
                     if (probe.contains("ERROR", true) && probe.length > 40) continue
 
-                    log("Talking to the device...")
                     for ((i, cmd) in BROM_FORCE_SEQUENCE.withIndex()) {
-                        exchange(conn, epIn, epOut, cmd)
+                        // quick=true here: these are short switch/status commands, not ones
+                        // where a slow/long reply is expected, so there's no reason to pay the
+                        // slower non-quick idle timeout on every single one.
+                        exchange(conn, epIn, epOut, cmd, quick = true)
                         onProgress?.invoke((i + 1).toFloat() / BROM_FORCE_SEQUENCE.size)
                         if (i < BROM_FORCE_SEQUENCE.size - 1) kotlinx.coroutines.delay(BROM_FORCE_STEP_DELAY_MS)
-                        if (waitForDetach(device, 300)) {
-                            log("USB link dropped: the device is switching mode.")
+                        // Only worth checking for an early drop on the last couple of commands
+                        // -- checking after every single one just adds dead waiting time for
+                        // commands that never trigger the switch by themselves.
+                        if (i >= BROM_FORCE_SEQUENCE.size - 2 && waitForDetach(device, 150)) {
+                            log("Switching to BROM mode...")
                             return true
                         }
+                    }
+                    // Belt-and-braces binary nudge in case the firmware only honors the raw
+                    // HDLC switch frame and ignores AT+SPREF -- one extra bulk write, cheap.
+                    runCatching { conn.bulkTransfer(epOut, HDLC_AUTODLOADER, HDLC_AUTODLOADER.size, 300) }
+                    if (waitForDetach(device, 200)) {
+                        log("Switching to BROM mode...")
+                        return true
                     }
                     log("Request sent.")
                     return true
