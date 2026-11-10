@@ -236,6 +236,18 @@ class EdlUsbTransport(private val context: Context) : Closeable {
         return false
     }
 
+    // Standard USB "clear a halted endpoint" control request (bmRequestType=host-to-device,
+    // standard, recipient=endpoint; bRequest=CLEAR_FEATURE; wValue=ENDPOINT_HALT). Some T509
+    // units briefly stall the bulk endpoint right after a mode switch (e.g. right after the
+    // recovery-stub EXEC_DATA hijacks control flow) -- the device is still attached and
+    // responds to this control request, but every bulkTransfer on that endpoint keeps failing
+    // until it's cleared. This was previously surfacing as "USB Bulk Write failed at offset 0"
+    // with no retry at all.
+    private fun clearHalt(endpoint: UsbEndpoint) {
+        val conn = connection ?: return
+        runCatching { conn.controlTransfer(0x02, 0x01, 0x00, endpoint.address, null, 0, 1000) }
+    }
+
     @Throws(IOException::class)
     fun write(data: ByteArray, offset: Int = 0, length: Int = data.size - offset, timeoutMs: Int = 60000) {
         val conn = connection ?: throw IOException("USB connection not open")
@@ -244,7 +256,14 @@ class EdlUsbTransport(private val context: Context) : Closeable {
         var bytesSent = 0
         while (bytesSent < length) {
             val chunk = min(USB_CHUNK_LIMIT, length - bytesSent)
-            val transferred = conn.bulkTransfer(outEndpoint, data, offset + bytesSent, chunk, timeoutMs)
+            var transferred = conn.bulkTransfer(outEndpoint, data, offset + bytesSent, chunk, timeoutMs)
+            if (transferred < 0 && isDeviceAttached()) {
+                // One recovery attempt: clear a possibly-halted endpoint and retry this same
+                // chunk once before giving up.
+                clearHalt(outEndpoint)
+                Thread.sleep(150)
+                transferred = conn.bulkTransfer(outEndpoint, data, offset + bytesSent, chunk, timeoutMs)
+            }
             if (transferred < 0) {
                 if (!isDeviceAttached()) {
                     close()
