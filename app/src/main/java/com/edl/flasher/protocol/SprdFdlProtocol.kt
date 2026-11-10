@@ -74,6 +74,10 @@ class SprdFdlProtocol(
         private const val REP_UNKNOWN_CMD = 0x0083
         private const val REP_OPERATION_FAILED = 0x0084
         private const val REP_READ_DATA = 0x0085
+        // Fourth id WaitAckAsync (reference SprdFdlProtocol.cs) accepts as an ack; not
+        // otherwise documented here, kept as a named constant rather than a bare 0x96 so a
+        // future reader doesn't have to go re-derive where it came from.
+        private const val REP_ALT_ACK = 0x0096
 
         // Per-stage MIDST_DATA chunk size. This must match what the running loader on the
         // device actually expects -- it is NOT a free tuning knob. The reference tool's own
@@ -219,7 +223,12 @@ class SprdFdlProtocol(
         sendFrame(cmdId, payload)
         val (id, resp) = recvFrame(timeoutMs)
         when (id) {
-            REP_ACK -> return resp
+            // The reference tool's own WaitAckAsync (SprdFdlProtocol.cs) treats 0x80, 0x81,
+            // 0x93, and 0x96 all as a successful ack for a START_DATA/MIDST_DATA/END_DATA/
+            // ERASE_FLASH exchange, not just 0x80 -- some FDL2 builds reply with one of the
+            // others here. Being stricter than that (the previous behavior: REP_ACK only)
+            // turned a legitimate ack into a thrown "unexpected response" error.
+            REP_ACK, REP_VER, REP_READ_DATA, REP_ALT_ACK -> return resp
             REP_INVALID_CMD -> throw IOException("BROM: device reported INVALID_CMD for 0x${cmdId.toString(16)}$label")
             REP_UNKNOWN_CMD -> throw IOException("BROM: device reported UNKNOWN_CMD for 0x${cmdId.toString(16)}$label")
             REP_OPERATION_FAILED -> throw IOException("BROM: operation failed for 0x${cmdId.toString(16)}$label")
@@ -472,6 +481,21 @@ class SprdFdlProtocol(
         (length shr 8).toByte(), length.toByte()
     )
 
+    /** The reference tool's WritePartitionAsync/ReadPartitionDataAsync (SprdFdlProtocol.cs)
+     *  build this field with C#'s `BitConverter.GetBytes((uint)length)`, which is
+     *  LITTLE-endian on every host .NET actually runs that desktop tool on (x86/x64/ARM64
+     *  are all little-endian) -- unlike [addrLenPayload]'s big-endian loader address+length
+     *  field used for FDL1/FDL2 upload elsewhere in this file, which is a different command
+     *  (START_DATA to a RAM address) handled by different code (BROM/FDL1 itself, not FDL2's
+     *  partition layer) and is not necessarily encoded the same way. Not independently
+     *  verified against a real capture of the partition-write command specifically -- if
+     *  START_DATA still comes back INVALID_CMD/UNKNOWN_CMD after this, try [lengthPayload]
+     *  (big-endian) instead. */
+    private fun littleEndianLengthPayload(length: Int): ByteArray = byteArrayOf(
+        length.toByte(), (length shr 8).toByte(),
+        (length shr 16).toByte(), (length shr 24).toByte()
+    )
+
     /** Reads back [length] bytes previously written to partition [name] and returns them.
      *  This is the other half of the write -> read-back comparison [writePartitionByName]
      *  now performs on every write -- a write that is never read back can silently corrupt
@@ -483,7 +507,7 @@ class SprdFdlProtocol(
      *  framing, this has not been independently verified against a capture of this exact
      *  FDL2 build -- recalibrate if CMD_READ_START comes back INVALID_CMD/UNKNOWN_CMD. */
     private fun readPartitionByName(name: String, length: Int, timeoutMs: Int = 60000): ByteArray {
-        expectAck(CMD_READ_START, partitionNameBytes(name) + lengthPayload(length), timeoutMs = timeoutMs, context = "READ_START '$name'")
+        expectAck(CMD_READ_START, partitionNameBytes(name) + littleEndianLengthPayload(length), timeoutMs = timeoutMs, context = "READ_START '$name'")
         val out = java.io.ByteArrayOutputStream(length)
         var remaining = length
         while (remaining > 0) {
@@ -523,7 +547,17 @@ class SprdFdlProtocol(
      *  return never gets to report it for data that didn't actually verify. */
     fun writePartitionByName(name: String, data: ByteArray, timeoutMs: Int = 60000) {
         log("Writing '$name' (${data.size} bytes)...")
-        expectAck(CMD_START_DATA, partitionNameBytes(name), timeoutMs = timeoutMs, context = "START_DATA '$name' (selecting partition, size=${data.size})")
+        // The reference tool's WritePartitionAsync (SprdFdlProtocol.cs) sends the partition
+        // name AND the data length together in START_DATA -- 76 bytes (72-byte name + 4-byte
+        // length), not the name alone. Sending only the name here was unverified (see the
+        // doc comment above) and is the likely cause of a START_DATA that comes back
+        // INVALID_CMD/UNKNOWN_CMD for a real FDL2 build expecting the length up front.
+        expectAck(
+            CMD_START_DATA,
+            partitionNameBytes(name) + littleEndianLengthPayload(data.size),
+            timeoutMs = timeoutMs,
+            context = "START_DATA '$name' (selecting partition, size=${data.size})"
+        )
         var sent = 0
         while (sent < data.size) {
             val chunk = data.copyOfRange(sent, minOf(sent + FDL2_CHUNK_SIZE, data.size))
