@@ -75,7 +75,18 @@ class SprdFdlProtocol(
         private const val REP_OPERATION_FAILED = 0x0084
         private const val REP_READ_DATA = 0x0085
 
-        private const val DATA_CHUNK_SIZE = 1024
+        // Per-stage MIDST_DATA chunk size. This must match what the running loader on the
+        // device actually expects -- it is NOT a free tuning knob. The reference tool's own
+        // SPRD BROM client (SprdBromProtocol.cs, ChunkSize) uses 528 bytes while BROM/FDL1 is
+        // the active stage and switches to 2112 bytes only once FDL2 is running
+        // (_hdlc.SetFdlMode(); _options.ChunkSize = 2112). The previous flat 1024-byte chunk
+        // size for every stage, including the FDL1 upload, does not match either of those and
+        // is the likely cause of a device that ACKs START_DATA but then never ACKs the first
+        // MIDST_DATA chunk (seen as "BROM: no response within 10000ms" right after "uploading
+        // FDL1 to..." in the log) -- the firmware is waiting for a 528-byte packet and never
+        // gets one.
+        private const val FDL1_CHUNK_SIZE = 528
+        private const val FDL2_CHUNK_SIZE = 2112
     }
 
     /** BROM frames carry CRC16-CCITT; once FDL1 is running the frames carry the 16-bit
@@ -289,19 +300,39 @@ class SprdFdlProtocol(
         return p
     }
 
-    /** Sends START_DATA + MIDST_DATA* to [loadAddr]. Does NOT send END_DATA or EXEC_DATA --
-     *  callers that need the normal "load and run" shape call [sendEnd] then [execLoaded]
-     *  right after; callers following the T509 recovery-stub chain (see
-     *  [uploadFdl1WithRecoveryStub]) call this twice with different end/exec patterns. */
-    private fun sendStartAndData(label: String, bytes: ByteArray, loadAddr: Int) {
+    /** Sends one MIDST_DATA chunk, retrying up to 3 times (matching the reference tool's own
+     *  retry loop) before giving up -- a single dropped ACK on an otherwise healthy link
+     *  used to fail the whole transfer immediately. */
+    private fun sendMidstChunkWithRetry(chunk: ByteArray, attempts: Int = 3) {
+        var lastError: Exception? = null
+        repeat(attempts) { attempt ->
+            try {
+                if (attempt > 0) Thread.sleep(100)
+                expectAck(CMD_MIDST_DATA, chunk, timeoutMs = 10000)
+                return
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IOException("MIDST_DATA failed for an unknown reason")
+    }
+
+    /** Sends START_DATA + MIDST_DATA* to [loadAddr], using [chunkSize] for every MIDST_DATA
+     *  packet -- this MUST match what the currently-running loader expects (528 bytes while
+     *  BROM/FDL1 is active, 2112 once FDL2 is running; see [FDL1_CHUNK_SIZE]/[FDL2_CHUNK_SIZE]).
+     *  Does NOT send END_DATA or EXEC_DATA -- callers that need the normal "load and run" shape
+     *  call [sendEnd] then [execLoaded] right after; callers following the T509 recovery-stub
+     *  chain (see [uploadFdl1WithRecoveryStub]) call this twice with different end/exec
+     *  patterns. */
+    private fun sendStartAndData(label: String, bytes: ByteArray, loadAddr: Int, chunkSize: Int = FDL1_CHUNK_SIZE) {
         log("BROM: uploading $label (${bytes.size} bytes) to 0x${loadAddr.toUInt().toString(16)}...")
         expectAck(CMD_START_DATA, addrLenPayload(loadAddr, bytes.size))
         var sent = 0
         while (sent < bytes.size) {
-            val chunk = bytes.copyOfRange(sent, minOf(sent + DATA_CHUNK_SIZE, bytes.size))
-            expectAck(CMD_MIDST_DATA, chunk, timeoutMs = 10000)
+            val chunk = bytes.copyOfRange(sent, minOf(sent + chunkSize, bytes.size))
+            sendMidstChunkWithRetry(chunk)
             sent += chunk.size
-            if (sent % (DATA_CHUNK_SIZE * 256) == 0) log("BROM: $label ${sent / 1024}KB / ${bytes.size / 1024}KB")
+            if (sent % (chunkSize * 256) == 0) log("BROM: $label ${sent / 1024}KB / ${bytes.size / 1024}KB")
         }
     }
 
@@ -318,8 +349,8 @@ class SprdFdlProtocol(
      *  signed FDL1, or FDL2 once FDL1 is already running and trusted): START, MIDST*, END,
      *  EXEC, all for the one stage. This is NOT what T509 needs for its first,
      *  signature-checked FDL1 -- see [uploadFdl1WithRecoveryStub] for that. */
-    private fun uploadStage(label: String, bytes: ByteArray, loadAddr: Int, settleMs: Long = 0) {
-        sendStartAndData(label, bytes, loadAddr)
+    private fun uploadStage(label: String, bytes: ByteArray, loadAddr: Int, settleMs: Long = 0, chunkSize: Int = FDL1_CHUNK_SIZE) {
+        sendStartAndData(label, bytes, loadAddr, chunkSize)
         sendEnd(label)
         if (settleMs > 0) {
             log("BROM: letting $label settle (${settleMs}ms) before EXEC...")
@@ -352,7 +383,9 @@ class SprdFdlProtocol(
 
         log("BROM: uploading recovery stub (${stubBytes.size} bytes) to 0x${stubAddr.toUInt().toString(16)}, no END_DATA...")
         expectAck(CMD_START_DATA, addrLenPayload(stubAddr, stubBytes.size))
-        expectAck(CMD_MIDST_DATA, stubBytes, timeoutMs = 10000)
+        // The stub (128 bytes) is well under one FDL1-stage chunk (528 bytes) either way, but
+        // go through the same retry helper as every other MIDST_DATA send for consistency.
+        sendMidstChunkWithRetry(stubBytes)
         // Deliberately no END_DATA here -- the captured trace shows EXEC_DATA follows the
         // stub's data directly.
 
@@ -392,7 +425,7 @@ class SprdFdlProtocol(
 
     fun uploadFdl2(bytes: ByteArray) {
         require(bytes.isNotEmpty()) { "FDL2 file is empty -- refusing to upload nothing." }
-        uploadStage("FDL2", bytes, fdl2LoadAddr, settleMs = FDL2_SETTLE_MS)
+        uploadStage("FDL2", bytes, fdl2LoadAddr, settleMs = FDL2_SETTLE_MS, chunkSize = FDL2_CHUNK_SIZE)
     }
 
     /** Builds the 72-byte UTF-16LE partition-name field FDL2 expects for both erase and
@@ -449,7 +482,7 @@ class SprdFdlProtocol(
             }
             out.write(payload)
             remaining -= payload.size
-            if (out.size() % (DATA_CHUNK_SIZE * 256) == 0) log("BROM: '$name' read-back ${out.size() / 1024}KB / ${length / 1024}KB")
+            if (out.size() % (FDL2_CHUNK_SIZE * 256) == 0) log("BROM: '$name' read-back ${out.size() / 1024}KB / ${length / 1024}KB")
         }
         expectAck(CMD_END_DATA, timeoutMs = timeoutMs)
         return out.toByteArray()
@@ -475,10 +508,10 @@ class SprdFdlProtocol(
         expectAck(CMD_START_DATA, partitionNameBytes(name), timeoutMs = timeoutMs)
         var sent = 0
         while (sent < data.size) {
-            val chunk = data.copyOfRange(sent, minOf(sent + DATA_CHUNK_SIZE, data.size))
-            expectAck(CMD_MIDST_DATA, chunk, timeoutMs = 10000)
+            val chunk = data.copyOfRange(sent, minOf(sent + FDL2_CHUNK_SIZE, data.size))
+            sendMidstChunkWithRetry(chunk)
             sent += chunk.size
-            if (sent % (DATA_CHUNK_SIZE * 256) == 0) log("BROM: '$name' ${sent / 1024}KB / ${data.size / 1024}KB")
+            if (sent % (FDL2_CHUNK_SIZE * 256) == 0) log("BROM: '$name' ${sent / 1024}KB / ${data.size / 1024}KB")
         }
         expectAck(CMD_END_DATA, timeoutMs = timeoutMs)
         log("BROM: '$name' written, verifying with a read-back...")
