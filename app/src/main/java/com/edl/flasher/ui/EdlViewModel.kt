@@ -393,18 +393,25 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  No software command is universal across Unisoc basebands, so if neither works
      *  the fallback stays the hardware key-combo + USB plug-in, same as any other
      *  Unisoc repair tool. */
+    /** Opens and handshakes an already-BROM-enumerated device, if one is on the bus. Used by
+     *  both [t509ForceBrom] and the automatic-detection path in [handleNewUsbDevice] -- a T509
+     *  that was already in BROM mode when it got plugged in (or that re-enumerates as BROM on
+     *  its own) used to only get a generic "Recognized: ..." log line with nothing actually
+     *  opened/handshaked, so t509BromConnected stayed false and every BROM button (especially
+     *  Exit BROM, which checks that flag) silently did nothing until some OTHER button
+     *  happened to call this first. */
+    private suspend fun tryOpenBrom(): Boolean {
+        val bromDevice = transport.findSprdBromDevice() ?: return false
+        val opened = transport.requestPermissionAndOpen(bromDevice)
+        if (!opened) return false
+        sprdFdl.connect()
+        _uiState.update { it.copy(t509BromConnected = true, usbConnected = true, deviceDescription = "Unisoc BROM") }
+        appendLog("Device is in BROM mode and handshaked.")
+        return true
+    }
+
     fun t509ForceBrom() {
         runTask("T509 Force BROM") {
-            suspend fun tryOpenBrom(): Boolean {
-                val bromDevice = transport.findSprdBromDevice() ?: return false
-                val opened = transport.requestPermissionAndOpen(bromDevice)
-                if (!opened) return false
-                sprdFdl.connect()
-                _uiState.update { it.copy(t509BromConnected = true, usbConnected = true, deviceDescription = "Unisoc BROM") }
-                appendLog("Device is in BROM mode and handshaked.")
-                return true
-            }
-
             if (tryOpenBrom()) return@runTask
 
             val mtpDevices = MtpInfoReader.findMtpDevices(context)
@@ -962,6 +969,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            dev.vendorId == EdlUsbTransport.SPRD_BROM_VID && dev.productId in EdlUsbTransport.SPRD_BROM_PIDS -> {
+                if (_uiState.value.t509BromConnected) return
+                if (!tryOpenBrom()) appendLog("Recognized: ${describeUsb(dev)}")
+            }
+
             else -> appendLog("Recognized: ${describeUsb(dev)}")
         }
     }
@@ -1034,12 +1046,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         RemoteFirmware.readAllBytes(context, licenseService, slug)
     } catch (e: RemoteFirmware.DownloadDenied) {
         throw IllegalStateException("رفض الخادم تحميل الملف ($slug): ${e.status}")
+    } catch (e: java.net.UnknownHostException) {
+        // This is the device running the app having no internet connection right now (DNS
+        // lookup failed), not a server-side or protocol error -- the raw exception message
+        // ("Unable to resolve host...") is confusing and not actionable as shown.
+        throw IllegalStateException("لا يوجد اتصال بالإنترنت في الجهاز اللي شغال عليه التطبيق. تأكد من الاتصال وأعد المحاولة.")
     }
 
     private suspend fun remoteFirmwareStream(slug: String): InputStream = try {
         RemoteFirmware.openStream(context, licenseService, slug)
     } catch (e: RemoteFirmware.DownloadDenied) {
         throw IllegalStateException("رفض الخادم تحميل الملف ($slug): ${e.status}")
+    } catch (e: java.net.UnknownHostException) {
+        throw IllegalStateException("لا يوجد اتصال بالإنترنت في الجهاز اللي شغال عليه التطبيق. تأكد من الاتصال وأعد المحاولة.")
     }
 
     /** Looks up each slug's size via the server catalog in one call. Doubles as an
