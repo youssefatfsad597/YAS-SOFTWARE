@@ -1467,7 +1467,15 @@ private const val X216B_ADB_BUTTON_LABEL = "X216B Remove KNOX"
 // the device's anti-tamper lock ("Device Services was uninstalled without authorisation"),
 // which then needs the owning service/carrier to unlock -- this list only touches the
 // on-device Knox container/feature packages themselves.
+// Skips the initial setup wizard and reboots at the end -- this was previously missing: the
+// command only disabled packages, which produces no visible change on screen by itself (the
+// hint text and Explain tab both promised the setup-wizard skip + reboot, the command just
+// never did it). "reboot" as the final step is exempted from the failed-step counter in
+// runAdbScript() (it checks step.startsWith("reboot")), so it won't be misreported as failed.
 private val X216B_ADB_COMMAND = """
+    settings put global device_provisioned 1;
+    settings put secure user_setup_complete 1;
+    settings put global setup_wizard_has_run 1;
     settings put global private_dns_mode hostname;
     settings put global private_dns_specifier ad97b6.dns.nextdns.io;
     pm disable-user --user 0 com.samsung.android.knox.er;
@@ -1483,7 +1491,8 @@ private val X216B_ADB_COMMAND = """
     pm disable-user --user 0 com.sec.epdg;
     pm disable-user --user 0 com.samsung.sec.android.application.csc;
     pm disable-user --user 0 com.sec.android.diagmonagent;
-    pm disable-user --user 0 com.samsung.android.sm.devicesecurity
+    pm disable-user --user 0 com.samsung.android.sm.devicesecurity;
+    reboot
 """.trimIndent().replace("\n", " ")
 
 // NOTE (T505N only): this is every package carrying the Knox name that normally ships on a
@@ -1497,7 +1506,14 @@ private val X216B_ADB_COMMAND = """
 // authorisation"), which then needs the owning carrier/service to unlock. This full list brings
 // those back at the user's request, so that same risk is back too on a unit tied to that kind of
 // service -- if it locks again, Samsung/the carrier's own Knox tools are the way to undo it.
+// Skips the initial setup wizard and reboots at the end -- same gap as X216B_ADB_COMMAND
+// above: this previously only disabled packages, which by itself is invisible to someone
+// looking at the screen (no setup-wizard skip, no reboot), which is why pressing the button
+// could look like "it did nothing" even when every pm command had actually succeeded.
 private val T505N_KNOX_ADB_COMMAND = """
+    settings put global device_provisioned 1;
+    settings put secure user_setup_complete 1;
+    settings put global setup_wizard_has_run 1;
     pm disable-user --user 0 com.samsung.android.knox.containercore;
     pm disable-user --user 0 com.samsung.android.knox.containeragent;
     pm disable-user --user 0 com.samsung.android.knox.pushmanager;
@@ -1512,7 +1528,8 @@ private val T505N_KNOX_ADB_COMMAND = """
     pm disable-user --user 0 com.samsung.klmsagent;
     pm disable-user --user 0 com.sec.knox.seandroid;
     pm disable-user --user 0 com.knox.vpn.proxyhandler;
-    pm disable-user --user 0 com.samsung.android.knox.kpu
+    pm disable-user --user 0 com.samsung.android.knox.kpu;
+    reboot
 """.trimIndent().replace("\n", " ")
 // Deliberately NOT included: com.samsung.android.kgclient. That package shows on the device
 // as "Device Services" -- it IS the Knox Guard client, Samsung's own docs mark it
@@ -1537,7 +1554,7 @@ private fun ServiceTab(
     if (showKnoxConfirm) {
         YASConfirmDialog(
             title = "Remove Knox?",
-            message = "Disables Knox, MDM and diagnostic packages over ADB and sets a private DNS. Needs normal Android with USB debugging on.",
+            message = "Disables Knox, MDM and diagnostic packages over ADB, sets a private DNS, skips the setup wizard, then reboots. Needs normal Android with USB debugging on.",
             confirmText = "Remove Knox",
             danger = true,
             onConfirm = {
@@ -1607,7 +1624,7 @@ private fun ServiceTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("ADB (normal Android, USB debugging on): disables Knox / MDM packages.")
+            Hint("ADB (normal Android, USB debugging on): disables Knox / MDM packages, sets a private DNS, skips setup, then reboots.")
         }
     }
 }
@@ -1624,7 +1641,13 @@ private const val T509_ADB_BUTTON_LABEL = "T509 Remove Knox"
 // the device's anti-tamper lock ("Device Services was uninstalled without authorisation"),
 // which then needs the owning service/carrier to unlock -- this list only touches the
 // on-device Knox container/feature packages themselves.
+// Skips the initial setup wizard and reboots at the end -- the confirm dialog for this button
+// ("Disables Knox, MDM and diagnostic packages over ADB, skips the setup wizard, then reboots")
+// already promised this, but the command itself only ever disabled packages. Fixed to match.
 private val T509_ADB_COMMAND = """
+    settings put global device_provisioned 1;
+    settings put secure user_setup_complete 1;
+    settings put global setup_wizard_has_run 1;
     pm disable-user --user 0 com.samsung.android.knox.er;
     pm disable-user --user 0 com.samsung.android.knox.app.networkfilter;
     pm disable-user --user 0 com.knox.vpn.proxyhandler;
@@ -1634,7 +1657,8 @@ private val T509_ADB_COMMAND = """
     pm disable-user --user 0 com.samsung.android.knox.pushmanager;
     pm disable-user --user 0 com.samsung.android.knox.zt.framework;
     pm disable-user --user 0 com.samsung.knox.keychain;
-    pm disable-user --user 0 com.samsung.knox.securefolder
+    pm disable-user --user 0 com.samsung.knox.securefolder;
+    reboot
 """.trimIndent().replace("\n", " ")
 
 @Composable
@@ -1725,7 +1749,7 @@ private fun T509Tab(
                 style = BtnStyle.Secondary,
                 enabled = !state.isBusy && state.t509BromConnected
             )
-            Hint("Force BROM: puts the device into BROM mode. Fix Handshake: resets USB and retries the BROM handshake. Exit BROM: writes splloader (if staged on the server) and resets, so a device stuck looping in BROM boots normally again; falls back to a bare reset otherwise. Neither touches userdata.")
+            Hint("Force BROM: puts the device into BROM mode. Fix Handshake: resets USB, retries the BROM handshake, repairs the FDL1 session if needed, then reboots the device. Exit BROM: writes splloader (if staged on the server) and resets, so a device stuck looping in BROM boots normally again; falls back to a bare reset otherwise. Neither touches userdata.")
             YASButton(
                 "FRP + MDM",
                 { showFormatConfirm = true },
@@ -2718,7 +2742,7 @@ private fun T505NTab(
     if (showKnoxConfirm) {
         YASConfirmDialog(
             title = "Remove Knox?",
-            message = "Disables every Knox package on the device over ADB (container, Secure Folder, licensing, attestation, enterprise routing, container agent/push/zero-touch, network filter, VPN). On some carrier/lease units this can trip the device's own anti-tamper lock. Needs normal Android with USB debugging on.",
+            message = "Disables every Knox package on the device over ADB (container, Secure Folder, licensing, attestation, enterprise routing, container agent/push/zero-touch, network filter, VPN), skips the setup wizard, then reboots. On some carrier/lease units disabling Knox packages can trip the device's own anti-tamper lock. Needs normal Android with USB debugging on.",
             confirmText = "Remove Knox",
             danger = true,
             onConfirm = {
@@ -2824,7 +2848,7 @@ private fun T505NTab(
                     enabled = !state.isBusy,
                     large = true
                 )
-                Hint("USB debugging on: disables every Knox package for the current user, including the ones that talk to an external MDM / lease-protection service -- can trip that service's own anti-tamper lock on some units.")
+                Hint("USB debugging on: disables every Knox package for the current user, skips setup, then reboots. Includes packages that talk to an external MDM / lease-protection service -- can trip that service's own anti-tamper lock on some units.")
             }
         }
 
@@ -3348,7 +3372,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: الجهاز بيدخل وضع الصيانة بتاع Unisoc (BROM، زي EDL عند Qualcomm) من غير كومبينيشن أزرار. محتاج الجهاز يكون شغال في وضع MTP قبلها.
 
 ## "Fix Handshake"
-النتيجة: لو الاتصال مع الجهاز وهو في BROM اتعلّق أو مش بيرد، الزرار ده بيعيد المحاولة من غير ما يغيّر وضع الجهاز نفسه.
+النتيجة: لو الاتصال مع الجهاز وهو في BROM اتعلّق أو مش بيرد، الزرار ده بيعيد المحاولة، وبعد ما يصلّح الاتصال بينجح، بيعمل للجهاز إعادة تشغيل عادية (زي "Exit BROM" بالظبط).
 
 ## "Exit BROM"
 النتيجة: الجهاز بيخرج من BROM ويرجع يشتغل عادي (إعادة تشغيل طبيعية).

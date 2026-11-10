@@ -426,9 +426,10 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 return@runTask
             }
 
-            appendLog("Request accepted. Waiting for the device to reconnect in BROM mode...")
-            repeat(10) {
-                kotlinx.coroutines.delay(500)
+            // Was 10 x 500ms (up to 5s of dead waiting); re-enumeration that's going to happen
+            // at all normally shows up within ~1.5s, so poll faster and stop sooner.
+            repeat(12) {
+                kotlinx.coroutines.delay(150)
                 if (tryOpenBrom()) return@runTask
             }
             appendLog("Device did not re-enumerate as BROM after the request. Power it off and use its BROM key combo instead.")
@@ -440,7 +441,10 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  retries the handshake with the buffer drained between attempts. This fixes a
      *  desynced handshake -- it does NOT put a device into BROM mode by itself; the
      *  device still has to already be enumerating as BROM (via "Force BROM" or the
-     *  hardware key combo) before this button can do anything. */
+     *  hardware key combo) before this button can do anything. As of the last revision,
+     *  it also reboots the device at the end (same reset as Exit BROM) once the repair
+     *  is done, so the button's own result is a device that actually left BROM with the
+     *  repair applied, instead of one sitting in a repaired-but-idle FDL1 session. */
     fun t509FixHandshake() {
         runTask("T509 Fix Handshake") {
             appendLog("Resetting BROM session state...")
@@ -478,6 +482,17 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 appendLog("T509_Fix.bin not staged on the server -- stopped at the raw BROM handshake.")
             }
+
+            // The repair is only useful once the device actually reboots with it applied --
+            // leaving it sitting in BROM/FDL1 after a successful repair just means the next
+            // button press has to re-open the same session again. Reset the same way Exit
+            // BROM does, so "Fix Handshake" finishes by sending the device back on its way.
+            appendLog("=== Rebooting ===")
+            sprdFdl.reset()
+            sprdFdl.resetSession()
+            transport.close()
+            _uiState.update { it.copy(t509BromConnected = false, usbConnected = false, deviceDescription = "") }
+            appendLog("Device released from BROM. It should reboot into its regular bootloader/Android.")
         }
     }
 
