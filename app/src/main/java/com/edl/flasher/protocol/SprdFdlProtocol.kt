@@ -225,6 +225,25 @@ class SprdFdlProtocol(
         }
     }
 
+    /** Sends a command and tolerates a missing reply instead of throwing -- used only for
+     *  END_DATA and EXEC_DATA. The reference tool's own BROM client (SprdBromProtocol.cs,
+     *  DownloadFdlAsync) does exactly this for both: it logs whatever comes back but does
+     *  NOT fail the transfer when nothing does. This matters specifically for EXEC_DATA on
+     *  the T509 recovery-stub chain -- the stub's whole point is to hijack control flow
+     *  before the normal boot ROM code can send a BSL ACK, so a real device legitimately
+     *  gives EXEC_DATA no response at all right when it's working; treating that silence as
+     *  a failure (the previous behavior here) aborted a chain that was actually succeeding. */
+    private fun sendTolerant(cmdId: Int, payload: ByteArray = ByteArray(0), timeoutMs: Int = 5000): Boolean {
+        sendFrame(cmdId, payload)
+        return try {
+            recvFrame(timeoutMs)
+            true
+        } catch (e: IOException) {
+            // No reply is expected and fine here -- see the comment on this function.
+            false
+        }
+    }
+
     /** Wakes the boot ROM and performs the initial BSL handshake. Call right after
      *  opening the USB interface on a freshly (re)connected BROM-mode device. */
     @Volatile var isConnected: Boolean = false
@@ -265,26 +284,27 @@ class SprdFdlProtocol(
         transport.write(byteArrayOf(HDLC_FLAG.toByte()))
         val (id, resp) = recvFrame(timeoutMs)
         if (id != REP_VER) throw IOException("BROM: sync got 0x${id.toString(16)} instead of VER (${resp.size} bytes)")
-        log("BROM: sync OK (${String(resp, Charsets.US_ASCII).trim { it.code < 32 }}).")
     }
 
+    // One line on success, one line per retry -- the previous version printed four technical
+    // lines ("sync attempt...", "sync OK (...)", "handshake (CONNECT)...", "handshake OK.")
+    // for every single connect() call, which every T509 button (Force BROM, Fix Handshake,
+    // Exit BROM, FRP + MDM) triggers at least once. None of that detail is actionable for the
+    // person using the app; only the end result and, on a retry, that a retry happened.
     fun connect(maxAttempts: Int = 3) {
         useCrc16 = true
         drainStale()
         var lastError: Exception? = null
         for (attempt in 1..maxAttempts) {
             try {
-                log("BROM: sync attempt $attempt/$maxAttempts...")
                 syncBaud()
-                log("BROM: handshake (CONNECT)...")
                 expectAck(CMD_CONNECT)
-                log("BROM: handshake OK.")
                 isConnected = true
+                log("Connected to BROM.")
                 return
             } catch (e: Exception) {
                 lastError = e
-                log("BROM: attempt $attempt failed (${e.message}).")
-                if (attempt < maxAttempts) { log("BROM: draining stale bytes and retrying..."); drainStale() }
+                if (attempt < maxAttempts) { log("Connection attempt $attempt/$maxAttempts failed, retrying..."); drainStale() }
             }
         }
         isConnected = false
@@ -325,24 +345,23 @@ class SprdFdlProtocol(
      *  chain (see [uploadFdl1WithRecoveryStub]) call this twice with different end/exec
      *  patterns. */
     private fun sendStartAndData(label: String, bytes: ByteArray, loadAddr: Int, chunkSize: Int = FDL1_CHUNK_SIZE) {
-        log("BROM: uploading $label (${bytes.size} bytes) to 0x${loadAddr.toUInt().toString(16)}...")
+        log("Uploading $label...")
         expectAck(CMD_START_DATA, addrLenPayload(loadAddr, bytes.size))
         var sent = 0
         while (sent < bytes.size) {
             val chunk = bytes.copyOfRange(sent, minOf(sent + chunkSize, bytes.size))
             sendMidstChunkWithRetry(chunk)
             sent += chunk.size
-            if (sent % (chunkSize * 256) == 0) log("BROM: $label ${sent / 1024}KB / ${bytes.size / 1024}KB")
+            if (sent % (chunkSize * 256) == 0) log("$label: ${sent / 1024}KB / ${bytes.size / 1024}KB")
         }
     }
 
     private fun sendEnd(label: String) {
-        expectAck(CMD_END_DATA)
-        log("BROM: $label data complete.")
+        sendTolerant(CMD_END_DATA)
     }
 
     private fun execLoaded() {
-        expectAck(CMD_EXEC_DATA)
+        sendTolerant(CMD_EXEC_DATA)
     }
 
     /** Normal "load and run" shape used when BROM accepts the stage directly (a properly
@@ -352,12 +371,9 @@ class SprdFdlProtocol(
     private fun uploadStage(label: String, bytes: ByteArray, loadAddr: Int, settleMs: Long = 0, chunkSize: Int = FDL1_CHUNK_SIZE) {
         sendStartAndData(label, bytes, loadAddr, chunkSize)
         sendEnd(label)
-        if (settleMs > 0) {
-            log("BROM: letting $label settle (${settleMs}ms) before EXEC...")
-            Thread.sleep(settleMs)
-        }
+        if (settleMs > 0) Thread.sleep(settleMs)
         execLoaded()
-        log("BROM: $label uploaded and executing.")
+        log("$label is running.")
     }
 
     /** T509's actual BROM bring-up chain, captured from a real device trace
@@ -381,7 +397,7 @@ class SprdFdlProtocol(
         sendStartAndData("FDL1", fdl1Bytes, fdl1Addr)
         sendEnd("FDL1")
 
-        log("BROM: uploading recovery stub (${stubBytes.size} bytes) to 0x${stubAddr.toUInt().toString(16)}, no END_DATA...")
+        log("Uploading FDL1...")
         expectAck(CMD_START_DATA, addrLenPayload(stubAddr, stubBytes.size))
         // The stub (128 bytes) is well under one FDL1-stage chunk (528 bytes) either way, but
         // go through the same retry helper as every other MIDST_DATA send for consistency.
@@ -389,17 +405,15 @@ class SprdFdlProtocol(
         // Deliberately no END_DATA here -- the captured trace shows EXEC_DATA follows the
         // stub's data directly.
 
-        log("BROM: executing recovery stub (bypasses signature check, starts FDL1)...")
         execLoaded()
 
-        log("BROM: letting FDL1 settle (${FDL1_SETTLE_MS}ms: DRAM/clock init, USB re-enumeration)...")
         Thread.sleep(FDL1_SETTLE_MS)
         useCrc16 = false
         drainStale()
         var last: Exception? = null
         repeat(3) {
             try {
-                syncBaud(); expectAck(CMD_CONNECT); log("BROM: FDL1 running (via recovery stub)."); return
+                syncBaud(); expectAck(CMD_CONNECT); log("FDL1 is running."); return
             } catch (e: Exception) { last = e; drainStale() }
         }
         throw IOException("FDL1 did not answer after the recovery-stub exec: ${last?.message}")
@@ -410,14 +424,13 @@ class SprdFdlProtocol(
     fun uploadFdl1(bytes: ByteArray) {
         require(bytes.isNotEmpty()) { "FDL1 file is empty -- refusing to upload nothing." }
         uploadStage("FDL1", bytes, fdl1LoadAddr)
-        log("BROM: letting FDL1 settle (${FDL1_SETTLE_MS}ms: DRAM/clock init, USB re-enumeration)...")
         Thread.sleep(FDL1_SETTLE_MS)
         useCrc16 = false
         drainStale()
         var last: Exception? = null
         repeat(3) {
             try {
-                syncBaud(); expectAck(CMD_CONNECT); log("BROM: FDL1 handshake OK."); return
+                syncBaud(); expectAck(CMD_CONNECT); log("FDL1 is running."); return
             } catch (e: Exception) { last = e; drainStale() }
         }
         throw IOException("FDL1 did not answer after exec: ${last?.message}")
@@ -440,13 +453,13 @@ class SprdFdlProtocol(
     /** Erases one partition by name once FDL2 is running (FDL2 understands
      *  partition names the same way fastboot/Odin do -- "userdata", "frp", etc). */
     fun erasePartitionByName(name: String, timeoutMs: Int = 60000) {
-        log("BROM: erasing '$name'...")
+        log("Erasing '$name'...")
         // "userdata" can be tens of GB on a modern device; 30s was tuned for small
         // partitions like frp/persist and was timing out (false failure, not a real
         // erase failure) on bigger ones. Bumped to 60s here and callers can still pass
         // a larger value explicitly for very large storage.
         expectAck(CMD_ERASE_FLASH, partitionNameBytes(name), timeoutMs = timeoutMs)
-        log("BROM: '$name' erased.")
+        log("'$name' erased.")
     }
 
     private fun lengthPayload(length: Int): ByteArray = byteArrayOf(
@@ -482,7 +495,7 @@ class SprdFdlProtocol(
             }
             out.write(payload)
             remaining -= payload.size
-            if (out.size() % (FDL2_CHUNK_SIZE * 256) == 0) log("BROM: '$name' read-back ${out.size() / 1024}KB / ${length / 1024}KB")
+            if (out.size() % (FDL2_CHUNK_SIZE * 256) == 0) log("'$name' read-back: ${out.size() / 1024}KB / ${length / 1024}KB")
         }
         expectAck(CMD_END_DATA, timeoutMs = timeoutMs)
         return out.toByteArray()
@@ -504,39 +517,35 @@ class SprdFdlProtocol(
      *  throws instead of returning normally, so a caller that only logs success on normal
      *  return never gets to report it for data that didn't actually verify. */
     fun writePartitionByName(name: String, data: ByteArray, timeoutMs: Int = 60000) {
-        log("BROM: writing '$name' (${data.size} bytes)...")
+        log("Writing '$name'...")
         expectAck(CMD_START_DATA, partitionNameBytes(name), timeoutMs = timeoutMs)
         var sent = 0
         while (sent < data.size) {
             val chunk = data.copyOfRange(sent, minOf(sent + FDL2_CHUNK_SIZE, data.size))
             sendMidstChunkWithRetry(chunk)
             sent += chunk.size
-            if (sent % (FDL2_CHUNK_SIZE * 256) == 0) log("BROM: '$name' ${sent / 1024}KB / ${data.size / 1024}KB")
+            if (sent % (FDL2_CHUNK_SIZE * 256) == 0) log("'$name': ${sent / 1024}KB / ${data.size / 1024}KB")
         }
         expectAck(CMD_END_DATA, timeoutMs = timeoutMs)
-        log("BROM: '$name' written, verifying with a read-back...")
 
         val readBack = readPartitionByName(name, data.size, timeoutMs)
         if (readBack.size != data.size) {
             throw IOException(
-                "BROM: '$name' read-back size mismatch (wrote ${data.size} bytes, read back ${readBack.size}) " +
+                "'$name' read-back size mismatch (wrote ${data.size} bytes, read back ${readBack.size}) " +
                     "-- write did not verify, partition may be corrupt"
             )
         }
         for (i in data.indices) {
             if (readBack[i] != data[i]) {
                 throw IOException(
-                    "BROM: '$name' read-back mismatch at offset $i " +
-                        "(wrote 0x${"%02x".format(data[i])}, read 0x${"%02x".format(readBack[i])}) " +
-                        "-- write did not verify, partition may be corrupt"
+                    "'$name' read-back mismatch at offset $i -- write did not verify, partition may be corrupt"
                 )
             }
         }
-        log("BROM: '$name' written and verified (read-back matches).")
+        log("'$name' written and verified.")
     }
 
     fun reset() {
-        log("BROM: sending reset...")
         runCatching { sendFrame(CMD_NORMAL_RESET, ByteArray(0)) }
     }
 }
