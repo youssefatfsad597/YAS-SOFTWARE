@@ -210,16 +210,21 @@ class SprdFdlProtocol(
         return id to payload
     }
 
-    private fun expectAck(cmdId: Int, payload: ByteArray = ByteArray(0), timeoutMs: Int = 5000) {
+    /** [context] is a short human label for what this call was trying to do ("START_DATA
+     *  misc", "MIDST_DATA chunk 3/40 splloader", ...) -- every error below includes it, so a
+     *  failure says what it was doing instead of only which raw command id failed. Omit it
+     *  (default "") for calls where the caller already logs that context right before. */
+    private fun expectAck(cmdId: Int, payload: ByteArray = ByteArray(0), timeoutMs: Int = 5000, context: String = ""): ByteArray {
+        val label = if (context.isNotEmpty()) " ($context)" else ""
         sendFrame(cmdId, payload)
         val (id, resp) = recvFrame(timeoutMs)
         when (id) {
-            REP_ACK -> return
-            REP_INVALID_CMD -> throw IOException("BROM: device reported INVALID_CMD for 0x${cmdId.toString(16)}")
-            REP_UNKNOWN_CMD -> throw IOException("BROM: device reported UNKNOWN_CMD for 0x${cmdId.toString(16)}")
-            REP_OPERATION_FAILED -> throw IOException("BROM: operation failed for 0x${cmdId.toString(16)}")
+            REP_ACK -> return resp
+            REP_INVALID_CMD -> throw IOException("BROM: device reported INVALID_CMD for 0x${cmdId.toString(16)}$label")
+            REP_UNKNOWN_CMD -> throw IOException("BROM: device reported UNKNOWN_CMD for 0x${cmdId.toString(16)}$label")
+            REP_OPERATION_FAILED -> throw IOException("BROM: operation failed for 0x${cmdId.toString(16)}$label")
             else -> throw IOException(
-                "BROM: unexpected response id 0x${id.toString(16)} (${resp.size} bytes) for cmd 0x${cmdId.toString(16)} " +
+                "BROM: unexpected response id 0x${id.toString(16)} (${resp.size} bytes) for cmd 0x${cmdId.toString(16)}$label " +
                     "-- paste this hex back to calibrate: ${resp.joinToString("") { "%02x".format(it) }}"
             )
         }
@@ -458,7 +463,7 @@ class SprdFdlProtocol(
         // partitions like frp/persist and was timing out (false failure, not a real
         // erase failure) on bigger ones. Bumped to 60s here and callers can still pass
         // a larger value explicitly for very large storage.
-        expectAck(CMD_ERASE_FLASH, partitionNameBytes(name), timeoutMs = timeoutMs)
+        expectAck(CMD_ERASE_FLASH, partitionNameBytes(name), timeoutMs = timeoutMs, context = "ERASE_FLASH '$name'")
         log("'$name' erased.")
     }
 
@@ -478,7 +483,7 @@ class SprdFdlProtocol(
      *  framing, this has not been independently verified against a capture of this exact
      *  FDL2 build -- recalibrate if CMD_READ_START comes back INVALID_CMD/UNKNOWN_CMD. */
     private fun readPartitionByName(name: String, length: Int, timeoutMs: Int = 60000): ByteArray {
-        expectAck(CMD_READ_START, partitionNameBytes(name) + lengthPayload(length), timeoutMs = timeoutMs)
+        expectAck(CMD_READ_START, partitionNameBytes(name) + lengthPayload(length), timeoutMs = timeoutMs, context = "READ_START '$name'")
         val out = java.io.ByteArrayOutputStream(length)
         var remaining = length
         while (remaining > 0) {
@@ -497,7 +502,7 @@ class SprdFdlProtocol(
             remaining -= payload.size
             if (out.size() % (FDL2_CHUNK_SIZE * 256) == 0) log("'$name' read-back: ${out.size() / 1024}KB / ${length / 1024}KB")
         }
-        expectAck(CMD_END_DATA, timeoutMs = timeoutMs)
+        expectAck(CMD_END_DATA, timeoutMs = timeoutMs, context = "END_DATA after reading '$name'")
         return out.toByteArray()
     }
 
@@ -517,8 +522,8 @@ class SprdFdlProtocol(
      *  throws instead of returning normally, so a caller that only logs success on normal
      *  return never gets to report it for data that didn't actually verify. */
     fun writePartitionByName(name: String, data: ByteArray, timeoutMs: Int = 60000) {
-        log("Writing '$name'...")
-        expectAck(CMD_START_DATA, partitionNameBytes(name), timeoutMs = timeoutMs)
+        log("Writing '$name' (${data.size} bytes)...")
+        expectAck(CMD_START_DATA, partitionNameBytes(name), timeoutMs = timeoutMs, context = "START_DATA '$name' (selecting partition, size=${data.size})")
         var sent = 0
         while (sent < data.size) {
             val chunk = data.copyOfRange(sent, minOf(sent + FDL2_CHUNK_SIZE, data.size))
@@ -526,7 +531,7 @@ class SprdFdlProtocol(
             sent += chunk.size
             if (sent % (FDL2_CHUNK_SIZE * 256) == 0) log("'$name': ${sent / 1024}KB / ${data.size / 1024}KB")
         }
-        expectAck(CMD_END_DATA, timeoutMs = timeoutMs)
+        expectAck(CMD_END_DATA, timeoutMs = timeoutMs, context = "END_DATA after writing '$name'")
 
         val readBack = readPartitionByName(name, data.size, timeoutMs)
         if (readBack.size != data.size) {
