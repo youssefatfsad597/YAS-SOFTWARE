@@ -51,12 +51,14 @@ class SprdFdlProtocol(
         private const val CMD_CHECK_BAUD = 0x007E
         // Read-back verification (see [readPartitionByName]): CMD_READ_START selects the
         // partition and declares how many bytes to read, then one CMD_READ_MIDST per chunk
-        // pulls data back the other way. Like the write-side partition framing below, these
-        // ids follow the documented BSL command set but have not been independently
-        // confirmed against a capture of this exact FDL2 build -- recalibrate if either
-        // comes back INVALID_CMD/UNKNOWN_CMD.
-        private const val CMD_READ_START = 0x0006
-        private const val CMD_READ_MIDST = 0x0007
+        // pulls data back the other way, and CMD_READ_END closes the read. These three were
+        // originally guessed as 0x0006/0x0007 (reusing END_DATA=0x0003 to close) and a real
+        // device rejected that: "unexpected response id for cmd (READ_START 'misc')".
+        // Corrected to match the actual values in the reference tool's SprdFdlProtocol.cs
+        // (ReadPartitionDataAsync: READ_START=0x10, READ_MIDST=0x11, READ_END=0x12).
+        private const val CMD_READ_START = 0x0010
+        private const val CMD_READ_MIDST = 0x0011
+        private const val CMD_READ_END = 0x0012
         private const val PART_NAME_BYTES = 72 // 36 UTF-16LE chars
 
         // From docs/T509_ENGINE.md (github.com/SM-T509/Unisoc_T618_Source) -- confirmed
@@ -73,7 +75,10 @@ class SprdFdlProtocol(
         private const val REP_INVALID_CMD = 0x0082
         private const val REP_UNKNOWN_CMD = 0x0083
         private const val REP_OPERATION_FAILED = 0x0084
-        private const val REP_READ_DATA = 0x0085
+        // Was 0x0085 (guessed); the reference tool's WaitAckAsync/ReadPartitionDataAsync
+        // (SprdFdlProtocol.cs) uses 0x93 for a read-data chunk, which the real device log
+        // above's "unexpected response id" also points at -- corrected to match.
+        private const val REP_READ_DATA = 0x0093
         // Fourth id WaitAckAsync (reference SprdFdlProtocol.cs) accepts as an ack; not
         // otherwise documented here, kept as a named constant rather than a bare 0x96 so a
         // future reader doesn't have to go re-derive where it came from.
@@ -487,10 +492,9 @@ class SprdFdlProtocol(
      *  are all little-endian) -- unlike [addrLenPayload]'s big-endian loader address+length
      *  field used for FDL1/FDL2 upload elsewhere in this file, which is a different command
      *  (START_DATA to a RAM address) handled by different code (BROM/FDL1 itself, not FDL2's
-     *  partition layer) and is not necessarily encoded the same way. Not independently
-     *  verified against a real capture of the partition-write command specifically -- if
-     *  START_DATA still comes back INVALID_CMD/UNKNOWN_CMD after this, try [lengthPayload]
-     *  (big-endian) instead. */
+     *  partition layer) and is not necessarily encoded the same way. If START_DATA/READ_START
+     *  still comes back INVALID_CMD/UNKNOWN_CMD after this, try [lengthPayload] (big-endian)
+     *  instead. */
     private fun littleEndianLengthPayload(length: Int): ByteArray = byteArrayOf(
         length.toByte(), (length shr 8).toByte(),
         (length shr 16).toByte(), (length shr 24).toByte()
@@ -526,7 +530,7 @@ class SprdFdlProtocol(
             remaining -= payload.size
             if (out.size() % (FDL2_CHUNK_SIZE * 256) == 0) log("'$name' read-back: ${out.size() / 1024}KB / ${length / 1024}KB")
         }
-        expectAck(CMD_END_DATA, timeoutMs = timeoutMs, context = "END_DATA after reading '$name'")
+        expectAck(CMD_READ_END, timeoutMs = timeoutMs, context = "READ_END after reading '$name'")
         return out.toByteArray()
     }
 
@@ -549,9 +553,7 @@ class SprdFdlProtocol(
         log("Writing '$name' (${data.size} bytes)...")
         // The reference tool's WritePartitionAsync (SprdFdlProtocol.cs) sends the partition
         // name AND the data length together in START_DATA -- 76 bytes (72-byte name + 4-byte
-        // length), not the name alone. Sending only the name here was unverified (see the
-        // doc comment above) and is the likely cause of a START_DATA that comes back
-        // INVALID_CMD/UNKNOWN_CMD for a real FDL2 build expecting the length up front.
+        // length), not the name alone.
         expectAck(
             CMD_START_DATA,
             partitionNameBytes(name) + littleEndianLengthPayload(data.size),
