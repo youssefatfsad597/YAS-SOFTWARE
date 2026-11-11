@@ -68,6 +68,11 @@ class AtCommandTransport(private val context: Context) : Closeable {
         // Raw HDLC-framed "AT+SPREF=AUTODLOADER" autodloader-switch frame, byte-for-byte match
         // of the reference tool's hdlcAutodloader frame -- sent once, as binary, right after the
         // AT list in [forceBromSequence].
+        // Short HDLC "diag switch" frame the reference tool sends right before
+        // HDLC_AUTODLOADER (its hdlcDiagSwitch array) -- was missing entirely here.
+        private val HDLC_DIAG_SWITCH = byteArrayOf(
+            0x7E, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0xFE.toByte(), 0x82.toByte(), 0x7E
+        )
         private val HDLC_AUTODLOADER = byteArrayOf(
             0x7E, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00,
             0x68, 0x00, 0x41, 0x54, 0x2B, 0x53, 0x50, 0x52, 0x45,
@@ -892,7 +897,11 @@ class AtCommandTransport(private val context: Context) : Closeable {
                         }
                     }
                     // Belt-and-braces binary nudge in case the firmware only honors the raw
-                    // HDLC switch frame and ignores AT+SPREF -- one extra bulk write, cheap.
+                    // HDLC switch frame(s) and ignores AT+SPREF -- two extra bulk writes, cheap.
+                    // Order matches the reference: the short diag-switch frame first, then the
+                    // autodloader frame.
+                    runCatching { conn.bulkTransfer(epOut, HDLC_DIAG_SWITCH, HDLC_DIAG_SWITCH.size, 300) }
+                    kotlinx.coroutines.delay(40L)
                     runCatching { conn.bulkTransfer(epOut, HDLC_AUTODLOADER, HDLC_AUTODLOADER.size, 300) }
                     if (waitForDetach(device, 200)) {
                         log("Switching to BROM mode...")
