@@ -13,6 +13,9 @@ name: Build Signed Release APK
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -76,14 +79,13 @@ jobs:
         if: always()
         run: rm -f app/yas-release.keystore
 
-      - name: Upload Signed Online APK
-        uses: actions/upload-artifact@v4
+      - name: Upload APKs to GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: YAS-SOFTWARE-online-release-signed
-          path: app/build/outputs/apk/online/release/app-online-release.apk
-
-      - name: Upload Signed Offline APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: YAS-SOFTWARE-offline-release-signed
-          path: app/build/outputs/apk/offline/release/app-offline-release.apk
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: |
+            app/build/outputs/apk/online/release/app-online-release.apk
+            app/build/outputs/apk/offline/release/app-offline-release.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
