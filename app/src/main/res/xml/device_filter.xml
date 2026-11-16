@@ -1,9 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Devices that make Android offer "open YAS SOFTWARE when this USB device is
+     connected?" on attach (USB_DEVICE_ATTACHED). A usb-device entry with only a
+     vendor-id matches EVERY product of that vendor, which is what we want:
+     Samsung enumerates with many PIDs depending on its USB mode (MTP, MTP+ADB,
+     ADB-only, Download Mode, ...), and MediaTek BROM / preloader ports likewise
+     show up as VID 0x0E8D with PID 0x0003 (BROM) / 0x2000-0x2001 (preloader). -->
 <resources>
+    <!-- Samsung 0x04E8: MTP / ADB / modem modes and Download Mode (0x685D / 0x6601) -->
+    <usb-device vendor-id="1256" />
+    <!-- Qualcomm 0x05C6, PID 0x9008: EDL (HS-USB QDLoader 9008) -->
     <usb-device vendor-id="1478" product-id="36872" />
-    <usb-device vendor-id="1256" product-id="26717" />
-    <usb-device vendor-id="1256" product-id="26113" />
-    <usb-device vendor-id="1256" product-id="26819" />
-    <usb-device vendor-id="6018" product-id="19712" />
-    <usb-device vendor-id="6018" product-id="19713" />
+    <!-- Unisoc/Spreadtrum 0x1782: BROM / download modes -->
+    <usb-device vendor-id="6018" />
+    <!-- MediaTek 0x0E8D: BROM (0x0003), Preloader (0x2000, 0x2001), DA (0x3000...) - X135G tab -->
+    <usb-device vendor-id="3725" />
 </resources>

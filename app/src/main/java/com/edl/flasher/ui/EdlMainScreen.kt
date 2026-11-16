@@ -594,6 +594,7 @@ private fun connMode(s: EdlUiState): ConnMode = when {
     s.t509BromConnected -> ConnMode("Unisoc BROM", Yas.Success, true)
     s.usbConnected -> ConnMode("9008 EDL", Yas.Success, true)
     s.odinConnected -> ConnMode("Samsung Odin", Color(0xFF60A5FA), true)
+    s.x135gConnected -> ConnMode("MTK BROM/Preloader", Color(0xFF34D399), true)
     // MTP-only, ADB-only and MTP+ADB are three distinct states and must never collapse into
     // one label: that's what made the old badge show "MTP + ADB" even when only MTP (no ADB
     // daemon) was actually connected.
@@ -657,6 +658,17 @@ fun EdlMainScreen(
     onPickPersistentFile: () -> Unit,
     onPickX216BFolder: () -> Unit,
     onRunX216BWipeAndWrite: () -> Unit,
+    // X135G (MTK BROM / Preloader) tab callbacks.
+    onX135gConnect: () -> Unit,
+    onX135gPickDa: () -> Unit,
+    onX135gPickAuth: () -> Unit,
+    onX135gSelectPartition: (String) -> Unit,
+    onX135gReadPartition: (String) -> Unit,
+    onX135gWritePartition: (String) -> Unit,
+    onX135gErasePartition: (String) -> Unit,
+    onX135gEraseFrp: () -> Unit,
+    onX135gFormatWipe: () -> Unit,
+    onX135gReboot: () -> Unit,
     onToggleEmbeddedFirmware: (Boolean) -> Unit,
     onForceBrom: () -> Unit,
     onFixHandshake: () -> Unit,
@@ -731,9 +743,9 @@ fun EdlMainScreen(
     var confirmBatchErase by remember { mutableStateOf(false) }
     var dockExpanded by remember { mutableStateOf(false) }
     var dockTab by remember { mutableIntStateOf(0) }
-    // T505N is kept right next to X216B (both are the quick one-tap service tabs); the rest
-    // keep their previous relative order.
-    val tabTitles = listOf("X216B", "T505N", "T509", "Read GPT", "XML Flasher", "Samsung Odin", "MTP / ADB", "شرح")
+    // X135G (MTK BROM / Preloader) sits right after X216B -- both are the first-stop
+    // "device family" tabs; every other tab keeps its previous relative order (indices shifted by one).
+    val tabTitles = listOf("X216B", "X135G", "T505N", "T509", "Read GPT", "XML Flasher", "Samsung Odin", "MTP / ADB", "شرح")
 
     confirmEraseTarget?.let { target ->
         YASConfirmDialog(
@@ -775,7 +787,20 @@ fun EdlMainScreen(
                 onRunX216BWipeAndWrite = onRunX216BWipeAndWrite,
                 onAdbShell = knoxRunner
             )
-            1 -> T505NTab(
+            1 -> X135GTab(
+                state = state,
+                onConnect = onX135gConnect,
+                onPickDa = onX135gPickDa,
+                onPickAuth = onX135gPickAuth,
+                onSelectPartition = onX135gSelectPartition,
+                onReadPartition = onX135gReadPartition,
+                onWritePartition = onX135gWritePartition,
+                onErasePartition = onX135gErasePartition,
+                onEraseFrp = onX135gEraseFrp,
+                onFormatWipe = onX135gFormatWipe,
+                onReboot = onX135gReboot
+            )
+            2 -> T505NTab(
                 state = state,
                 onMtpDownloadAt = onMtpDownloadAt,
                 onFormatT505N = onFormatT505N,
@@ -784,7 +809,7 @@ fun EdlMainScreen(
                 onMtpFormatAt = onMtpFormatAt,
                 onAdbShell = knoxRunner
             )
-            2 -> T509Tab(
+            3 -> T509Tab(
                 state = state,
                 onForceBrom = onForceBrom,
                 onFixHandshake = onFixHandshake,
@@ -792,7 +817,7 @@ fun EdlMainScreen(
                 onFormatFrp = onT509FormatFrp,
                 onAdbShell = knoxRunner
             )
-            3 -> ReadGptTab(
+            4 -> ReadGptTab(
                 state = state,
                 onProbeChipInfo = onProbeChipInfo,
                 onPickLoader = onPickLoader,
@@ -811,7 +836,7 @@ fun EdlMainScreen(
                 onFlashPartition = onFlashPartition,
                 onRequestErasePartition = { confirmEraseTarget = it }
             )
-            4 -> XmlFlasherTab(
+            5 -> XmlFlasherTab(
                 state = state,
                 onPickRawProgram = onPickRawProgram,
                 onPickPatchXml = onPickPatchXml,
@@ -821,7 +846,7 @@ fun EdlMainScreen(
                 onClearFirmwareDir = onClearFirmwareDir,
                 onFlashFirmwareXml = onFlashFirmwareXml
             )
-            5 -> OdinTab(
+            6 -> OdinTab(
                 state = state,
                 onConnectOdinDevice = onConnectOdinDevice,
                 onPickBlTar = onPickBlTar,
@@ -842,7 +867,7 @@ fun EdlMainScreen(
                 onExitDownloadMode = onExitDownloadMode,
                 onMtpDownloadAt = onMtpDownloadAt
             )
-            6 -> AdbMtpTab(
+            7 -> AdbMtpTab(
                 state = state,
                 onReadMtpInfo = onReadMtpInfo,
                 onMtpRebootAt = onMtpRebootAt,
@@ -1251,14 +1276,13 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
             ?.second
             ?.takeIf { it.isNotBlank() && it != "-" }
 
-    // EDL / BROM / Odin: show only that mode's own info. SN / IMEI and the MTP / ADB fields
-    // appear only after "Read Info" over MTP or ADB, and NEVER together with EDL data.
-    val lowLevelMode = state.usbConnected || state.t509BromConnected || state.odinConnected
-    // Qualcomm HWID belongs to a live 9008 port only (it used to linger after the mode changed).
-    val info = if (state.usbConnected) state.deviceInfo else null
-    val readInfoDone = !lowLevelMode && (state.mtpInfoText.isNotBlank() || state.adbInfoText.isNotBlank())
-    val storageRows = if (readInfoDone || (!lowLevelMode && state.mtpStorageText.isNotBlank()))
-        parseInfoFields(state.mtpStorageText).filter { it.first.startsWith("Storage ") } else emptyList()
+    // Read info PERSISTS until a new read replaces it: unplugging the cable or switching
+    // USB modes no longer hides it. The "Last read" row and the SAVED badge tell the user
+    // whether the numbers on screen come from the device that is connected right now or
+    // from an earlier read (e.g. the device was unplugged / rebooted into another mode).
+    val info = state.deviceInfo
+    val readInfoDone = state.mtpInfoText.isNotBlank() || state.adbInfoText.isNotBlank()
+    // Storage rows removed: the device info read no longer touches MTP storage at all.
     val maker = if (readInfoDone) find("Manufacturer") else null
     val model = if (readInfoDone) find("Model", "Base model") else null
     val deviceTitle = listOfNotNull(
@@ -1277,8 +1301,9 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
     ).mapNotNull { (k, v) -> if (v == null || !readInfoDone) null else k to v }
     val serial = if (readInfoDone) state.infoSerial else ""
     val hasData = deviceTitle.isNotBlank() || serial.isNotBlank() ||
-        imeis.isNotEmpty() || info != null || firmware.isNotEmpty() || storageRows.isNotEmpty() ||
-        state.usbConnected || state.odinConnected
+        imeis.isNotEmpty() || info != null || firmware.isNotEmpty() ||
+        state.usbConnected || state.odinConnected || state.x135gConnected
+    val hasSavedData = readInfoDone || info != null || state.odinDeviceInfoText.isNotBlank()
 
     Column(
         modifier = modifier
@@ -1290,9 +1315,19 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             YText("DEVICE IDENTITY", size = 11.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp)
+            Spacer(Modifier.weight(1f))
+            // Saved badge: there IS read info on screen, but no device is currently connected
+            // in the mode it came from -- the panel is showing the last successful read.
+            if (!mode.live && hasSavedData) {
+                StatusBadge(
+                    text = if (state.infoSavedAt.isNotBlank()) "SAVED \u00B7 ${state.infoSavedAt}" else "SAVED",
+                    color = Yas.SkyText,
+                    pulsing = false
+                )
+            }
             StatusBadge(mode.label, mode.color, pulsing = mode.live)
         }
         YDivider()
@@ -1304,6 +1339,15 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            if (state.infoSavedAt.isNotBlank() && hasSavedData) {
+                InspectorRow("Last read", state.infoSavedAt, copy = false, mono = true)
+            }
+            if (state.x135gConnected) {
+                InspectorRow("MTK port", state.x135gInfoText.ifBlank { "MTK BROM / Preloader" }, copy = false, mono = false)
+                if (state.x135gPartitions.isNotEmpty()) {
+                    InspectorRow("MTK partitions", "${state.x135gPartitions.size} partitions (from the XML DA)", copy = false, mono = false)
+                }
+            }
             if (state.t509BromConnected) {
                 InspectorRow("BROM port", state.deviceDescription, copy = false, mono = false)
             } else if (state.usbConnected) {
@@ -1333,18 +1377,17 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
                 firmware.forEach { (k, v) -> InspectorRow(k, v) }
             }
 
-            if (storageRows.isNotEmpty()) {
-                YDivider(Modifier.padding(vertical = 2.dp))
-                SectionLabel("STORAGE")
-                storageRows.forEach { (k, v) -> InspectorRow(k.removePrefix("Storage "), v) }
-            }
-
             if (!hasData) {
-                YText(
-                    "No data yet. Use Read HWID / PK_HASH in EDL, or Read Info in MTP / ADB.",
-                    size = 11.sp,
-                    color = Yas.Muted
-                )
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    YText(
+                        isolateLatin(
+                            "مفيش بيانات مقروءة لسه. أول ما توصّل الجهاز بالكابل بيتقرا تلقائيًا، أو دوس Read Info (تبويب MTP / ADB) أو Read HWID / PK_HASH (وضع EDL). " +
+                                "المعلومات اللي بتظهر هنا بتفضل محفوظة حتى لو فصلت الكابل."
+                        ),
+                        size = 11.sp,
+                        color = Yas.Muted
+                    )
+                }
             }
         }
     }
@@ -1495,17 +1538,17 @@ private val X216B_ADB_COMMAND = """
     reboot
 """.trimIndent().replace("\n", " ")
 
-// NOTE (T505N only): this is every package carrying the Knox name that normally ships on a
-// Samsung tablet -- framework/container, Secure Folder, KLMS licensing, attestation, SE Android
-// policy, KPE core, enterprise routing, container agent/push/zero-touch, network filter and the
-// Knox-managed VPN. Earlier this list was trimmed to just containercore/keychain/securefolder
-// because ".er", ".containeragent", ".pushmanager", ".zt.framework", ".app.networkfilter" and
-// ".vpn.proxyhandler" are the ones that actually talk to an external carrier/lease
-// device-management or device-protection service, and on at least one T505N unit disabling one
-// of those tripped the device's own anti-tamper lock ("Device Services was uninstalled without
-// authorisation"), which then needs the owning carrier/service to unlock. This full list brings
-// those back at the user's request, so that same risk is back too on a unit tied to that kind of
-// service -- if it locks again, Samsung/the carrier's own Knox tools are the way to undo it.
+// NOTE (T505N only): this is the OPERATOR-PROVIDED KNOX/MDM CHECKLIST (22 packages, confirmed
+// 2026-11-15) followed by the four T505N extras that the checklist does not cover. The
+// checklist explicitly includes the external-service agents the older note was wary about --
+// Knox MDM/CloudMDM (cloudmdm.smdms, android.mdm, tsm.amdm.knox), OMA-DM sync (wssyncmldm),
+// attestation/analytics (knox.attestation, knox.analytics.uploader), Knox setup-wizard clients
+// on both namespaces, RCP components, KPE core, KLMS licensing -- AND the firmware/update stack
+// (soagent, fotaagent, firmwareupdate, securitylogagent). Per the operator's request these are
+// ALL disabled by this button now. The documented anti-tamper risk stays: on a unit tied to a
+// carrier/lease device-management service, disabling the owning agent can trip the
+// "Device Services was uninstalled without authorisation" lock, which then needs the owning
+// service/carrier to unlock -- Samsung/the carrier's own Knox tools are the way to undo it.
 // Skips the initial setup wizard and reboots at the end -- same gap as X216B_ADB_COMMAND
 // above: this previously only disabled packages, which by itself is invisible to someone
 // looking at the screen (no setup-wizard skip, no reboot), which is why pressing the button
@@ -1514,20 +1557,31 @@ private val T505N_KNOX_ADB_COMMAND = """
     settings put global device_provisioned 1;
     settings put secure user_setup_complete 1;
     settings put global setup_wizard_has_run 1;
+    pm disable-user --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
+    pm disable-user --user 0 com.samsung.klmsagent;
+    pm disable-user --user 0 com.sec.knox.knoxsetupwizardclient;
+    pm disable-user --user 0 com.samsung.knox.knoxsetupwizardclient;
+    pm disable-user --user 0 com.sec.enterprise.knox.attestation;
     pm disable-user --user 0 com.samsung.android.knox.containercore;
     pm disable-user --user 0 com.samsung.android.knox.containeragent;
+    pm disable-user --user 0 com.samsung.android.knox.er;
+    pm disable-user --user 0 com.samsung.android.knox.analytics.uploader;
+    pm disable-user --user 0 com.samsung.android.knox.app.networkfilter;
+    pm disable-user --user 0 com.knox.vpn.proxyhandler;
+    pm disable-user --user 0 com.samsung.knox.rcp.components;
+    pm disable-user --user 0 com.samsung.knox.securefolder;
+    pm disable-user --user 0 com.samsung.android.knox.kpecore;
+    pm disable-user --user 0 com.samsung.android.mdm;
+    pm disable-user --user 0 com.samsung.knox.keychain;
+    pm disable-user --user 0 com.tsm.amdm.knox;
+    pm disable-user --user 0 com.wssyncmldm;
+    pm disable-user --user 0 com.sec.android.soagent;
+    pm disable-user --user 0 com.samsung.android.fotaagent;
+    pm disable-user --user 0 com.samsung.android.firmwareupdate;
+    pm disable-user --user 0 com.samsung.android.securitylogagent;
     pm disable-user --user 0 com.samsung.android.knox.pushmanager;
     pm disable-user --user 0 com.samsung.android.knox.zt.framework;
-    pm disable-user --user 0 com.samsung.android.knox.er;
-    pm disable-user --user 0 com.samsung.android.knox.app.networkfilter;
-    pm disable-user --user 0 com.samsung.android.knox.attestation;
-    pm disable-user --user 0 com.samsung.android.knox.analytics.uploader;
-    pm disable-user --user 0 com.samsung.android.knox.kpecore;
-    pm disable-user --user 0 com.samsung.knox.keychain;
-    pm disable-user --user 0 com.samsung.knox.securefolder;
-    pm disable-user --user 0 com.samsung.klmsagent;
     pm disable-user --user 0 com.sec.knox.seandroid;
-    pm disable-user --user 0 com.knox.vpn.proxyhandler;
     pm disable-user --user 0 com.samsung.android.knox.kpu;
     reboot
 """.trimIndent().replace("\n", " ")
@@ -1540,7 +1594,9 @@ private val T505N_KNOX_ADB_COMMAND = """
 
 @Composable
 private fun Hint(text: String) {
-    YText(text, size = 10.sp, color = Yas.Muted)
+    // Button hints are written in Arabic (the user's language). isolateLatin() keeps every
+    // English token (button names, "9008", "MTP"...) readable inside the RTL sentence.
+    YText(isolateLatin(text), size = 10.sp, color = Yas.Muted)
 }
 
 @Composable
@@ -1603,7 +1659,7 @@ private fun ServiceTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("EDL 9008: wipes userdata, FRP and MDM, then writes the firmware.")
+            Hint("النتيجة: فورمات كامل ومسح كل بيانات الجهاز + إزالة FRP + إزالة قيود MDM، ثم إعادة كتابة الفيرموير على الجهاز. الوضع المطلوب: EDL (9008). العملية بتاخد دقايق — متفصلش الكابل قبل ما تخلص.")
         }
 
         YASCard(
@@ -1624,7 +1680,228 @@ private fun ServiceTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("ADB (normal Android, USB debugging on): disables Knox / MDM packages, sets a private DNS, skips setup, then reboots.")
+            Hint("النتيجة: تعطيل Knox و MDM بالكامل، تفعيل DNS خاص، تخطي شاشة الإعداد الأولي، وإعادة تشغيل الجهاز. الوضع المطلوب: أندرويد عادي + USB Debugging مفعّل ومقبول.")
+        }
+    }
+}
+
+// =====================================================================================
+//  Tab 1 : X135G (Samsung Galaxy Tab A11 / SM-X135G -- MediaTek Helio G99, BROM/Preloader)
+//  Full mtkclient-style BROM + DA v6 (XML) flow: connect, partition table, read/write/
+//  erase partitions, FRP erase, factory reset via misc, reboot.
+// =====================================================================================
+
+@Composable
+private fun X135GTab(
+    state: EdlUiState,
+    onConnect: () -> Unit,
+    onPickDa: () -> Unit,
+    onPickAuth: () -> Unit,
+    onSelectPartition: (String) -> Unit,
+    onReadPartition: (String) -> Unit,
+    onWritePartition: (String) -> Unit,
+    onErasePartition: (String) -> Unit,
+    onEraseFrp: () -> Unit,
+    onFormatWipe: () -> Unit,
+    onReboot: () -> Unit
+) {
+    var confirmErase by remember { mutableStateOf<String?>(null) }
+    var confirmFrp by remember { mutableStateOf(false) }
+    var confirmWipe by remember { mutableStateOf(false) }
+    val selected = state.x135gSelectedPartition
+
+    if (confirmErase != null) {
+        val target = state.x135gPartitions.firstOrNull { it.name == confirmErase }
+        YASConfirmDialog(
+            title = "Confirm partition erase",
+            message = "Erase MTK partition '${confirmErase}'" +
+                (target?.let { " (${formatSize(it.sizeBytes)})" } ?: "") + "? This cannot be undone.",
+            confirmText = "Erase now",
+            danger = true,
+            onConfirm = {
+                onErasePartition(confirmErase)
+                confirmErase = null
+            },
+            onDismiss = { confirmErase = null }
+        )
+    }
+    if (confirmFrp) {
+        YASConfirmDialog(
+            title = "Erase FRP?",
+            message = "Erases the tablet's frp partition over the MTK DA. After this the device will no longer ask for the previous Google account.",
+            confirmText = "Erase FRP",
+            danger = true,
+            onConfirm = {
+                confirmFrp = false
+                onEraseFrp()
+            },
+            onDismiss = { confirmFrp = false }
+        )
+    }
+    if (confirmWipe) {
+        YASConfirmDialog(
+            title = "Format (via misc)?",
+            message = "Writes a boot-recovery flag into misc and reboots the tablet: its own recovery then wipes ALL user data. Disconnect nothing until the wipe finishes.",
+            confirmText = "Format now",
+            danger = true,
+            onConfirm = {
+                confirmWipe = false
+                onFormatWipe()
+            },
+            onDismiss = { confirmWipe = false }
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        YASCard(
+            title = "X135G Service",
+            subtitle = "SM-X135G  \u00B7  MediaTek Helio G99  \u00B7  BROM / Preloader",
+            trailing = {
+                StatusBadge(
+                    text = if (state.x135gConnected) "MTK READY" else "NOT CONNECTED",
+                    color = if (state.x135gConnected) Yas.Success else Yas.Idle,
+                    pulsing = state.x135gConnected
+                )
+            }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                StatusBadge("MTK port", if (state.x135gConnected) Yas.Success else Yas.Idle)
+                StatusBadge("DA", if (state.x135gDaReady) Yas.Success else Yas.Idle)
+                StatusBadge(
+                    if (state.x135gPartitions.isEmpty()) "PARTITIONS" else "PARTITIONS  ${state.x135gPartitions.size}",
+                    if (state.x135gPartitions.isNotEmpty()) Yas.Success else Yas.Idle
+                )
+            }
+            YASButton(
+                text = state.x135gDaName,
+                onClick = onPickDa,
+                modifier = Modifier.fillMaxWidth(),
+                style = BtnStyle.Ghost,
+                compact = true,
+                enabled = !state.isBusy
+            )
+            YASButton(
+                text = state.x135gAuthName,
+                onClick = onPickAuth,
+                modifier = Modifier.fillMaxWidth(),
+                style = BtnStyle.Ghost,
+                compact = true,
+                enabled = !state.isBusy
+            )
+            YASButton(
+                text = if (state.x135gConnected) "Re-connect" else "Connect (BROM / Preloader)",
+                onClick = onConnect,
+                modifier = Modifier.fillMaxWidth(),
+                style = BtnStyle.Primary,
+                enabled = !state.isBusy,
+                large = true
+            )
+            if (state.x135gInfoText.isNotBlank()) {
+                YText(state.x135gInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
+            }
+            Hint("النتيجة: الاتصال بجهاز X135G في وضع BROM أو Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل (Preloader)، أو امسك Vol+ / Vol- وأوصل الكابل (BROM). لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق.")
+        }
+
+        YASCard(
+            title = "Partitions",
+            subtitle = if (state.x135gPartitions.isEmpty()) "Read partition table first" else "Tap a partition, then pick an action"
+        ) {
+            if (state.x135gPartitions.isEmpty()) {
+                YText("No partition table yet -- connect the device first.", size = 11.sp, color = Yas.Muted)
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .verticalScroll(rememberScrollState())
+                        .background(Yas.Bg, S6)
+                        .border(1.dp, Yas.Border, S6)
+                ) {
+                    state.x135gPartitions.forEach { part ->
+                        val isSel = part.name == selected
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (isSel) Yas.SurfaceHi else Color.Transparent)
+                                .clickable(role = Role.Button) { onSelectPartition(part.name) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            YText(part.name, size = 11.sp, mono = true, modifier = Modifier.weight(1f))
+                            YText("0x${java.lang.Long.toHexString(part.startByte)}", size = 10.sp, mono = true, color = Yas.Muted)
+                            Spacer(Modifier.width(8.dp))
+                            YText(formatSize(part.sizeBytes), size = 10.sp, mono = true, color = Yas.Muted)
+                        }
+                        YDivider()
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    YASButton(
+                        "Read to file",
+                        { if (selected.isNotBlank()) onReadPartition(selected) },
+                        style = BtnStyle.Secondary,
+                        enabled = selected.isNotBlank() && state.x135gDaReady && !state.isBusy
+                    )
+                    YASButton(
+                        "Write image",
+                        { if (selected.isNotBlank()) onWritePartition(selected) },
+                        style = BtnStyle.Secondary,
+                        enabled = selected.isNotBlank() && state.x135gDaReady && !state.isBusy
+                    )
+                    YASButton(
+                        "Erase",
+                        { if (selected.isNotBlank()) confirmErase = selected },
+                        style = BtnStyle.DangerSoft,
+                        enabled = selected.isNotBlank() && state.x135gDaReady && !state.isBusy
+                    )
+                }
+            }
+            Hint("النتيجة: قراءة أي قسم وحفظه في ملف، أو كتابة صورة (image) على القسم، أو مسح القسم نهائيًا. الوضع المطلوب: جهاز متصل من أول زرار (Connect). اختار القسم من القائمة الأول، وبعدين دوس Read to file أو Write image أو Erase.")
+        }
+
+        YASCard(
+            title = "Service",
+            subtitle = "FRP \u00B7 Format \u00B7 Reboot"
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                YASButton(
+                    "Erase FRP",
+                    { confirmFrp = true },
+                    Modifier.weight(1f),
+                    style = BtnStyle.DangerSoft,
+                    enabled = state.x135gDaReady && !state.isBusy
+                )
+                YASButton(
+                    "Format (via misc)",
+                    { confirmWipe = true },
+                    Modifier.weight(1f),
+                    style = BtnStyle.Danger,
+                    enabled = state.x135gDaReady && !state.isBusy
+                )
+            }
+            YASButton(
+                "Reboot",
+                onReboot,
+                Modifier.fillMaxWidth(),
+                style = BtnStyle.Secondary,
+                enabled = state.x135gDaReady && !state.isBusy
+            )
+            Hint("Erase FRP — النتيجة: مسح قسم FRP نهائيًا فلا يظهر طلب الحساب السابق. Format (via misc) — النتيجة: كتابة إشارة boot-recovery في قسم misc وإعادة تشغيل الجهاز، فمسح بيانات المستخدم يتم بواسطة الريكفري نفسه بأمان ثم reboot. Reboot — النتيجة: إعادة تشغيل عادية. الوضع المطلوب: جهاز متصل.")
         }
     }
 }
@@ -1635,12 +1912,16 @@ private fun ServiceTab(
 
 // ===== T509 tab ADB button: edit the label / command here =====
 private const val T509_ADB_BUTTON_LABEL = "T509 Remove Knox"
-// NOTE: packages that belong to an external/carrier device-management or lease-protection
-// service (OMA-DM sync agents, managed-provisioning, Knox Guard, MDM clients, attestation/
-// analytics uploaders) are intentionally NOT disabled here. Disabling one of those can trip
-// the device's anti-tamper lock ("Device Services was uninstalled without authorisation"),
-// which then needs the owning service/carrier to unlock -- this list only touches the
-// on-device Knox container/feature packages themselves.
+// NOTE: this is the OPERATOR-PROVIDED KNOX/MDM CHECKLIST (22 packages, confirmed 2026-11-15),
+// the same list the T505N button uses, followed by the three T509 extras the checklist does not
+// cover (bbc.bbcagent, knox.pushmanager, knox.zt.framework). It deliberately includes the
+// external-service agents an older revision avoided -- Knox MDM/CloudMDM (cloudmdm.smdms,
+// android.mdm, tsm.amdm.knox), OMA-DM sync (wssyncmldm), attestation/analytics, both
+// Knox setup-wizard clients, RCP components, KPE core, KLMS -- and the firmware/update stack
+// (soagent, fotaagent, firmwareupdate, securitylogagent). Anti-tamper risk stays documented:
+// on a unit tied to a carrier/lease management service, disabling the owning agent can trip
+// the "Device Services was uninstalled without authorisation" lock, which then needs the
+// owning service/carrier to unlock.
 // Skips the initial setup wizard and reboots at the end -- the confirm dialog for this button
 // ("Disables Knox, MDM and diagnostic packages over ADB, skips the setup wizard, then reboots")
 // already promised this, but the command itself only ever disabled packages. Fixed to match.
@@ -1648,16 +1929,31 @@ private val T509_ADB_COMMAND = """
     settings put global device_provisioned 1;
     settings put secure user_setup_complete 1;
     settings put global setup_wizard_has_run 1;
-    pm disable-user --user 0 com.samsung.android.knox.er;
-    pm disable-user --user 0 com.samsung.android.knox.app.networkfilter;
-    pm disable-user --user 0 com.knox.vpn.proxyhandler;
-    pm disable-user --user 0 com.samsung.android.bbc.bbcagent;
+    pm disable-user --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
+    pm disable-user --user 0 com.samsung.klmsagent;
+    pm disable-user --user 0 com.sec.knox.knoxsetupwizardclient;
+    pm disable-user --user 0 com.samsung.knox.knoxsetupwizardclient;
+    pm disable-user --user 0 com.sec.enterprise.knox.attestation;
     pm disable-user --user 0 com.samsung.android.knox.containercore;
     pm disable-user --user 0 com.samsung.android.knox.containeragent;
+    pm disable-user --user 0 com.samsung.android.knox.er;
+    pm disable-user --user 0 com.samsung.android.knox.analytics.uploader;
+    pm disable-user --user 0 com.samsung.android.knox.app.networkfilter;
+    pm disable-user --user 0 com.knox.vpn.proxyhandler;
+    pm disable-user --user 0 com.samsung.knox.rcp.components;
+    pm disable-user --user 0 com.samsung.knox.securefolder;
+    pm disable-user --user 0 com.samsung.android.knox.kpecore;
+    pm disable-user --user 0 com.samsung.android.mdm;
+    pm disable-user --user 0 com.samsung.knox.keychain;
+    pm disable-user --user 0 com.tsm.amdm.knox;
+    pm disable-user --user 0 com.wssyncmldm;
+    pm disable-user --user 0 com.sec.android.soagent;
+    pm disable-user --user 0 com.samsung.android.fotaagent;
+    pm disable-user --user 0 com.samsung.android.firmwareupdate;
+    pm disable-user --user 0 com.samsung.android.securitylogagent;
+    pm disable-user --user 0 com.samsung.android.bbc.bbcagent;
     pm disable-user --user 0 com.samsung.android.knox.pushmanager;
     pm disable-user --user 0 com.samsung.android.knox.zt.framework;
-    pm disable-user --user 0 com.samsung.knox.keychain;
-    pm disable-user --user 0 com.samsung.knox.securefolder;
     reboot
 """.trimIndent().replace("\n", " ")
 
@@ -1727,20 +2023,32 @@ private fun T509Tab(
                 StatusBadge("Firmware", if (state.t509FirmwareReady) Yas.Success else Yas.Idle)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                YASButton(
-                    "Force BROM",
-                    onForceBrom,
-                    Modifier.weight(1f),
-                    style = BtnStyle.Secondary,
-                    enabled = !state.isBusy
-                )
-                YASButton(
-                    "Fix Handshake",
-                    onFixHandshake,
-                    Modifier.weight(1f),
-                    style = BtnStyle.Warning,
-                    enabled = !state.isBusy
-                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    YASButton(
+                        "Force BROM",
+                        onForceBrom,
+                        Modifier.fillMaxWidth(),
+                        style = BtnStyle.Secondary,
+                        enabled = !state.isBusy
+                    )
+                    Hint("النتيجة: الجهاز بيدخل وضع BROM (وضع الصيانة بتاع Unisoc) من غير كومبينيشن أزرار. الوضع المطلوب: MTP والكابل متوصل.")
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    YASButton(
+                        "Fix Handshake",
+                        onFixHandshake,
+                        Modifier.fillMaxWidth(),
+                        style = BtnStyle.Warning,
+                        enabled = !state.isBusy
+                    )
+                    Hint("النتيجة: إصلاح الاتصال بالجهاز وهو في BROM لو تعلق أو مش بيرد. الجهاز بيفضل في BROM وجاهز للعملية اللي بعدها على طول.")
+                }
             }
             YASButton(
                 "Exit BROM",
@@ -1749,7 +2057,7 @@ private fun T509Tab(
                 style = BtnStyle.Secondary,
                 enabled = !state.isBusy && state.t509BromConnected
             )
-            Hint("Force BROM: puts the device into BROM mode. Fix Handshake: resets USB, retries the BROM handshake, repairs the FDL1 session if needed, then reboots the device. Exit BROM: writes splloader (if staged on the server) and resets, so a device stuck looping in BROM boots normally again; falls back to a bare reset otherwise. Neither touches userdata.")
+            Hint("النتيجة: الجهاز بيخرج من BROM ويقلع إقلاع عادي — لحالة الجهاز العالق في BROM.")
             YASButton(
                 "FRP + MDM",
                 { showFormatConfirm = true },
@@ -1757,7 +2065,7 @@ private fun T509Tab(
                 style = BtnStyle.Danger,
                 enabled = !state.isBusy
             )
-            Hint("BROM: uploads FDL1 / FDL2 (falls back to splloader.bin for stage-1 if FDL1 fails), then erases userdata, FRP and persist.")
+            Hint("النتيجة: إزالة FRP وإزالة MDM على جهاز T509. الوضع المطلوب: BROM — دوس Force BROM الأول. بيانات المستخدم مش بتتمسح.")
         }
 
         YASCard(
@@ -1778,7 +2086,7 @@ private fun T509Tab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("ADB (normal Android, USB debugging on): disables Knox / MDM packages and reboots.")
+            Hint("النتيجة: تعطيل Knox و MDM بالكامل وتخطي شاشة الإعداد الأولي وإعادة تشغيل الجهاز. الوضع المطلوب: أندرويد عادي + USB Debugging مفعّل ومقبول.")
         }
     }
 }
@@ -1930,8 +2238,8 @@ private fun ReadGptTab(
                     pulsing = state.firehoseReady
                 )
             }
-            Hint("EDL 9008: Read HWID / PK_HASH reads the chip ID. Upload Loader + Read GPT starts Firehose and reads partitions. Read GPT re-reads them.")
-            Hint("Pick \"T505N\" above for the SM-T505N: its own Firehose loader is built in (same as the T505N tab's one-tap buttons) and the storage selector switches to eMMC automatically, since the T505N is eMMC, not UFS like X216B.")
+            Hint("النتيجة: 'Read HWID / PK_HASH' بيقرا هوية الشريحة (وضع EDL 9008، من غير لودر). 'Upload Loader + Read GPT' بيشغّل اللودر المحدد ويقرا جدول الأقسام — أول زرار تضغطه بعد دخول EDL. 'Read GPT' بيعيد قراءة الجدول فقط.")
+            Hint("لو الجهاز SM-T505N: اختر 'T505N' فوق — اللودر بتاعه مدمج وزراري Format + FRP / Erase FRP في تبويب T505N بيرفعوه تلقائيًا، ونوع التخزين بيتظبط على eMMC لوحده.")
         }
 
         PartitionTable(
@@ -2306,7 +2614,7 @@ private fun XmlFlasherTab(
             }
         ) {
             if (!state.firehoseReady) {
-                Hint("Run Upload Loader + Read GPT first (Read GPT tab).")
+                Hint("النتيجة: تفليش فيرموير كامل من ملفات rawprogram / patch XML. الشرط: اضغط 'Upload Loader + Read GPT' في تبويب Read GPT الأول، والجهاز في وضع EDL (9008).")
             }
             FileSelectorField(
                 label = "RAWPROGRAM XML",
@@ -2621,7 +2929,7 @@ private fun OdinTab(
                     enabled = !state.isBusy
                 )
             }
-            Hint("Connect: opens Odin on a device in Samsung Download Mode. MTP \u2192 Download: sends the device to Download Mode from MTP. Exit: leaves Download Mode. Read Device Info: reads MODEL / DID / RAND / TMU_TEMP from the bootloader (not every device replies).")
+            Hint("النتيجة: 'Connect' بيتصل بجهاز موجود في Samsung Download Mode. 'MTP → Download' بيحوّل الجهاز لـ Download Mode وهو شغال عادي. 'Exit Download Mode' بيرجّعه للوضع العادي. 'Read Device Info' بيقرا الموديل ومعلومات البوتلودر من الجهاز.")
             if (state.odinDeviceInfoText.isNotBlank()) {
                 YDivider()
                 YText(
@@ -2686,9 +2994,9 @@ private fun OdinTab(
             )
             Hint(
                 if (anyMd5Failed)
-                    "MD5 FAIL on a loaded package -- re-download it before flashing. Real Odin refuses to flash a package whose checksum doesn't match."
+                    "فيه ملف فاشل في فحص MD5 — نزّله تاني قبل الفلاش؛ الملف التالف مش هيكتب صح على الجهاز."
                 else
-                    "Download Mode: load a package, then tick only the components you want. Odin Flash writes just the ticked ones, in order."
+                    "النتيجة: كتابة الباكدجات المحددة على الجهاز بالترتيب BL ثم AP ثم CP ثم CSC ثم USERDATA. الوضع المطلوب: Samsung Download Mode — الحالة لازم تكون DOWNLOAD MODE قبل الضغط."
             )
         }
     }
@@ -2806,7 +3114,7 @@ private fun T505NTab(
                 enabled = !state.isBusy && !state.odinConnected,
                 large = true
             )
-            Hint("Sends the tablet to Download Mode from MTP (normal Android, cable connected).")
+            Hint("النتيجة: الجهاز بيدخل Samsung Download Mode من غير كومبينيشن أزرار. الوضع المطلوب: MTP (شغال عادي) والكابل متوصل.")
 
             // ---- 2. Format ----
             YDivider()
@@ -2819,7 +3127,7 @@ private fun T505NTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("Asks for the userdata file, then flashes it in Download Mode and reboots. Only userdata is written.")
+            Hint("النتيجة: فورمات كامل ومسح كل البيانات بإعادة كتابة userdata، وبعد ما يخلص الجهاز بيعمل reboot لوحده. الوضع المطلوب: Samsung Download Mode. بيانات المستخدم هتتمسح بالكامل.")
 
             // ---- 3. Restore Storage ----
             if (onMtpFormatAt != null) {
@@ -2833,7 +3141,7 @@ private fun T505NTab(
                     enabled = !state.isBusy && !state.odinConnected && !state.usbConnected,
                     large = true
                 )
-                Hint("MTP mode, cable connected, phone unlocked: formats the phone and reboots it so userdata is rebuilt at its full size. All user data is erased.")
+                Hint("النتيجة: إرجاع مساحة التخزين لحجمها الكامل الأصلي (فورمات + إعادة بناء userdata) وإعادة تشغيل الجهاز. الوضع المطلوب: MTP، الشاشة فاتحة والكابل متوصل. كل بيانات المستخدم هتتمسح.")
             }
 
             // ---- 4. Remove Knox ----
@@ -2848,7 +3156,7 @@ private fun T505NTab(
                     enabled = !state.isBusy,
                     large = true
                 )
-                Hint("USB debugging on: disables every Knox package for the current user, skips setup, then reboots. Includes packages that talk to an external MDM / lease-protection service -- can trip that service's own anti-tamper lock on some units.")
+                Hint("النتيجة: تعطيل كل باكدجات Knox و MDM (حتى وكلاء خدمة الشركة/التأجير)، تخطي شاشة الإعداد، وإعادة تشغيل. الوضع المطلوب: أندرويد عادي + USB Debugging. تنبيه: على أجهزة مربوطة بخدمة شركة/تأجير ممكن القفل يشتغل تاني — فكّه يرجع للشركة/سامسونج.")
             }
         }
 
@@ -2884,7 +3192,7 @@ private fun T505NTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("EDL 9008: uploads the built-in loader, reads the GPT, writes misc + FRP + persistent, then reboots.")
+            Hint("النتيجة: فورمات كامل + إزالة FRP، وبعدها reboot تلقائي. الوضع المطلوب: EDL (9008) — اللودر والأقسام بتترفع تلقائي من غير أي ملفات، ومفيش داعي تفتح تبويب Read GPT.")
             YASButton(
                 text = "Erase FRP",
                 onClick = { showEdlEraseFrpConfirm = true },
@@ -2893,7 +3201,7 @@ private fun T505NTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("EDL 9008: same loader + GPT read as above, but only writes FRP + persistent (misc/DATA is left untouched), then reboots.")
+            Hint("النتيجة: إزالة حماية حساب جوجل (FRP) بس — من غير مسح بيانات المستخدم — وبعدها reboot تلقائي. الوضع المطلوب: EDL (9008).")
         }
     }
 }
@@ -3092,7 +3400,7 @@ private fun AdbMtpTab(
                 YASButton("Read Info", onReadMtpInfo, Modifier.weight(1f), style = BtnStyle.Primary, enabled = !state.isBusy, large = true)
                 YASButton("Open Browser", { onShowInfoPopup?.invoke(DEFAULT_BROWSER_URL) }, Modifier.weight(1f), style = BtnStyle.Secondary, enabled = !state.isBusy && onShowInfoPopup != null, large = true)
             }
-            Hint("Read Info shows the device info including SN / IMEI and the storage size.")
+            Hint("النتيجة: عرض كل معلومات الجهاز — الموديل، السيريال SN، IMEI، الفيرموير، الأندرويد، كود المنطقة CSC وحالة القفل. بتشتغل تلقائي أول ما توصّل الكابل كمان. الوضع المطلوب: MTP / File Transfer من غير USB Debugging. المعلومات بتفضل محفوظة في اللوحة حتى لو فصلت الكابل، ومتتغيّرش غير لما تعمل قراءة جديدة.")
 
             YDivider()
             SectionLabel("MODE")
@@ -3100,7 +3408,7 @@ private fun AdbMtpTab(
                 YASButton("Download Mode", onMtpDownloadAt, Modifier.weight(1f), style = BtnStyle.Secondary, enabled = !state.isBusy, large = true)
                 YASButton("Reboot", onMtpRebootAt, Modifier.weight(1f), style = BtnStyle.Warning, enabled = !state.isBusy, large = true)
             }
-            Hint("Both go through the modem port (cable connected).")
+            Hint("النتيجة: 'Download Mode' بيبعت الجهاز لوضع التحميل، و'Reboot' بيعيد تشغيله إقلاع عادي. الوضع المطلوب: MTP والكابل متوصل.")
 
             if (onMtpFormatAt != null) {
                 YDivider()
@@ -3113,7 +3421,7 @@ private fun AdbMtpTab(
                     enabled = !state.isBusy && !state.odinConnected && !state.usbConnected,
                     large = true
                 )
-                Hint("Phone unlocked, cable connected: formats the phone and reboots it so userdata is rebuilt at its full size. All user data is erased.")
+                Hint("النتيجة: فورمات كامل ومسح كل البيانات وإعادة بناء مساحة التخزين، وبعدها reboot. الوضع المطلوب: MTP والشاشة فاتحة والكابل متوصل (نفس وظيفة Restore Storage في تبويب T505N). FRP مش بيتشال هنا.")
             }
 
             if (onChangeSerial != null) {
@@ -3127,7 +3435,7 @@ private fun AdbMtpTab(
                     enabled = !state.isBusy,
                     large = true
                 )
-                Hint("Reads only the current serial in the background (fast), then asks for the new 11-character serial (A-Z, 0-9) mid-operation.")
+                Hint("النتيجة: تغيير رقم السيريال في أجهزة سامسونج (11 حرف/رقم: A-Z، 0-9). بيقرا السيريال الحالي، يسألك عن الرقم الجديد، يكتبه، والجهاز بيعمل reboot لوحده عشان الرقم يسري. الوضع المطلوب: MTP.")
             }
 
             if (onChangeCsc != null) {
@@ -3141,7 +3449,7 @@ private fun AdbMtpTab(
                     enabled = !state.isBusy,
                     large = true
                 )
-                Hint("Reads only the current Sales Code in the background (fast), then asks for the new 3-letter Sales Code mid-operation.")
+                Hint("النتيجة: تغيير كود المنطقة Sales Code / CSC في أجهزة سامسونج (3 حروف). بيقرا الكود الحالي، يسألك عن الكود الجديد، يكتبه، والجهاز بيعمل reboot لوحده عشان الكود يسري. الوضع المطلوب: MTP.")
             }
         }
 
@@ -3159,7 +3467,7 @@ private fun AdbMtpTab(
         ) {
             SectionLabel("DEVICE")
             YASButton("Read Info", onReadAdbInfo, Modifier.fillMaxWidth(), style = BtnStyle.Primary, enabled = !state.isBusy, large = true)
-            Hint("Reads the device info including SN / IMEI.")
+            Hint("النتيجة: عرض كل معلومات الجهاز — الموديل، SN، IMEI، الأندرويد، حالة الحماية والبووتلودر والفيرموير. الوضع المطلوب: أندرويد عادي + USB Debugging مفعّل ومقبول.")
 
             YDivider()
             SectionLabel("REBOOT TO")
@@ -3179,7 +3487,7 @@ private fun AdbMtpTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("Disables the FRP / Google-account check before a reset. Works on any chipset. Run it now, while still authorized.")
+            Hint("النتيجة: تعطيل فحص حساب جوجل (FRP) قبل الفورمات — يشتغل على أي شريحة. الوضع المطلوب: أندرويد عادي + USB Debugging، ولازم يتعمل قبل الفورمات وإنت لسه داخل؛ مش بيفك شاشة FRP المفتوحة بالفعل.")
         }
 
         YASCard(
@@ -3273,12 +3581,17 @@ private data class ExplainSection(val title: String, val body: String)
 private data class ExplainQA(val q: String, val a: String)
 
 private val EXPLAIN_INTRO = """
-التطبيق ده بيشتغل على أجهزة Samsung اللي فيها شرائح Qualcomm (X216B / T505N) وشرائح Unisoc (T509).
-بيغطي: الدخول في وضع الصيانة، الفورمات، إزالة FRP و Knox، وتفليش فيرموير كامل عن طريق Odin.
+التطبيق ده بيشتغل على أجهزة Samsung اللي فيها شرائح Qualcomm (X216B / T505N)، شرائح Unisoc (T509)، وأجهزة MediaTek (X135G / Galaxy Tab A11) في وضع BROM / Preloader.
+بيغطي: الدخول في وضع الصيانة، الفورمات، إزالة FRP و Knox، قراءة وكتابة الأقسام، وتفليش فيرموير كامل عن طريق Odin.
+## قراءة معلومات الجهاز
+1. أول ما توصّل الجهاز بالكابل، التطبيق بيقرا معلوماته تلقائيًا (الموديل، SN، IMEI، الفيرموير) من غير ما تدوس أي زرار.
+2. المعلومات اللي اتقرات بتفضل ظاهرة في لوحة DEVICE IDENTITY حتى لو فصلت الكابل — متتختفيش، وبتتغير بس لما تعمل قراءة جديدة.
+3. لو الكابل اتفصل، اللوحة بتعرض شارة "SAVED · وقت القراءة" — يعني اللي قدامك آخر قراءة محفوظة، مش اتصال شغال.
+4. أول ما توصّل الجهاز، أندرويد نفسه بيسألك: "فتح YAS SOFTWARE عند توصيل جهاز USB ده؟" — اختار التطبيق، ولو اخترت "Always / دائمًا" مش هتظهر تاني.
 ## إزاي تستخدم الشرح ده
 1. اقرا قسم "EDL بالكابل المعدل" مرة واحدة لو جهازك Qualcomm.
 2. بعدها افتح قسم "خطوات كاملة" الخاص بجهازك واتبع الخطوات بالترتيب من غير ما تقفز.
-3. لو محتاج تفهم زرار بعينه، دوّر عليه في "شرح الأزرار حسب التبويب" — كل زرار بنفس اسمه اللي في التطبيق.
+3. لو محتاج تفهم زرار بعينه، دوّر عليه في "شرح الأزرار حسب التبويب" — كل زرار بنفس اسمه اللي في التطبيق، وممكن تستخدم خانة البحث فوق.
 ! التطبيق بيشتغل على الموبايل الأندرويد اللي إنت فاتحه عليه، والتابلت بيتوصل بالموبايل ده بكابل OTG. فكل مكان فيه "وصّل الجهاز" معناه وصّله بالموبايل اللي عليه التطبيق.
 """.trimIndent()
 
@@ -3316,6 +3629,55 @@ EDL (Emergency Download Mode) هو وضع صيانة جوه شريحة Qualcomm 
 )
 
 private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
+    ExplainSection(
+        title = "لوحة معلومات الجهاز وقراءة الـ IMEI (DEVICE IDENTITY)",
+        body = """
+اللوحة دي (في شريط DEVICE تحت، أو على يمين الشاشة في العرض العريض) هي مكان ظهور كل ما بيتم قراءته من الجهاز.
+
+## القراءة التلقائية عند التوصيل
+1. أول ما توصّل الجهاز بكابل في وضع MTP أو وضع فيه مودم، التطبيق بيقرا المعلومات لوحده في الخلفية.
+2. لو الجهاز في وضع ADB بس (USB Debugging)، القراءة التلقائية بتشتغل عن طريق ADB بنفس الطريقة.
+3. مش محتاج تدوس "Read Info" غير لو عايز تعمل قراءة جديدة يدويًا (مثلاً بعد ما الجهاز يقلع تاني).
+
+## المعلومات بتفضل محفوظة
+• فصل الكابل أو إعادة تشغيل الجهاز أو تغيير وضع USB مش بيمسح المعلومات المقروءة.
+• لو مفيش جهاز متوصل، اللوحة بتعرض شارة "SAVED · وقت آخر قراءة" — يعني البيانات اللي قدامك محفوظة من آخر قراءة.
+• المعلومات بتتغير بس لما تعمل قراءة جديدة (تلقائي عند توصيل جهاز جديد، أو يدوي بزرار Read Info).
+• صف "Last read" جوه اللوحة بيوريك توقيت آخر قراءة بالظبط.
+
+## قراءة الـ IMEI
+• في وضع MTP بيتم قراءة الـ IMEI من منفذ المودم (AT+DEVCONINFO / CGSN / IMEINUM)، ولو الجهاز شريحتين الاتنين بيظهروا: IMEI 1 و IMEI 2.
+• لو المنفذ مش موجود أو مش رد، وUSB Debugging شغال، بيحاول يجيب الـ IMEI عن طريق ADB تلقائيًا.
+• لو ظهر "Unavailable": اتأكد إن وضع USB فيه MODEM (على سامسونج: اتصل بـ *#0808# واختار وضع فيه MODEM)، أو فجّل USB Debugging عشان يشتغل المسار الاحتياطي.
+• معلومات وضع EDL (HWID / PK_HASH) ووضع Odin بتظهر في نفس اللوحة كمان، وتفضل محفوظة بنفس الطريقة.
+""".trimIndent()
+    ),
+    ExplainSection(
+        title = "تبويب X135G (MTK BROM / Preloader -- Galaxy Tab A11 / SM-X135G)",
+        body = """
+التبويب ده مخصوص لأجهزة MTK (منها Samsung Galaxy Tab A11 / SM-X135G اللي شريحتها MediaTek Helio G99)، وبيشتغل في وضع Preloader أو وضع BROM بنفس بروتوكول mtkclient.
+
+## تجهيز الجهاز والاتصال
+1. اقفل الجهاز تمامًا (شاشة مطفية خالص) وأوصل الكابل: هيشتغل في وضع Preloader.
+2. لو عايز وضع BROM: امسك Vol+ و Vol- (أو كل الأزرار) وأنت واصّل الكابل.
+3. افتح تبويب X135G واضغط "Connect (BROM / Preloader)" — التطبيق بيعمل handshake وبيقري HW code وMEID وحالة الحماية، وبرفع الـ DA المدمج (MTK_DA_V6.bin وبيعمل setup للـ XML DA ويقرا جدول الأقسام كامل.
+4. لو الجهاز طلب مصادقة DAA: اختار ملف الـ Auth بتاع الجهاز من الزرار اللي فوق قبل الاتصال.
+
+## الملفات اللي تختارها يدويًا
+• "DA File": الـ Download Agent — الافتراضي ملف مدمج جوه التطبيق MTK_DA_V6.bin وبيغطي شريحة Helio G99 (HW code 0x1208) وغيرها من شرائح MTK الحديثة. لو عندك DA مخصوص للجهاز اختاره من هنا.
+• "Auth File": اختياري — المطلوب فقط لو الجهاز شغال بحماية DAA ورفض الـ DA العادي.
+
+## العمليات
+• قائمة الأقسام: بيقرا جدول الأقسام كامل من الـ DA — دوّر على القسم واضغط عليه.
+• "Read to file": بيقرا القسم كامل ويحفظه في ملف (نسخة احتياطية قبل أي تعديل).
+• "Write image": يكتب صورة (image) على القسم المحدد — لازم حجم الصورة أقل من أو يساوي حجم القسم.
+• "Erase": يمسح القسم المحدد نهائيًا.
+• "Erase FRP": يمسح قسم frp — بعد كده الجهاز مش هيطلب حساب جوجل القديم.
+• "Format (via misc)": الفورمات بيتم بطريقة تعديل misc — يكتب إشارة boot-recovery في قسم misc ويعيد تشغيل الجهاز، فالريكفري بتاع الجهاز نفسه يعمل فورمات كامل ويعيد بناء المساحة — دي أسلم طريقة للفورمات على MTK.
+• "Reboot": يعيد تشغيل الجهاز للوضع العادي.
+! متفصلش الكابل أثناء أي عملية. الفورمات بيمسح كل بيانات المستخدم — خد نسخة احتياطية من الأقسام المهمة الأول بـ Read to file.
+""".trimIndent()
+    ),
     ExplainSection(
         title = "تبويب X216B",
         body = """
@@ -3356,7 +3718,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: مساحة التخزين بترجع لحجمها الكامل الأصلي (لو كانت اتقللت من فورمات سريع)، وبعدها الجهاز بيعمل reboot لوحده. محتاج الجهاز يكون شغال عادي (مش في Download Mode).
 
 ## "Remove Knox"
-زي X216B بالظبط: النتيجة شاشة الإعداد بتتخطى وتنبيهات Knox بتختفي، ومحتاج ADB شغال (أندرويد عادي + USB Debugging).
+النتيجة: قائمة Knox/MDM الكاملة (22 باكدج + إضافات T505N) بتتعطّل: حاويات Knox وSecure Folder وKLMS وkpecore ووكلاء MDM/CloudMDM وOMA-DM (wssyncmldm) وattestation/analytics ووكلاء الفيرموير والتحديث (soagent وfotaagent وfirmwareupdate وsecuritylogagent)، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. محتاج ADB شغال (أندرويد عادي + USB Debugging). تنبيه: لو الجهاز مربوط بخدمة إدارة شركة/تأجير، تعطيل وكيل الخدمة ممكن يشغّل قفل "Device Services was uninstalled without authorisation" وفكّه يرجع للشركة/سامسونج.
 
 ## "Format + FRP"  (EDL 9008 -- كارت "EDL 9008 Service")
 النتيجة: الجهاز بيتمسح بالكامل وبتتشال حماية حساب جوجل (FRP) مع بعض، وبعد ما يخلص بيعمل reboot لوحده. محتاج الجهاز في EDL (9008) بس -- مفيش داعي تفتح تبويب Read GPT، كل حاجة بتترفع تلقائي.
@@ -3372,7 +3734,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: الجهاز بيدخل وضع الصيانة بتاع Unisoc (BROM، زي EDL عند Qualcomm) من غير كومبينيشن أزرار. محتاج الجهاز يكون شغال في وضع MTP قبلها.
 
 ## "Fix Handshake"
-النتيجة: لو الاتصال مع الجهاز وهو في BROM اتعلّق أو مش بيرد، الزرار ده بيعيد المحاولة، وبعد ما يصلّح الاتصال بينجح، بيعمل للجهاز إعادة تشغيل عادية (زي "Exit BROM" بالظبط).
+النتيجة: لو الاتصال مع الجهاز وهو في BROM اتعلّق أو مش بيرد، الزرار ده بيعيد المحاولة وبيصلّح الاتصال (وبيرفع FDL1 لو T509_Fix.bin متوفّر على السيرفر). بعد الإصلاح الجهاز بيفضل في BROM وجاهز للعملية اللي بعدها مباشرة -- مش محتاج تعيد "Force BROM".
 
 ## "Exit BROM"
 النتيجة: الجهاز بيخرج من BROM ويرجع يشتغل عادي (إعادة تشغيل طبيعية).
@@ -3381,7 +3743,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: الجهاز بيتمسح بالكامل وبتتشال حماية حساب جوجل (FRP) مع بعض، وبعد ما يخلص الجهاز بيعيد التشغيل لوحده. محتاج الجهاز يكون داخل BROM الأول (زرار "Force BROM").
 
 ## "T509 Remove Knox"
-زي باقي التبويبات: شاشة الإعداد بتتخطى وتنبيهات Knox بتختفي، عن طريق ADB، ومحتاج أندرويد عادي + USB Debugging.
+النتيجة: نفس قائمة Knox/MDM الكاملة (22 باكدج زي تبويب T505N + إضافات T509) بتتعطّل عن طريق ADB: حاويات Knox وSecure Folder وKLMS ووكلاء MDM/CloudMDM وOMA-DM وattestation/analytics ووكلاء الفيرموير والتحديث، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. محتاج أندرويد عادي + USB Debugging. نفس التنبيه: على أجهزة مربوطة بخدمة إدارة شركة/تأجير ممكن يشغّل قفل حماية التلاعب وفكّه يرجع للشركة/سامسونج.
 """.trimIndent()
     ),
     ExplainSection(
@@ -3453,7 +3815,8 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
         title = "تبويب MTP / ADB",
         body = """
 ## قسم MTP (الجهاز شغال عادي، من غير USB Debugging، عن طريق منفذ المودم)
-• "Read Info": بيقرا SN / IMEI وحجم التخزين.
+• "Read Info": بيقرا ويعرض كل معلومات الجهاز: الموديل، السيريال SN، الـ IMEI (والـ IMEI التاني لو شريحتين)، الفيرموير، إصدار الأندرويد، كود المنطقة CSC، البلد وحالة القفل. القراءة بتشتغل تلقائي أول ما توصّل الجهاز كمان.
+• المعلومات بتفضل محفوظة في اللوحة حتى بعد فصل الكابل، وبتتغير بس بقراءة جديدة (شوف قسم "لوحة معلومات الجهاز" فوق).
 • "Open Browser": بيخلي الجهاز يفتح رابط في المتصفح مباشرة.
 • "Download Mode": يبعت الجهاز لوضع التحميل.
 • "Reboot": إعادة تشغيل عادية.
@@ -3462,10 +3825,13 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 • "Change CSC": نفس الفكرة بالظبط بس لـ Sales Code (3 حروف): يقرا الـ CSC الحالي، يسألك عن الكود الجديد، يكتبه، وبعدها الجهاز بيعمل reboot لوحده عشان الكود الجديد يسري.
 
 ## قسم ADB (لازم أندرويد عادي + USB Debugging شغال)
-• "Read Info": بيقرا SN / IMEI عن طريق ADB.
+• "Read Info": بيقرا معلومات كاملة عن الجهاز (الموديل، SN، IMEI، الأندرويد، الحماية، الفيرموير).
 • "Download" / "Recovery" / "Reboot": يعيد تشغيل الجهاز للوضع المطلوب.
 • "Remove FRP": بيلغي فحص حساب جوجل عن طريق ADB.
 ! لازم تعمله قبل الفورمات وإنت لسه داخل بـ USB Debugging. مالوش فايدة لو الجهاز واقف على شاشة FRP بالفعل.
+
+## رسالة أندرويد عند التوصيل
+• أول ما توصّل جهاز سامسونج (أو جهاز 9008/Unisoc)، أندرويد بيعرض "فتح YAS SOFTWARE عند توصيل جهاز USB ده؟" — اختار التطبيق عشان يفتح ويقرا الجهاز على طول، وفعّل "Always" لو مش عايز الرسالة تظهر كل مرة.
 """.trimIndent()
     )
 )
@@ -3555,6 +3921,40 @@ private val EXPLAIN_WORKFLOWS: List<ExplainSection> = listOf(
 )
 
 private val EXPLAIN_QA: List<ExplainQA> = listOf(
+    ExplainQA(
+        "تبويب X135G: الجهاز مش بيتصل أو الـ handshake بيفشل؟",
+        """
+1. اقفل الجهاز تمامًا (Power Off واستنى الشاشة تطفي خالص) وأوصل الكابل — هيظهر وضع Preloader تلقائيًا.
+2. لو عايز BROM: امسك Vol+ و Vol- مع بعض وأنت بتوصل الكابل.
+3. جرّب كابل بيانات حقيقي ومنفذ تاني، واضغط "Connect" تاني (المحاولة التانية بتشتغل غالبًا بعد إعادة التوصيل).
+4. لو الاتصال نجح والـ DA اترفض: الجهاز غالبًا شغال بحماية DAA — اختار ملف Auth بتاع الجهاز من الزرار اللي فوق واتصل من جديد.
+""".trimIndent()
+    ),
+    ExplainQA(
+        "المعلومات المقروءة كانت بتختفي بمجرد ما أفصل الكابل — ده اتصلّح؟",
+        """
+أيوه. دلوقتي المعلومات اللي اتقرات (الموديل، SN، IMEI، الفيرموير، HWID...) بتفضل ظاهرة في لوحة DEVICE IDENTITY حتى بعد فصل الكابل أو تغيير وضع USB، وبتتغير بس لما تعمل قراءة جديدة.
+ولو مفيش جهاز متوصل، هتلاقي شارة "SAVED · وقت القراءة" فوق في اللوحة — دي طريقة التطبيق يقولك إن البيانات دي آخر قراءة محفوظة مش اتصال شغال حاليًا.
+""".trimIndent()
+    ),
+    ExplainQA(
+        "أندرويد مش بيعرض لي اختيار التطبيق لما أوصّل الجهاز؟",
+        """
+الرسالة بتظهر أول ما توصّل جهاز سامسونج أو جهاز 9008 (EDL) أو Unisoc، وهي شكلها: "YAS SOFTWARE -- Open when this USB device is connected?".
+1. لو ما ظهرتش، جرّب كابل بيانات حقيقي (مش كابل شحن بس).
+2. لو اخترت التطبيق مرة وفعّلت "Always / دائمًا"، أندرويد مش هيسألك تاني — هيفتح التطبيق لوحده أول ما توصّل الجهاز.
+3. لو التطبيق كان مفتوح أصلًا لما وصلت الجهاز، مش هيظهر سؤال إضافي — التطبيق بيتعرف على الجهاز ويقراه تلقائيًا.
+""".trimIndent()
+    ),
+    ExplainQA(
+        "الـ IMEI ظهر Unavailable رغم إن الجهاز متوصل؟",
+        """
+1. اتأكد إن وضع USB على الجهاز فيه منفذ مودم: على سامسونج اتصل بـ *#0808# واختار وضع يحتوي على MODEM، وبعدين أعد التوصيل.
+2. جرب تدوس "Read Info" تاني — المنفذ ساعات بيتأخر شوية بعد التوصيل، والتطبيق بيعيد المحاولة لوحده لكن ممكن يحتاج محاولة إضافية.
+3. فجّل USB Debugging ووافق على رسالة "Allow USB debugging?" — ساعات التطبيق بيجيب الـ IMEI عن طريق ADB لو المنفذ مش موجود.
+4. الأجهزة اللي من غير شريحة (Wi-Fi only) ملهاش IMEI أصلًا — ده طبيعي.
+""".trimIndent()
+    ),
     ExplainQA(
         "الجهاز مش بيظهر 9008 بعد الكابل المعدل؟",
         """
@@ -3688,10 +4088,23 @@ private fun ExplainBody(body: String, modifier: Modifier = Modifier) {
 private fun ExplainTab() {
     var openSections by remember { mutableStateOf(setOf<String>()) }
     var openQa by remember { mutableStateOf(setOf<Int>()) }
+    // Search filters every section / workflow / Q&A by text match. While searching, matches
+    // auto-expand so the user sees the text that hit immediately.
+    var query by remember { mutableStateOf("") }
+    val searching = query.isNotBlank()
+
+    fun matches(text: String): Boolean =
+        !searching || text.contains(query.trim(), ignoreCase = true)
 
     fun toggle(key: String) {
         openSections = if (key in openSections) openSections - key else openSections + key
     }
+
+    val edlVisible = matches(EXPLAIN_EDL.title) || matches(EXPLAIN_EDL.body)
+    val buttonSections = EXPLAIN_SECTIONS.filter { matches(it.title) || matches(it.body) }
+    val workflows = EXPLAIN_WORKFLOWS.filter { matches(it.title) || matches(it.body) }
+    val qaVisible = EXPLAIN_QA.mapIndexed { i, qa -> i to (matches(qa.q) || matches(qa.a)) }.filter { it.second }.map { it.first }
+    val anyResult = edlVisible || buttonSections.isNotEmpty() || workflows.isNotEmpty() || qaVisible.isNotEmpty()
 
     Column(
         modifier = Modifier
@@ -3700,42 +4113,71 @@ private fun ExplainTab() {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         YASCard(title = "شرح البرنامج", subtitle = "دليل الاستخدام الكامل") {
+            YASTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = "دوّر في الشرح: اسم زرار، تبويب، أو مشكلة...",
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
             ExplainBody(EXPLAIN_INTRO)
         }
 
-        ExplainCard(EXPLAIN_EDL, EXPLAIN_EDL.title in openSections) { toggle(EXPLAIN_EDL.title) }
+        if (edlVisible) ExplainCard(
+            EXPLAIN_EDL,
+            expanded = EXPLAIN_EDL.title in openSections || searching
+        ) { toggle(EXPLAIN_EDL.title) }
 
-        ExplainLabel("شرح الأزرار حسب التبويب")
-        EXPLAIN_SECTIONS.forEach { sec ->
-            ExplainCard(sec, sec.title in openSections) { toggle(sec.title) }
+        if (buttonSections.isNotEmpty()) {
+            ExplainLabel("شرح الأزرار حسب التبويب")
+            buttonSections.forEach { sec ->
+                ExplainCard(sec, expanded = sec.title in openSections || searching) { toggle(sec.title) }
+            }
         }
 
-        ExplainLabel("خطوات كاملة")
-        EXPLAIN_WORKFLOWS.forEach { sec ->
-            ExplainCard(sec, sec.title in openSections) { toggle(sec.title) }
+        if (workflows.isNotEmpty()) {
+            ExplainLabel("خطوات كاملة")
+            workflows.forEach { sec ->
+                ExplainCard(sec, expanded = sec.title in openSections || searching) { toggle(sec.title) }
+            }
         }
 
-        ExplainLabel("أسئلة شائعة")
-        YASCard {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                EXPLAIN_QA.forEachIndexed { i, qa ->
-                    if (i > 0) YDivider()
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { openQa = if (i in openQa) openQa - i else openQa + i }
-                                .padding(vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            YText(if (i in openQa) "▾" else "◂", size = 12.sp, color = Yas.SkyText)
-                            RtlText(qa.q, size = 13.sp, color = Yas.Text, weight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        if (qaVisible.isNotEmpty()) {
+            ExplainLabel("أسئلة شائعة")
+            YASCard {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    qaVisible.forEachIndexed { j, i ->
+                        val qa = EXPLAIN_QA[i]
+                        if (j > 0) YDivider()
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { openQa = if (i in openQa) openQa - i else openQa + i }
+                                    .padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                YText(if (i in openQa || searching) "▾" else "◂", size = 12.sp, color = Yas.SkyText)
+                                RtlText(qa.q, size = 13.sp, color = Yas.Text, weight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            }
+                        }
+                        if (i in openQa || searching) {
+                            ExplainBody(qa.a, modifier = Modifier.padding(bottom = 8.dp))
                         }
                     }
-                    if (i in openQa) {
-                        ExplainBody(qa.a, modifier = Modifier.padding(bottom = 8.dp))
-                    }
+                }
+            }
+        }
+
+        if (searching && !anyResult) {
+            YASCard {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    RtlText(
+                        "مفيش نتيجة للبحث ده. جرب كلمة أقصر أو اسم الزرار زي ما هو مكتوب في التطبيق.",
+                        size = 12.sp,
+                        color = Yas.TextSoft
+                    )
                 }
             }
         }

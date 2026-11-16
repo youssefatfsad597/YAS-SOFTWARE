@@ -162,6 +162,36 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // ===== X135G (MTK BROM / Preloader) pickers =====
+                var pendingX135gRead by remember { mutableStateOf<String?>(null) }
+                var pendingX135gWrite by remember { mutableStateOf<String?>(null) }
+
+                val x135gDaPicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocument()
+                ) { uri -> uri?.let(viewModel::setX135gDaUri) }
+
+                val x135gAuthPicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocument()
+                ) { uri -> uri?.let(viewModel::setX135gAuthUri) }
+
+                val x135gPartitionSaver = rememberLauncherForActivityResult(
+                    ActivityResultContracts.CreateDocument("application/octet-stream")
+                ) { uri ->
+                    val name = pendingX135gRead
+                    if (uri != null && name != null) {
+                        viewModel.x135gSavePartition(name, uri)
+                    }
+                }
+
+                val x135gImagePicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    val name = pendingX135gWrite
+                    if (uri != null && name != null) {
+                        viewModel.x135gWritePartition(name, uri)
+                    }
+                }
+
                 EdlMainScreen(
                     state = state,
                     onConnectUsb = viewModel::connectUsb,
@@ -174,6 +204,22 @@ class MainActivity : ComponentActivity() {
                     onPickPersistentFile = { persistentFilePicker.launch(arrayOf("*/*")) },
                     onPickX216BFolder = { x216bFolderPicker.launch(null) },
                     onRunX216BWipeAndWrite = viewModel::runX216BWipeAndWriteSequence,
+                    onX135gConnect = viewModel::x135gConnect,
+                    onX135gPickDa = { x135gDaPicker.launch(arrayOf("*/*")) },
+                    onX135gPickAuth = { x135gAuthPicker.launch(arrayOf("*/*")) },
+                    onX135gSelectPartition = viewModel::x135gSelectPartition,
+                    onX135gReadPartition = { name ->
+                        pendingX135gRead = name
+                        x135gPartitionSaver.launch("${name}_x135g.bin")
+                    },
+                    onX135gWritePartition = { name ->
+                        pendingX135gWrite = name
+                        x135gImagePicker.launch(arrayOf("*/*"))
+                    },
+                    onX135gErasePartition = viewModel::x135gErasePartition,
+                    onX135gEraseFrp = viewModel::x135gEraseFrp,
+                    onX135gFormatWipe = viewModel::x135gFormatWipe,
+                    onX135gReboot = viewModel::x135gReboot,
                     onToggleEmbeddedFirmware = viewModel::setUseEmbeddedFirmware,
                     onForceBrom = viewModel::t509ForceBrom,
                     onFixHandshake = viewModel::t509FixHandshake,

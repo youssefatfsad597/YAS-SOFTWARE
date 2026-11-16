@@ -35,9 +35,20 @@
                 <data android:scheme="yassoftware" android:host="reset-password" />
             </intent-filter>
 
-            <!-- No USB_DEVICE_ATTACHED filter on purpose: it made Android show its own
-                 "open YAS to handle this USB device" dialog on top of the app's own
-                 "allow access" dialog (two taps). The app detects attach at runtime. -->
+            <!-- USB_DEVICE_ATTACHED: as soon as a supported device is plugged in, Android
+                 itself offers "YAS SOFTWARE: open when this USB device is connected?"
+                 (with an "Always" option), so the user can pick the app straight from the
+                 system popup even before the app is opened. The list of matching devices
+                 is res/xml/device_filter.xml (Samsung / Qualcomm 9008 / Unisoc). When the
+                 app is already open the same attach event just arrives via onNewIntent
+                 (autoConnect), so no second permission dialog stacks on top of it. -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/device_filter" />
         </activity>
     </application>
 </manifest>

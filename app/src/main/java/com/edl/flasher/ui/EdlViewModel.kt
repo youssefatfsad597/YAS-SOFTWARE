@@ -10,8 +10,10 @@ import com.edl.flasher.protocol.*
 import com.edl.flasher.auth.LicenseService
 import com.edl.flasher.auth.SensitiveOperationGate
 import android.content.Context
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbManager
 import com.edl.flasher.usb.MtpDeviceInfoReader
+import com.edl.flasher.usb.MtkUsbTransport
 import com.edl.flasher.usb.UsbAccessoryPopup
 import com.edl.flasher.usb.AtCommandTransport
 import com.edl.flasher.usb.EdlUsbTransport
@@ -62,6 +64,19 @@ data class EdlUiState(
     val t509FirmwareReady: Boolean = false,
     val t509FirmwareStatus: String = "Checking embedded assets...",
     val t509BromConnected: Boolean = false,
+    // X135G tab (MTK BROM / Preloader). x135gInfoText carries the human-readable identity
+    // (HW code, mode, security flags, MEID); the partition list comes from the XML DA's
+    // READ-PARTITION-TABLE and stays on screen until the next connect replaces it.
+    val x135gConnected: Boolean = false,
+    val x135gDaReady: Boolean = false,
+    val x135gInfoText: String = "",
+    val x135gHwCode: Int = 0,
+    val x135gPartitions: List<MtkPartition> = emptyList(),
+    val x135gSelectedPartition: String = "",
+    val x135gDaUri: Uri? = null,
+    val x135gDaName: String = "DA File: MTK_DA_V6.bin (built-in)",
+    val x135gAuthUri: Uri? = null,
+    val x135gAuthName: String = "Auth File (optional): Not Selected",
     val loaderUri: Uri? = null,
     // Read GPT tab: which built-in loader (or manual file) to upload.
     val gptLoaderChoice: GptLoaderChoice = GptLoaderChoice.X216B,
@@ -123,6 +138,11 @@ data class EdlUiState(
     val adbInfoText: String = "",
     val infoImei: String = "",
     val infoSerial: String = "",
+    // Time of the LAST successful device-info read (any mode: MTP, ADB, EDL HWID, Odin).
+    // The Device Identity panel shows it so the user can tell when the numbers were read.
+    // Read info is kept on screen until a NEW read replaces it -- unplugging the cable or
+    // switching USB modes does NOT clear it anymore (it just stays, marked with this time).
+    val infoSavedAt: String = "",
     val adbShellOutput: String = "",
     val isBusy: Boolean = false,
     val currentTask: String = "Ready",
@@ -200,6 +220,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     private val firehose = FirehoseProtocol(transport, ::appendLog)
     private val odin = OdinProtocol(transport, ::appendLog)
     private val sprdFdl = SprdFdlProtocol(transport, ::appendLog)
+    // X135G (MTK BROM / Preloader) stack: separate transport + protocol pair so an MTK
+    // session can never disturb the EDL / Odin handle. USB permission requests are routed
+    // through the shared EdlUsbTransport path (one dialog system-wide).
+    private val mtkTransport = MtkUsbTransport(context) { dev -> transport.ensurePermission(dev) }
+    private val mtkBrom = MtkBromProtocol(mtkTransport, ::appendLog)
+    @Volatile private var mtkDa: MtkDaXml? = null
+    @Volatile private var mtkDaFile: MtkDaFile? = null
+    @Volatile private var mtkDaRaw: ByteArray? = null
+    @Volatile private var mtkPartitions: List<MtkPartition> = emptyList()
     @Volatile private var quietInfoRead = false
     private val adbClient = AdbClient(context) { msg -> if (!quietInfoRead) appendLog(msg) }
     private val licenseService by lazy { LicenseService(context) }
@@ -301,9 +330,17 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 // was clearing them on disconnect.
                 adbConnected = false,
                 t509BromConnected = false,
+                // X135G: the XML DA session dies with the cable (connection state only --
+                // the last-read identity text stays visible per the persistence policy).
+                x135gConnected = false,
+                x135gDaReady = false,
                 deviceDescription = "Device disconnected",
                 odinDeviceDescription = "Device disconnected"
             )
+        }
+        runCatching {
+            mtkTransport.close()
+            mtkDa = null
         }
         appendLog("USB device disconnected. Scanning for the newly connected device...")
     }
@@ -429,6 +466,32 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         runTask("T509 Force BROM") {
             if (tryOpenBrom()) return@runTask
 
+            // Diag kick first (reference SpdMode.ForceBromAsync step 2): if the tablet is
+            // enumerating with a Unisoc Diag port (1782:4D01), the auth + FRACTAL + HDLC
+            // autodloader kick is the strongest switch. This whole path was missing here --
+            // the old flow only ever talked to the Samsung modem (MTP) AT port, so a device
+            // showing a Diag port had no kick route at all.
+            val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+            val diagDevices = usbManager.deviceList.values
+                .filter { it.vendorId == 0x1782 && it.productId == 0x4D01 }
+            if (diagDevices.isNotEmpty()) {
+                AtCommandTransport(context).use { at ->
+                    for (diag in diagDevices) {
+                        val kicked = runCatching { at.kickDiagToBrom(diag) { m -> appendLog(m) } }
+                            .getOrElse { e -> appendLog("Could not communicate with the Diag port."); false }
+                        if (kicked) {
+                            // The reference polls for the BROM port after its kick; 6s covers
+                            // the normal re-enumeration window before falling through to the
+                            // modem-AT sequence below.
+                            repeat(24) {
+                                kotlinx.coroutines.delay(250)
+                                if (tryOpenBrom()) return@runTask
+                            }
+                        }
+                    }
+                }
+            }
+
             val mtpDevices = MtpInfoReader.findMtpDevices(context)
             if (mtpDevices.isEmpty()) {
                 appendLog("No BROM device and no MTP device found. Power the device off, then plug in USB while holding its BROM key combo.")
@@ -448,10 +511,12 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 return@runTask
             }
 
-            // Was 10 x 500ms (up to 5s of dead waiting); re-enumeration that's going to happen
-            // at all normally shows up within ~1.5s, so poll faster and stop sooner.
-            repeat(12) {
-                kotlinx.coroutines.delay(150)
+            // The old window was 12 x 150ms (1.8s) -- too short: units whose USB
+            // re-enumeration takes 3-5s got a false "did not re-enumerate" failure. The
+            // reference polls the BROM port for up to 30s after the switch request; 7.5s
+            // here covers the real-world window without feeling stuck.
+            repeat(30) {
+                kotlinx.coroutines.delay(250)
                 if (tryOpenBrom()) return@runTask
             }
             appendLog("Device did not re-enumerate as BROM after the request. Power it off and use its BROM key combo instead.")
@@ -463,10 +528,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  retries the handshake with the buffer drained between attempts. This fixes a
      *  desynced handshake -- it does NOT put a device into BROM mode by itself; the
      *  device still has to already be enumerating as BROM (via "Force BROM" or the
-     *  hardware key combo) before this button can do anything. As of the last revision,
-     *  it also reboots the device at the end (same reset as Exit BROM) once the repair
-     *  is done, so the button's own result is a device that actually left BROM with the
-     *  repair applied, instead of one sitting in a repaired-but-idle FDL1 session. */
+     *  hardware key combo) before this button can do anything. As of this revision the
+     *  device STAYS in BROM afterwards (the reference engine's Fix Handshake uses
+     *  T509BootTarget.Brom: "the device stays available for the next operation") --
+     *  rebooting it out here (the old behavior) forced another BROM entry before every
+     *  follow-up action. */
     fun t509FixHandshake() {
         runTask("T509 Fix Handshake") { try {
             appendLog("Resetting BROM session state...")
@@ -505,16 +571,12 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 appendLog("T509_Fix.bin not staged on the server -- stopped at the raw BROM handshake.")
             }
 
-            // The repair is only useful once the device actually reboots with it applied --
-            // leaving it sitting in BROM/FDL1 after a successful repair just means the next
-            // button press has to re-open the same session again. Reset the same way Exit
-            // BROM does, so "Fix Handshake" finishes by sending the device back on its way.
-            appendLog("=== Rebooting ===")
-            sprdFdl.reset()
-            sprdFdl.resetSession()
-            transport.close()
-            _uiState.update { it.copy(t509BromConnected = false, usbConnected = false, deviceDescription = "") }
-            appendLog("Device released from BROM. It should reboot into its regular bootloader/Android.")
+            // Per the reference engine's Fix Handshake flow (T509BootTarget.Brom): NO reset at
+            // the end -- the device stays in BROM/FDL1 so it remains available for the next
+            // operation ("FRP + MDM" / "Exit BROM" can use the session as-is; "Force BROM" is
+            // not needed again). The old reboot here discarded a working, repaired session and
+            // forced a second BROM entry before every follow-up.
+            appendLog("Handshake repair complete. Device stays in BROM, ready for the next operation.")
         } catch (e: Exception) { t509ResetSessionAfterFailure(); throw e } }
     }
 
@@ -885,7 +947,6 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             // Forget unplugged devices so that plugging them in again counts as a NEW connection.
             knownUsb.retainAll(names)
             publishUsbHeader(devices)
-            syncIdentityWithBus(devices)
 
             if (_uiState.value.isBusy) return
             for (dev in devices) {
@@ -899,38 +960,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Keeps "Device Identity" honest: EDL / Odin / BROM data and MTP / ADB data belong to
-     *  DIFFERENT USB modes and must never be shown together, and data of a device that is no
-     *  longer on the bus (or is now in another mode) must disappear. */
-    private fun syncIdentityWithBus(devices: List<UsbDevice>) {
-        val edl = devices.any { isEdlDevice(it) }
-        val download = devices.any { isDownloadDevice(it) }
-        val brom = devices.any { it.vendorId == EdlUsbTransport.SPRD_BROM_VID && it.productId in EdlUsbTransport.SPRD_BROM_PIDS }
-        val lowLevel = edl || download || brom
-        // Same interface test the MTP / ADB readers use, so a device they can read is never
-        // wiped here just because the header label names its mode differently.
-        val normal = devices.filter { !isEdlDevice(it) && !isDownloadDevice(it) }
-        fun ifaces(d: UsbDevice) = (0 until d.interfaceCount).map { d.getInterface(it) }
-        val hasMtp = normal.any { d -> ifaces(d).any { it.interfaceClass == 6 || (it.interfaceClass == 0xFF && it.interfaceSubclass == 0xFF) } }
-        val hasAdb = normal.any { d -> ifaces(d).any { it.interfaceClass == 0xFF && it.interfaceSubclass == 0x42 && it.interfaceProtocol == 0x01 } }
-        _uiState.update { st ->
-            var n = st
-            // Sahara / HWID info only while a 9008 port exists.
-            if (!edl && n.deviceInfo != null) n = n.copy(deviceInfo = null)
-            if (!download && n.odinDeviceInfoText.isNotEmpty()) n = n.copy(odinDeviceInfoText = "")
-            // MTP / ADB info only while that mode is really present and no low-level mode is.
-            val keepMtp = hasMtp && !lowLevel
-            val keepAdb = hasAdb && !lowLevel
-            if (!keepMtp && (n.mtpInfoText.isNotEmpty() || n.mtpStorageText.isNotEmpty())) {
-                n = n.copy(mtpInfoText = "", mtpStorageText = "")
-            }
-            if (!keepAdb && n.adbInfoText.isNotEmpty()) n = n.copy(adbInfoText = "")
-            if (!keepMtp && !keepAdb && (n.infoImei.isNotEmpty() || n.infoSerial.isNotEmpty())) {
-                n = n.copy(infoImei = "", infoSerial = "")
-            }
-            n
-        }
-    }
+    // NOTE (persistence policy change): the old syncIdentityWithBus() wiped mtpInfoText /
+    // adbInfoText / infoImei / infoSerial / deviceInfo / odinDeviceInfoText as soon as the
+    // device left that USB mode -- so every cable unplug erased the identity the user had
+    // just read. That was wrong: the Device Identity panel now KEEPS the last read info
+    // (with its infoSavedAt timestamp) until a NEW read replaces it, exactly like desktop
+    // tools behave. Only the live connection badges (EDL / Odin / ADB / BROM) still turn
+    // off when the cable is removed -- see onUsbDetached().
 
     private suspend fun handleNewUsbDevice(dev: UsbDevice) {
         appendLog("USB device connected: ${describeUsb(dev)}")
@@ -989,14 +1025,72 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 if (!tryOpenBrom()) appendLog("Recognized: ${describeUsb(dev)}")
             }
 
-            else -> appendLog("Recognized: ${describeUsb(dev)}")
+            dev.vendorId == MtkUsbTransport.MTK_VID -> {
+                // MediaTek BROM / Preloader (X135G tab): the handshake is timing-sensitive,
+                // so it stays user-initiated. Just announce it.
+                val kind = when (dev.productId) {
+                    MtkUsbTransport.BROM_PID -> "MTK BROM"
+                    in MtkUsbTransport.PRELOADER_PIDS -> "MTK Preloader"
+                    in MtkUsbTransport.DA_PIDS -> "MTK DA"
+                    else -> "MTK USB Port"
+                }
+                appendLog("$kind device connected (X135G tab): open the X135G tab and press Connect.")
+                _uiState.update { it.copy(x135gInfoText = if (it.x135gInfoText.isBlank()) "$kind detected" else it.x135gInfoText) }
+            }
+
+            else -> {
+                appendLog("Recognized: ${describeUsb(dev)}")
+                // Read the identity automatically while connecting: no button press needed.
+                maybeAutoReadInfo(dev)
+            }
+        }
+    }
+
+    /** Auto "Read Info": the moment a phone/tablet is attached in a mode this app can read
+     *  (MTP / File Transfer, a modem-port mode, or pure ADB), read its identity in the
+     *  background so SN / IMEI / model are already on screen without any button press.
+     *  The result lands in the Device Identity panel and stays there even after the cable
+     *  is unplugged (until the next read). Skipped while another task runs and for devices
+     *  with nothing readable (random USB sticks, the AOA accessory re-enumeration after
+     *  "Open Browser", chargers...). */
+    private fun maybeAutoReadInfo(dev: UsbDevice) {
+        if (_uiState.value.isBusy) return
+        // The phone re-enumerates as an Android Open Accessory (Google VID) right after the
+        // "Open Browser" popup: not a real device, never auto-read it.
+        if (dev.vendorId == 0x18D1 && (dev.productId == 0x2D00 || dev.productId == 0x2D01)) return
+        // MediaTek BROM / Preloader ports: handled by the X135G tab's Connect button --
+        // the identity read here would fire useless AT/MTP attempts at the boot ROM.
+        if (dev.vendorId == MtkUsbTransport.MTK_VID) return
+        var hasMtp = false
+        var hasModem = false
+        var hasAdb = false
+        for (i in 0 until dev.interfaceCount) {
+            val itf = dev.getInterface(i)
+            if (itf.interfaceClass == 6 || (itf.interfaceClass == 0xFF && itf.interfaceSubclass == 0xFF)) hasMtp = true
+            if (itf.interfaceClass == UsbConstants.USB_CLASS_COMM || itf.interfaceClass == UsbConstants.USB_CLASS_CDC_DATA) hasModem = true
+            if (itf.interfaceClass == 0xFF && itf.interfaceSubclass == 0x42 && itf.interfaceProtocol == 0x01) hasAdb = true
+        }
+        when {
+            hasMtp || hasModem -> runTask("Auto Read Info (on connect)", skipServerCheck = true) {
+                // The MTP / modem stack needs a moment after enumeration (same reason the
+                // manual read waits after the permission grant); without this the first
+                // auto-read comes back half-empty.
+                delay(700)
+                performFullDeviceInfoRead()
+            }
+            hasAdb -> runTask("Auto Read Info (on connect)", skipServerCheck = true) {
+                delay(700)
+                readAdbInfoInternal()
+            }
         }
     }
 
     fun readSaharaDeviceInfo() {
         runTask("Reading Sahara Chip Info") {
             val info = sahara.probeDeviceInfo()
-            _uiState.update { it.copy(deviceInfo = info) }
+            if (info != null) {
+                _uiState.update { it.copy(deviceInfo = info, infoSavedAt = timeFormat.format(Date())) }
+            }
         }
     }
 
@@ -1692,7 +1786,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun publishOdinInfo(info: OdinDeviceInfo) {
         if (info.isEmpty) return
-        _uiState.update { it.copy(odinDeviceInfoText = info.toDisplayText()) }
+        _uiState.update { it.copy(odinDeviceInfoText = info.toDisplayText(), infoSavedAt = timeFormat.format(Date())) }
         val randNote = if (info.rand.isNotEmpty()) "RAND present" else "RAND not reported by this bootloader"
         appendLog("Device info: ${info.fields.size} field(s) read ($randNote).")
         info.fields["MODEL"]?.let { appendLog("Download Mode device model: $it") }
@@ -2433,6 +2527,267 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *     port, when the current USB mode exposes one. Nothing is ever written to the device.
      *  The serial shown is the USB serial-number descriptor (same as adb/fastboot); the AT
      *  serial is only used when the descriptor is blank. */
+    // =====================================================================================
+    //  X135G (Samsung Galaxy Tab A11 / SM-X135G -- MediaTek Helio G99) : BROM / Preloader
+    //  Full mtkclient-style flow: handshake -> info -> SLA/DAA auth -> DA v6 (XML) boot ->
+    //  partition table -> read / write / erase partitions, FRP erase, format via misc.
+    // =====================================================================================
+
+    /** Built-in Download Agent: app/src/main/assets/x135g/MTK_DA_V6.bin (the mtkclient
+     *  patched All-In-One DA v6). Its 7 chip entries include HW code 0x1208 =
+     *  MT6789/MT8781 = Helio G99, the X135G's SoC. A user-picked DA file overrides it. */
+    private fun loadBundledMtkDa(): ByteArray =
+        context.assets.open("x135g/MTK_DA_V6.bin").use { it.readBytes() }
+
+    fun setX135gDaUri(uri: Uri) {
+        val name = runCatching { queryDisplayName(uri) }.getOrNull() ?: uri.lastPathSegment ?: "DA file"
+        mtkDaRaw = null
+        _uiState.update { it.copy(x135gDaUri = uri, x135gDaName = "DA File: $name") }
+        appendLog("X135G DA file set: $name")
+    }
+
+    fun setX135gAuthUri(uri: Uri) {
+        val name = runCatching { queryDisplayName(uri) }.getOrNull() ?: uri.lastPathSegment ?: "auth file"
+        _uiState.update { it.copy(x135gAuthUri = uri, x135gAuthName = "Auth File: $name") }
+        appendLog("X135G auth file set: $name")
+    }
+
+    fun x135gSelectPartition(name: String) {
+        _uiState.update { it.copy(x135gSelectedPartition = name) }
+    }
+
+    fun x135gConnect() {
+        runTask("X135G: Connect (MTK BROM/Preloader)") {
+            requireOperationAuthorized("boot_firehose_read_gpt")
+            x135gConnectInternal()
+        }
+    }
+
+    private suspend fun x135gConnectInternal() {
+        val dev = mtkTransport.findMtkDevices().firstOrNull()
+            ?: throw IllegalStateException(
+                "No MTK device on USB. Power the tablet OFF (hold Vol+ / Vol- for BROM), " +
+                    "or boot it to preloader mode, then connect the cable and press Connect again."
+            )
+        if (!mtkTransport.ensurePermission(dev)) throw IllegalStateException("USB permission denied for the MTK port.")
+        if (!mtkTransport.open(dev)) throw IllegalStateException("Could not open the MTK USB interface (busy).")
+
+        appendLog("MTK handshake (A0 0A 50 05)...")
+        if (!mtkBrom.handshake()) {
+            throw IllegalStateException(
+                "Handshake failed. Power the tablet off completely, hold Vol+ / Vol- (BROM) " +
+                    "or press no button (preloader mode), reconnect the cable and try again."
+            )
+        }
+        mtkBrom.resetState()
+        mtkBrom.detectBromMode()
+        mtkBrom.getHwCode()
+        appendLog(mtkBrom.describe())
+        mtkBrom.getTargetConfig()
+        runCatching { mtkBrom.getHwSwVer() }
+        runCatching { mtkBrom.getMeId() }.onFailure { appendLog("ME_ID not reported by this port.") }
+        runCatching { mtkBrom.getSocId() }
+
+        if (mtkBrom.targetConfig.sla) {
+            appendLog("SLA is enabled -- trying the built-in key database...")
+            if (!mtkBrom.slaChallenge()) {
+                throw IllegalStateException("SLA authentication failed: none of the built-in keys unlocked this device.")
+            }
+        }
+        if (mtkBrom.targetConfig.daa) {
+            val authUri = _uiState.value.x135gAuthUri
+            if (authUri == null) {
+                appendLog("WARNING: DAA is enabled and no auth file is selected. If the DA upload is rejected, pick the device's auth file in the tab and reconnect.")
+            } else {
+                appendLog("DAA is enabled -- uploading the selected auth file...")
+                val authBytes = openInputStreamOrThrow(authUri).use { it.readBytes() }
+                if (!mtkBrom.sendAuth(authBytes)) {
+                    throw IllegalStateException("The auth file was rejected by the device.")
+                }
+            }
+        }
+
+        // Download Agent: user-picked file wins, otherwise the bundled MTK_DA_V6.bin.
+        val daUri = _uiState.value.x135gDaUri
+        val daRaw = if (daUri != null) openInputStreamOrThrow(daUri).use { it.readBytes() }
+        else loadBundledMtkDa()
+        val daFile = MtkDaFile.parse(daRaw)
+        appendLog("DA file: ${daFile.versionString} (XML mode: ${daFile.isXmlDa})")
+        val entry = daFile.select(mtkBrom.hwCode, mtkBrom.hwVer, mtkBrom.swVer)
+        appendLog(
+            "Using DA entry for HW code 0x${entry.hwCode.toString(16).uppercase()}" +
+                " (${chipName(entry.hwCode) ?: "unknown chip"})"
+        )
+        val da1 = daFile.extractDa1(entry, daRaw)
+        val da2 = daFile.extractDa2(entry, daRaw)
+        val da1Region = entry.regions[1]
+        val da2Region = entry.regions[2]
+
+        appendLog("Uploading DA stage 1 (${da1.size} bytes) to 0x${da1Region.startAddr.toString(16).uppercase()}...")
+        if (!mtkBrom.sendDa(da1Region.startAddr, da1.size, da1Region.sigLen, da1)) {
+            throw IllegalStateException("SEND_DA (stage 1) was rejected. If the port needs an auth file, pick it in the tab and retry.")
+        }
+        appendLog("Stage 1 uploaded -- jumping to 0x${da1Region.startAddr.toString(16).uppercase()}...")
+        if (!mtkBrom.jumpDa(da1Region.startAddr)) throw IllegalStateException("JUMP_DA (stage 1) failed.")
+
+        val progress: (Long, Long) -> Unit = { done, total ->
+            setTaskProgress(if (total > 0) done.toFloat() / total else 0f)
+        }
+        val da = MtkDaXml(mtkTransport, ::appendLog, progress)
+        da.expectStart()
+        da.setupEnv()
+        da.setupHost()
+        appendLog("Uploading DA stage 2 (${da2.size} bytes) to 0x${da2Region.startAddr.toString(16).uppercase()}...")
+        da.bootTo(da2Region.startAddr, da2)
+        da.setupHost()
+
+        val hw = da.getHwInfo()
+        appendLog("Storage: ${hw.type}, block size ${hw.blockSize}, user area 0x${hw.userSize.toString(16).uppercase()}${if (hw.cid.isNotEmpty()) ", CID ${hw.cid.take(32)}" else ""}")
+        da.handleDaSla(da2)
+
+        val parts = da.readPartitionTable()
+        mtkDa = da
+        mtkDaFile = daFile
+        mtkDaRaw = daRaw
+        mtkPartitions = parts
+        _uiState.update {
+            it.copy(
+                x135gConnected = true,
+                x135gDaReady = true,
+                x135gHwCode = mtkBrom.hwCode,
+                x135gInfoText = mtkBrom.describe() + " | Storage: ${hw.type}",
+                x135gPartitions = parts,
+                x135gSelectedPartition = ""
+            )
+        }
+        appendLog("X135G ready: ${parts.size} partitions read. FRP / format / read / write are available now.")
+    }
+
+    private fun x135gDaOrThrow(): MtkDaXml =
+        mtkDa ?: throw IllegalStateException("Not connected. Connect from the X135G tab first (Connect button).")
+
+    private fun x135gPartitionOrThrow(name: String): MtkPartition =
+        mtkPartitions.firstOrNull { it.name.equals(name, ignoreCase = true) }
+            ?: throw IllegalStateException("Partition '$name' not found in the device's partition table.")
+
+    /** Reads a whole partition (streamed, never fully buffered) to a SAF document. */
+    fun x135gSavePartition(name: String, destUri: Uri) {
+        runTask("X135G: Read partition '$name'") {
+            val da = x135gDaOrThrow()
+            val part = x135gPartitionOrThrow(name)
+            appendLog("Reading '${part.name}' (${formatBytes(part.sizeBytes)} at 0x${part.startByte.toString(16).uppercase()})...")
+            context.contentResolver.openOutputStream(destUri, "w")?.use { out ->
+                da.readFlashTo(da.storage.partType, part.startByte, part.sizeBytes, out)
+            } ?: throw IllegalStateException("Could not open the destination file for writing.")
+            appendLog("Partition saved: ${destUri.lastPathSegment}")
+        }
+    }
+
+    /** Writes a partition image file (padded to 512-byte blocks) into its partition. */
+    fun x135gWritePartition(name: String, imageUri: Uri) {
+        runTask("X135G: Write partition '$name'") {
+            requireOperationAuthorized("flash_partition")
+            val da = x135gDaOrThrow()
+            val part = x135gPartitionOrThrow(name)
+            val data = openInputStreamOrThrow(imageUri).use { it.readBytes() }
+            if (data.isEmpty()) throw IllegalStateException("The selected image file is empty.")
+            if (data.size.toLong() > part.sizeBytes) {
+                throw IllegalStateException(
+                    "Image (${formatBytes(data.size.toLong())}) is larger than partition " +
+                        "'${part.name}' (${formatBytes(part.sizeBytes)})."
+                )
+            }
+            if (data.size > 512 * 1024 * 1024) {
+                throw IllegalStateException("Images above 512 MB are not supported by this write flow.")
+            }
+            appendLog("Writing ${formatBytes(data.size.toLong())} into '${part.name}' at 0x${part.startByte.toString(16).uppercase()}...")
+            da.writeFlash(da.storage.partType, part.startByte, data)
+            appendLog("Operation completed successfully.")
+        }
+    }
+
+    fun x135gErasePartition(name: String) {
+        runTask("X135G: Erase partition '$name'") {
+            requireOperationAuthorized("erase_partition")
+            val da = x135gDaOrThrow()
+            val part = x135gPartitionOrThrow(name)
+            appendLog("Erasing '${part.name}' (${formatBytes(part.sizeBytes)})...")
+            da.erasePartition(part.name)
+            appendLog("Operation completed successfully.")
+        }
+    }
+
+    /** FRP removal on MTK: erase the device's own frp partition through the DA. */
+    fun x135gEraseFrp() {
+        val target = mtkPartitions.firstOrNull { it.name.equals("frp", ignoreCase = true) }
+        if (target == null) {
+            appendLog("ERROR: No 'frp' partition found. Press Connect first so the partition table is read.")
+            return
+        }
+        runTask("X135G: Erase FRP") {
+            requireOperationAuthorized("flash_frp")
+            val da = x135gDaOrThrow()
+            appendLog("Erasing the FRP partition (${formatBytes(target.sizeBytes)})...")
+            runCatching { da.erasePartition(target.name) }
+                .onFailure {
+                    appendLog("ERASE-PARTITION rejected (${it.message}) -- retrying with a raw range erase...")
+                    da.eraseFlash(da.storage.partType, target.startByte, target.sizeBytes)
+                }
+            appendLog("FRP erased. After flashing/wiping, the device will no longer ask for the previous Google account.")
+        }
+    }
+
+    /** Factory reset the mtkclient way: write a boot-recovery BCB into misc, reboot, and
+     *  let the tablet's own recovery wipe + rebuild userdata at its full size. */
+    fun x135gFormatWipe() {
+        if (mtkPartitions.none { it.name.equals("misc", ignoreCase = true) }) {
+            appendLog("ERROR: No 'misc' partition found. Press Connect first so the partition table is read.")
+            return
+        }
+        runTask("X135G: Format (via misc)") {
+            requireOperationAuthorized("factory_reset")
+            val da = x135gDaOrThrow()
+            da.formatViaMisc(mtkPartitions)
+            appendLog("The tablet now boots into recovery and wipes all user data by itself.")
+            // The DA session is gone after the reboot.
+            x135gResetSessionState()
+        }
+    }
+
+    fun x135gReboot() {
+        runTask("X135G: Reboot") {
+            val da = x135gDaOrThrow()
+            appendLog("Rebooting the tablet to normal mode...")
+            da.reboot()
+            x135gResetSessionState()
+        }
+    }
+
+    private fun x135gResetSessionState() {
+        mtkDa = null
+        mtkPartitions = emptyList()
+        _uiState.update {
+            it.copy(
+                x135gConnected = false,
+                x135gDaReady = false,
+                x135gPartitions = emptyList(),
+                x135gSelectedPartition = ""
+            )
+        }
+        runCatching { mtkTransport.close() }
+    }
+
+    private fun formatBytes(bytes: Long): String = when {
+        bytes >= 1 shl 30 -> String.format(Locale.US, "%.2f GB", bytes / 1073741824.0)
+        bytes >= 1 shl 20 -> String.format(Locale.US, "%.2f MB", bytes / 1048576.0)
+        bytes >= 1 shl 10 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    private fun queryDisplayName(uri: Uri): String? =
+        context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null }
+
     fun readMtpInfo() {
         runTask("Reading MTP Device Info") {
             performFullDeviceInfoRead()
@@ -2450,22 +2805,17 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      */
     private suspend fun performFullDeviceInfoRead(): String {
         // Information reads are silent on purpose: the result goes to the Device Info panel only.
+        // On failure the PREVIOUS read info stays on screen untouched (info persistence policy):
+        // only the console explains why the new read produced nothing.
         try {
             val devices = MtpInfoReader.findModemDevices(context)
             val mtpNames = MtpInfoReader.findMtpDevices(context).map { it.deviceName }.toSet()
             if (devices.isEmpty()) {
-                _uiState.update {
-                    it.copy(
-                        mtpInfoText = "No device found. Connect the phone by USB (MTP or a mode that includes MODEM).",
-                        mtpStorageText = "",
-                        infoImei = "", infoSerial = ""
-                    )
-                }
+                appendLog("Read Info: no device found. Connect the phone by USB (MTP or a mode that includes MODEM).")
                 return ""
             }
                 val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
                 var serial = ""
-                var storageAll = ""
                 val sections = ArrayList<String>()
                 val imeis = LinkedHashSet<String>()
                 for (listed in devices) {
@@ -2474,7 +2824,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     val granted = transport.ensurePermission(listed)
                     // Right after the permission dialog the phone's MTP responder is still
                     // settling: reading immediately is what made the FIRST read incomplete.
-                    if (granted && !hadPermission) delay(900)
+                    // 250ms + the reader's own retry ladder is enough now (was 900ms).
+                    if (granted && !hadPermission) delay(250)
                     // Use the freshest handle (the device may have re-enumerated meanwhile).
                     val dev = usbManager.deviceList.values.firstOrNull { it.deviceName == listed.deviceName } ?: listed
                     var model = ""
@@ -2499,39 +2850,47 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             if (usbSerial.isBlank() && mtp.serial.isNotBlank()) usbSerial = mtp.serial
                         }
                     }
-                    // ---- Storage capacity (MTP GetStorageInfo) ----
-                    var storageText = ""
-                    if (granted && dev.deviceName in mtpNames) {
-                        val storages = runCatching { MtpDeviceInfoReader.readStorage(usbManager, dev) }
-                            .getOrDefault(emptyList())
-                        storageText = MtpDeviceInfoReader.describeStorage(storages)
-                        if (storageText.isNotBlank() && storageAll.isBlank()) storageAll = storageText
-                    }
+                    // NOTE: storage capacity is intentionally NOT read here anymore. The old
+                    // GetStorageIDs/GetStorageInfo session re-opened the USB port a second time
+                    // and added several seconds to every read; nothing in the app consumes the
+                    // numbers, so the Device Info read no longer touches storage at all.
                     // ---- Modem info over the phone's AT port (IMEI, serial, model, firmware, ...) ----
                     var atText = ""
                     if (granted) {
+                        // Command set = what the reference tool's ReadInfo actually uses
+                        // (docs/MTP_AT.md in github.com/SM-T509/Unisoc_T618_Source) plus the IMEI
+                        // fallbacks and two identity extras: AT+VERSNAME=3,2,3 carries the Android
+                        // / OS version (the reference tool's OS_VER source) and AT+PRECONFG=1,0
+                        // carries the Sales Code (CSC). DEVCONINFO carries IMEI / SN / model /
+                        // version / lock in ONE answer, CGSN/GSN/IMEINUM are the IMEI backups, and
+                        // CGMI/CGMM/CGMR cover maker / model / baseband. Every extra command pays
+                        // its own reply timeout, which is why the set stays this tight.
                         val atCmds = listOf(
-                            "AT+CGSN", "AT+GSN", "AT+IMEINUM", "AT+DEVCONINFO",
-                            "AT+CGMI", "AT+CGMM", "AT+CGMR", "AT+GMI", "AT+GMM", "AT+GMR",
-                            "ATI", "AT+GCAP", "AT+CBC", "AT+CSQ", "AT+CFUN?", "AT+CPIN?"
+                            "AT+DEVCONINFO",
+                            "AT+CGSN", "AT+GSN", "AT+IMEINUM",
+                            "AT+CGMI", "AT+CGMM", "AT+CGMR",
+                            "AT+VERSNAME=3,2,3", "AT+PRECONFG=1,0"
                         )
-                        // The modem port is often not ready on the very first query: retry a
-                        // couple more times, and specifically keep retrying while AT+DEVCONINFO
-                        // answered but its IMEI(...) field is missing -- a long single-line reply
-                        // like this one is the one most likely to arrive truncated on a cold port,
-                        // and IMEI was the field most often lost that way (showing "Unavailable"
-                        // even though the device did have one).
-                        var atTry: Map<String, String> = emptyMap()
-                        for (attempt in 0 until 3) {
-                            atTry = runCatching { AtCommandTransport(context).use { it.queryReadOnly(dev, atCmds) } }
-                                .getOrDefault(emptyMap())
-                            val devConInfo = atTry["AT+DEVCONINFO"].orEmpty()
-                            val complete = (devConInfo.isNotBlank() && devConInfo.contains("IMEI(", ignoreCase = true)) ||
-                                atTry.keys.any { it.contains("GSN") || it.contains("IMEINUM") }
-                            if (complete) break
-                            delay(350)
+                        val imeiCmds = listOf("AT+DEVCONINFO", "AT+CGSN", "AT+GSN", "AT+IMEINUM")
+                        var atTry: Map<String, String> = runCatching {
+                            AtCommandTransport(context).use { it.queryReadOnly(dev, atCmds) }
+                        }.getOrDefault(emptyMap())
+                        var at: Map<String, String> = atTry
+                        // The modem port is often not ready on the very first query, and IMEI was
+                        // the field most often lost that way ("Unavailable" even though the device
+                        // did have one). One small second pass over JUST the IMEI-bearing
+                        // commands -- instead of re-running all 15 commands up to 3 times like
+                        // the old loop -- keeps that safety while costing ~1s instead of ~10s.
+                        if (extractImeis(at).isEmpty()) {
+                            delay(250)
+                            val retry = runCatching {
+                                AtCommandTransport(context).use { it.queryReadOnly(dev, imeiCmds) }
+                            }.getOrDefault(emptyMap())
+                            if (retry.isNotEmpty()) {
+                                atTry = atTry + retry
+                                at = atTry
+                            }
                         }
-                        val at: Map<String, String> = atTry
                         if (at.isEmpty()) {
                             atText = "No modem port answered in this USB mode.\n" +
                                 "Some phones only expose it in a modem/diag USB configuration " +
@@ -2553,21 +2912,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             Regex("([A-Z0-9_]+)\\(([^)]*)\\)").findAll(devRaw)
                                 .forEach { kv[it.groupValues[1]] = it.groupValues[2].replace(Regex("\\s+"), "").trim() }
 
-                            val found = LinkedHashSet<String>()
-                            // Some replies pad the value with stray separators (e.g. "IMEI(35..1;" if the
-                            // closing paren got merged with the next field) -- strip non-digits before
-                            // checking length instead of rejecting the whole value outright.
-                            kv["IMEI"]?.filter { it.isDigit() }?.takeIf { it.length in 14..16 }?.let { found.add(it) }
-                            listOf("AT+CGSN", "AT+GSN", "AT+IMEINUM").forEach { k ->
-                                Regex("(?<![0-9])[0-9]{14,16}(?![0-9])").findAll(at[k].orEmpty()).forEach { found.add(it.value) }
-                            }
-                            // Last resort: look for IMEI(...) anywhere in any reply (covers shifted/merged replies).
-                            if (found.isEmpty()) {
-                                Regex("IMEI\\(([0-9]{14,16})").findAll(at.values.joinToString("\n"))
-                                    .forEach { found.add(it.groupValues[1]) }
-                            }
+                            val found = extractImeis(at)
                             imeis.addAll(found)
                             modemSerial = kv["SN"].orEmpty().takeIf { it.isNotBlank() && it != "NA" && it != "null" }.orEmpty()
+
+                            // AT+VERSNAME=3,2,3 -> Android/OS version ("+VERSNAME:3,2,3,14" -> "14").
+                            // Some builds answer with several lines; the last numeric field still wins.
+                            val osVer = at["AT+VERSNAME=3,2,3"].orEmpty()
+                                .lines().firstOrNull { it.contains("+VERSNAME", ignoreCase = true) }
+                                ?.substringAfterLast(',')?.trim()?.filter { it.isDigit() }
+                                ?.takeIf { it.length in 1..2 }
+                            // AT+PRECONFG=1,0 -> Sales Code (CSC), same parsing readModemCsc() uses.
+                            val csc = at["AT+PRECONFG=1,0"].orEmpty()
+                                .let { raw -> Regex("\\+PRECONFG:\\s*1,\\s*([A-Za-z]{3})").find(raw)?.groupValues?.get(1)?.uppercase() }
 
                             val sbAt = StringBuilder()
                             fun line(label: String, value: String) {
@@ -2576,9 +2933,9 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             fun group(title: String) { if (sbAt.isNotEmpty()) sbAt.appendLine(); sbAt.appendLine("[$title]") }
 
                             group("Identity")
-                            line("Model", kv["MN"].orEmpty().ifBlank { v("AT+CGMM", "AT+GMM") })
+                            line("Model", kv["MN"].orEmpty().ifBlank { v("AT+CGMM") })
                             line("Base model", kv["BASE"].orEmpty().takeIf { it != "UNKNOWN" }.orEmpty())
-                            line("Manufacturer", v("AT+CGMI", "AT+GMI"))
+                            line("Manufacturer", v("AT+CGMI"))
                             line("Serial", kv["SN"].orEmpty())
                             line("IMEI", found.joinToString(" / "))
                             line("Unique number", kv["UN"].orEmpty())
@@ -2593,14 +2950,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             versionLines("Version", kv["VER"].orEmpty())
                             if (kv["HIDVER"] != kv["VER"]) versionLines("Hidden", kv["HIDVER"].orEmpty())
-                            line("Baseband", v("AT+CGMR", "AT+GMR"))
-                            line("Modem ID", v("ATI"))
-                            line("Capabilities", v("AT+GCAP"))
+                            line("Baseband", v("AT+CGMR"))
+                            line("Android version", osVer.orEmpty())
 
                             group("Region")
                             line("Product code", kv["PRD"].orEmpty())
                             line("Country", kv["CC"].orEmpty())
-                            line("OMC / CSC", kv["OMCCODE"].orEmpty())
+                            line("Sales code (CSC)", csc.orEmpty().ifBlank { kv["OMCCODE"].orEmpty() })
                             line("MCC / MNC", listOf(kv["MCC"].orEmpty(), kv["MNC"].orEmpty()).filter { it.isNotBlank() }.joinToString(" / "))
                             line("AID", kv["AID"].orEmpty())
 
@@ -2610,15 +2966,42 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             line("Limit", kv["LIMIT"].orEmpty())
                             line("SDP", kv["SDP"].orEmpty())
                             line("Partitions (HVID)", kv["HVID"].orEmpty().replace(",", ", ").replace(":", " = "))
-                            line("Battery", v("AT+CBC"))
-                            line("Signal", v("AT+CSQ"))
-                            line("Radio state", v("AT+CFUN?"))
-                            line("SIM status", v("AT+CPIN?"))
-                            // Deliberately no "Other" / raw fallback here: every field we show above is
-                            // translated into a plain label first, so the literal AT+... command strings
-                            // and raw KEY(value) modem syntax never reach the screen, even for a field
-                            // this app doesn't recognize yet.
+                            // Deliberately no battery/signal/radio/SIM lines: AT+CBC, AT+CSQ,
+                            // AT+CFUN? and AT+CPIN? were dropped from the command set (they only
+                            // added their reply timeout to every read), so nothing can fill them.
+                            // Every field shown above is translated into a plain label first, so
+                            // the literal AT+... command strings and raw KEY(value) modem syntax
+                            // never reach the screen, even for a field this app doesn't
+                            // recognize yet.
                             atText = sbAt.toString().replace(Regex("\\[[A-Za-z ]+\\]\\n(?=\\n|\\[|$)"), "").replace(Regex("\\n{3,}"), "\n\n").trim().ifBlank { "Modem answered but returned no readable info." }
+                        }
+                        // Last-resort IMEI source, same idea as the reference tool's ReadInfo (ADB
+                        // is its other IMEI source): when the modem port never answered or answered
+                        // without an IMEI but USB debugging is authorized, iphonesubinfo / the
+                        // ril.* properties usually still have it. Only attempted when the device
+                        // actually exposes an ADB interface, so a plain MTP-only read never pays
+                        // for this.
+                        if (imeis.isEmpty() &&
+                            (0 until dev.interfaceCount).any { i ->
+                                val itf = dev.getInterface(i)
+                                itf.interfaceClass == 0xFF && itf.interfaceSubclass == 0x42 && itf.interfaceProtocol == 0x01
+                            }
+                        ) {
+                            val prevQuiet = quietInfoRead
+                            quietInfoRead = true
+                            try {
+                                if (adbClient.connect()) {
+                                    val viaService = parseParcelDigits(adbClient.shell("service call iphonesubinfo 1"))
+                                    val viaProp = adbClient.shell("getprop ril.imei; getprop persist.radio.imei; getprop ro.ril.oem.imei")
+                                        .lines()
+                                        .map { ln -> ln.trim().filter { c -> c.isDigit() } }
+                                        .firstOrNull { d -> d.length in 14..16 }
+                                    (viaService ?: viaProp)?.let { imeis.add(it) }
+                                }
+                            } finally {
+                                runCatching { adbClient.close() }
+                                quietInfoRead = prevQuiet
+                            }
                         }
                     }
                     // The modem serial is what AT+SERIALNO rewrites, so it wins; the USB descriptor serial is the fallback.
@@ -2631,10 +3014,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     sb.appendLine("IMEI: ${if (imeis.isEmpty()) "Unavailable" else imeis.joinToString(" / ")}")
                     sb.appendLine("--- Firmware ---")
                     sb.appendLine("MTP device version: ${firmware.ifBlank { "-" }}")
-                    if (storageText.isNotBlank()) {
-                        sb.appendLine("--- Storage ---")
-                        sb.appendLine(storageText)
-                    }
+                    // (No "Storage" section anymore -- capacity is not read; see the NOTE above.)
                     sb.appendLine("--- USB ---")
                     sb.append(MtpInfoReader.describe(context, dev).trimEnd())
                     sb.append("\n--- Modem ---\n").append(atText)
@@ -2644,16 +3024,65 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     mtpInfoText = sections.joinToString("\n\n"),
-                    mtpStorageText = storageAll,
+                    mtpStorageText = "",
                     infoImei = imeis.joinToString("\n"),
-                    infoSerial = serial
+                    infoSerial = serial,
+                    infoSavedAt = timeFormat.format(Date())
                 )
             }
             return serial
         } catch (e: Exception) {
-            _uiState.update { it.copy(mtpInfoText = "Could not read device info: ${e.message}") }
+            // Keep the previously read info on screen (persistence policy) -- only the console
+            // tells the user this read failed and why.
+            appendLog("Read Info failed: ${e.message}. The previous read info is still shown.")
             return ""
         }
+    }
+
+    /** Turns a raw IMEI field into clean IMEI(s). Handles every real-world shape:
+     *  - "351234567890123" -- a plain 14-16 digit IMEI / IMEISV: kept as-is;
+     *  - "IMEI(351234567890123;351234567890456)" -- dual-IMEI replies: BOTH values merged
+     *    into one 30-digit run by the digit filter, split back into 15 / 15;
+     *  - IMEI + SV glued together (15+2 = 17 digits, e.g. some CGSN/DEVCONINFO builds) --
+     *    the first 15 are the IMEI;
+     *  - stray separator digits padding the value. */
+    private fun normalizeImeis(raw: String): List<String> {
+        val digits = raw.filter { it.isDigit() }
+        return when {
+            digits.length < 14 -> emptyList()
+            digits.length <= 16 -> listOf(digits)
+            // 30+ digits = two full IMEIs (dual-SIM) glued together: split 15 / 15.
+            digits.length >= 30 -> listOf(digits.substring(0, 15), digits.substring(15, 30))
+            // 17-29 digits = IMEI glued to SV bytes / stray digits: the first 15 are the IMEI.
+            else -> listOf(digits.take(15))
+        }
+    }
+
+    /** Pulls IMEIs out of one AT reply (CGSN/GSN/IMEINUM answer with the bare number). */
+    private fun imeisFromReply(reply: String): List<String> {
+        val found = mutableListOf<String>()
+        Regex("(?<![0-9])[0-9]{14,16}(?![0-9])").findAll(reply).forEach { found.addAll(normalizeImeis(it.value)) }
+        if (found.isEmpty()) Regex("(?<![0-9])[0-9]{17,}(?![0-9])").findAll(reply).forEach { found.addAll(normalizeImeis(it.value)) }
+        return found
+    }
+
+    /** All IMEIs found across the collected AT replies, in preference order:
+     *  DEVCONINFO's IMEI / IMEI1 / IMEI2 / IMEISV keys first, then the bare CGSN/GSN/IMEINUM
+     *  answers, then a last-resort scan for IMEI(...) anywhere in any reply (covers shifted
+     *  or merged replies, including the dual-IMEI "IMEI(a;b)" shape). */
+    private fun extractImeis(at: Map<String, String>): LinkedHashSet<String> {
+        val found = LinkedHashSet<String>()
+        val devRaw = at["AT+DEVCONINFO"].orEmpty()
+        val kv = LinkedHashMap<String, String>()
+        Regex("([A-Z0-9_]+)\\(([^)]*)\\)").findAll(devRaw)
+            .forEach { kv[it.groupValues[1]] = it.groupValues[2].replace(Regex("\\s+"), "").trim() }
+        listOf("IMEI", "IMEI1", "IMEI2", "IMEISV").forEach { k -> normalizeImeis(kv[k].orEmpty()).forEach { found.add(it) } }
+        listOf("AT+CGSN", "AT+GSN", "AT+IMEINUM").forEach { k -> imeisFromReply(at[k].orEmpty()).forEach { found.add(it) } }
+        if (found.isEmpty()) {
+            Regex("IMEI\\(([0-9;, ]{14,40})").findAll(at.values.joinToString("\n"))
+                .forEach { normalizeImeis(it.groupValues[1]).forEach { v -> found.add(v) } }
+        }
+        return found
     }
 
     /** Sends a mode-switch AT command (reboot / Download Mode) over the phone's modem port
@@ -2964,16 +3393,20 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  and reads basic build/device properties via 'getprop'. */
     fun readAdbInfo() {
         runTask("Reading ADB Device Info") {
+            readAdbInfoInternal()
+        }
+    }
+
+    /** The ADB identity-read body, shared by the manual "Read Info" button and the automatic
+     *  read that runs when a device with USB debugging is connected. */
+    private suspend fun readAdbInfoInternal() {
         quietInfoRead = true
-            if (!adbClient.connect()) {
-                _uiState.update {
-                    it.copy(
-                        adbConnected = false,
-                        adbInfoText = "ADB connection failed. Enable USB Debugging and accept the prompt on the device."
-                    )
-                }
-                return@runTask
-            }
+        if (!adbClient.connect()) {
+            // Keep the previously read info on screen (persistence policy); console explains.
+            appendLog("ADB Read Info failed: could not connect. Enable USB Debugging and accept the prompt on the device.")
+            _uiState.update { it.copy(adbConnected = false) }
+            return
+        }
             val keys = listOf(
                 "ro.product.manufacturer", "ro.product.model", "ro.product.name", "ro.product.device",
                 "ro.board.platform", "ro.build.version.release", "ro.build.version.sdk",
@@ -3027,15 +3460,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 appendLine("Build Date: ${p("ro.build.date")}")
                 append("Fingerprint: ${p("ro.build.fingerprint")}")
             }
-            // (silent: info reads never write to the log)
-            _uiState.update {
-                it.copy(
-                    adbConnected = true,
-                    adbInfoText = summary,
-                    infoImei = imei.orEmpty(),
-                    infoSerial = p("ro.serialno").takeIf { s -> s != "-" }.orEmpty()
-                )
-            }
+        // (silent: info reads never write to the log)
+        _uiState.update {
+            it.copy(
+                adbConnected = true,
+                adbInfoText = summary,
+                infoImei = imei.orEmpty(),
+                infoSerial = p("ro.serialno").takeIf { s -> s != "-" }.orEmpty(),
+                infoSavedAt = timeFormat.format(Date())
+            )
         }
     }
 
@@ -3158,7 +3591,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         pendingPromptDeferred?.complete(null)
     }
 
-    private fun runTask(taskTitle: String, block: suspend () -> Unit) {
+    /** [skipServerCheck] = true only for the AUTO info read that runs when a cable is plugged
+     *  in: the read is purely local (USB only), so a temporarily unreachable server must not
+     *  turn every cable connect into an "ERROR: No server connection" log line. Every
+     *  user-initiated task keeps the server check as before. */
+    private fun runTask(taskTitle: String, skipServerCheck: Boolean = false, block: suspend () -> Unit) {
         if (_uiState.value.isBusy) return
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update {
@@ -3167,11 +3604,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 // Every operation -- including a plain info read -- confirms the server
                 // connection first, in one place, with one message. No per-operation checks.
-                val (reachable, reason) = licenseService.checkServerReachable()
-                if (!reachable) {
-                    val suffix = if (reason.isNotBlank()) " -- $reason" else ""
-                    appendLog("ERROR: No server connection.$suffix")
-                    return@launch
+                if (!skipServerCheck) {
+                    val (reachable, reason) = licenseService.checkServerReachable()
+                    if (!reachable) {
+                        val suffix = if (reason.isNotBlank()) " -- $reason" else ""
+                        appendLog("ERROR: No server connection.$suffix")
+                        return@launch
+                    }
                 }
                 block()
             } catch (e: Exception) {
@@ -3192,5 +3631,6 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         transport.unregisterDetachListener()
         transport.close()
         adbClient.close()
+        runCatching { mtkTransport.close() }
     }
 }
