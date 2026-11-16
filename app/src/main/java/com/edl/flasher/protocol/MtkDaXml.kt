@@ -411,7 +411,7 @@ class MtkDaXml(
     fun getHwInfo(): StorageInfo {
         val r = sendCommand(cmdGetHwInfo(), noack = true)
         if (r !is CmdUp) throw DaXmlException("GET-HW-INFO: unexpected response")
-        val data = download(r.file)
+        val data = String(download(r.file), Charsets.UTF_8)
         val end = getCommandResult()
         ack()
         val ok = when (end) {
@@ -450,7 +450,7 @@ class MtkDaXml(
         sendCommand(cmdGetDevInfo(), noack = true)
         val r = getCommandResult()
         if (r !is CmdUp) return content
-        val data = download(r.file)
+        val data = String(download(r.file), Charsets.UTF_8)
         val end = getCommandResult()
         ack()
         if (end is CmdEnd && end.result == "OK") {

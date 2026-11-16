@@ -84,7 +84,8 @@ class MtkBromProtocol(
     // Low-level IO (mtkclient Port.py semantics)
     // ---------------------------------------------------------------------------------
 
-    private fun write(data: ByteArray) = usb.write(data)
+    private fun write(data: ByteArray, offset: Int = 0, length: Int = data.size - offset) =
+        usb.write(data, offset, length)
 
     /** Writes [data] and reads the same number of bytes back; BROM echoes every write. */
     private fun echo(data: ByteArray): Boolean = try {
@@ -350,10 +351,10 @@ class MtkBromProtocol(
         var sum = 0
         var i = 0
         while (i + 1 < data.size) {
-            sum ^= (data[i].toInt() and 0xFF) or ((data[i + 1].toInt() and 0xFF) shl 8)
+            sum = sum xor ((data[i].toInt() and 0xFF) or ((data[i + 1].toInt() and 0xFF) shl 8))
             i += 2
         }
-        if (data.size % 2 != 0) sum ^= (data[data.size - 1].toInt() and 0xFF)
+        if (data.size % 2 != 0) sum = sum xor (data[data.size - 1].toInt() and 0xFF)
         return sum and 0xFFFF
     }
 
