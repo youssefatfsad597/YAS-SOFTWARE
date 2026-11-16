@@ -7,7 +7,6 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.edl.flasher.protocol.*
-import com.edl.flasher.protocol.MtkDaXml.MtkPartition
 import com.edl.flasher.auth.LicenseService
 import com.edl.flasher.auth.SensitiveOperationGate
 import android.content.Context
@@ -23,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -442,7 +442,23 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         val bromDevice = transport.findSprdBromDevice() ?: return false
         val opened = transport.requestPermissionAndOpen(bromDevice)
         if (!opened) return false
-        sprdFdl.connect()
+        try {
+            sprdFdl.connect()
+        } catch (e: Exception) {
+            // Every caller of tryOpenBrom() polls it in a loop (t509ForceBrom repeats it up
+            // to 55x while waiting for the device to re-enumerate) and treats a plain "false"
+            // return as "not ready yet, keep polling" -- a handshake attempt made right after
+            // the device switches mode is EXPECTED to fail a few times before USB settles.
+            // Previously connect()'s exception propagated straight out of tryOpenBrom()
+            // uncaught, which aborted the whole repeat{} loop on the very first transient
+            // failure instead of letting it keep polling. Also close the transport here
+            // (instead of leaving it open) so the next poll iteration's
+            // requestPermissionAndOpen() starts from a clean interface rather than one this
+            // failed attempt already claimed.
+            sprdFdl.resetSession()
+            runCatching { transport.close() }
+            return false
+        }
         _uiState.update { it.copy(t509BromConnected = true, usbConnected = true, deviceDescription = "Unisoc BROM") }
         appendLog("Device is in BROM mode and handshaked.")
         return true
@@ -593,6 +609,30 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  [fdl1Slug] lets [t509FixHandshake] and [t509ExitBrom]'s splloader-missing fallback
      *  substitute T509_Fix.bin in FDL1's own 0x5500 slot -- per docs/T509_ENGINE.md, that
      *  capture is "preferred for handshake repair". */
+    /** Closes the stale BROM transport, waits up to [waitMs] for the device to re-appear
+     *  with the same SPRD BROM VID/PID (it re-enumerates after FDL1 EXEC), then opens it.
+     *  Called as the [SprdFdlProtocol.uploadFdl1WithRecoveryStub] `reopen` lambda so the
+     *  protocol layer can hand back a live connection for the post-FDL1 reconnect. */
+    private suspend fun reopenBromDeviceAfterFdl1Exec() {
+        transport.close()
+        appendLog("Waiting for the device to re-appear as FDL1...")
+        // Poll for up to 20 s in 500ms steps -- FDL1 takes 10-15 s to initialize DRAM
+        // and USB; the extra 5 s is margin for slow units.
+        val deadline = System.currentTimeMillis() + 20_000L
+        var dev: android.hardware.usb.UsbDevice? = null
+        while (dev == null && System.currentTimeMillis() < deadline) {
+            dev = transport.findSprdBromDevice()
+            if (dev == null) kotlinx.coroutines.delay(500)
+        }
+        if (dev == null) {
+            appendLog("Device did not re-appear within 20 s -- will attempt reconnect on existing handle.")
+            return
+        }
+        val opened = transport.requestPermissionAndOpen(dev)
+        if (!opened) appendLog("WARNING: could not reopen the device after FDL1 exec -- reconnect may fail.")
+        else appendLog("Device reopened for FDL1 session.")
+    }
+
     private suspend fun t509EnterBromAndLoadFdl1(fdl1Slug: String = T509_FDL1_SLUG) {
         if (!_uiState.value.t509BromConnected) {
             val bromDevice = transport.findSprdBromDevice()
@@ -614,10 +654,14 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             sprdFdl.uploadFdl1WithRecoveryStub(
                 fdl1Bytes = remoteFirmwareBytes(fdl1Slug),
                 stubBytes = remoteFirmwareBytes(T509_SIG_BYPASS_SLUG),
-                stubAddr = T509_SIG_BYPASS_ADDR
+                stubAddr = T509_SIG_BYPASS_ADDR,
+                reopen = { runBlocking { reopenBromDeviceAfterFdl1Exec() } }
             )
         } else {
-            sprdFdl.uploadFdl1(remoteFirmwareBytes(fdl1Slug))
+            sprdFdl.uploadFdl1(
+                bytes = remoteFirmwareBytes(fdl1Slug),
+                reopen = { runBlocking { reopenBromDeviceAfterFdl1Exec() } }
+            )
         }
     }
 
@@ -656,6 +700,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 return@runTask
             }
 
+            // writePartitionByName("splloader", ...) below flashes the bootloader -- every
+            // other function in this file that flashes/erases protected state calls
+            // requireOperationAuthorized FIRST (see its own doc comment). This one didn't,
+            // which let a splloader write bypass the server-side ban/kill-switch/tamper
+            // check that every sibling T509 operation (Force BROM aside) already enforces.
+            requireOperationAuthorized("flash_splloader_t509")
+
             val hasSplloader = try {
                 RemoteFirmware.catalog(context, licenseService).any { it.slug == T509_SPLLOADER_SLUG }
             } catch (_: Exception) {
@@ -673,8 +724,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     false
                 }
                 if (hasFix) {
-                    appendLog("splloader.bin is not staged -- falling back to T509_Fix.bin in FDL1's own slot to repair the bootloader instead.")
-                    t509EnterBromAndLoadFdl(fdl1Slug = T509_FIX_SLUG)
+                    // T509_Fix.bin is only ever a substitute FDL1 image for handshake repair
+                    // (same role it plays in t509FixHandshake) -- it is NOT a real FDL1 capable
+                    // of taking FDL2 on top of it, and per docs/T509_ENGINE.md "no partition is
+                    // written in this flow". The previous version here called
+                    // t509EnterBromAndLoadFdl(...), which always continues on to load FDL2 and
+                    // then tried to writePartitionByName("splloader", ...) through T509_Fix.bin
+                    // -- both steps this image was never meant to support, and both likely to
+                    // fail (or worse, "succeed" against a stub that doesn't actually implement
+                    // the real FDL2/partition-write protocol). Also misleading: the old log line
+                    // claimed this "repairs the bootloader", but nothing is written here -- it
+                    // only clears a desynced BROM/FDL1 session, same as Fix Handshake.
+                    appendLog("splloader.bin is not staged -- falling back to T509_Fix.bin to repair the handshake only (no partition can be written this way).")
+                    t509EnterBromAndLoadFdl1(fdl1Slug = T509_FIX_SLUG)
                 } else {
                     appendLog("Neither splloader.bin nor T509_Fix.bin is staged on the server -- sending a bare reset instead.")
                     appendLog("This only brings the device back if it was not stuck in BROM because of a broken bootloader.")
@@ -3597,11 +3659,28 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  turn every cable connect into an "ERROR: No server connection" log line. Every
      *  user-initiated task keeps the server check as before. */
     private fun runTask(taskTitle: String, skipServerCheck: Boolean = false, block: suspend () -> Unit) {
-        if (_uiState.value.isBusy) return
-        viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update {
-                it.copy(isBusy = true, currentTask = taskTitle, progress = 0f, transferSpeedMbps = 0.0)
+        // Atomic check-and-set: reading isBusy synchronously and only setting it to true
+        // later, inside the launched coroutine, leaves a gap -- launch() returns immediately
+        // without waiting for that update, so two calls to runTask within that window (a
+        // double-tap, or an auto-retry path firing while a manual button press is still being
+        // dispatched) both see isBusy == false and both run block() concurrently against the
+        // same sprdFdl/transport instance -- two interleaved USB sessions talking over each
+        // other. That is what produces two back-to-back "Uploading FDL1..." log lines and the
+        // handshake corruption/disconnect that follows. MutableStateFlow.update is itself
+        // atomic (compare-and-set loop), so doing the check *inside* it makes "is anything
+        // already running" and "claim the busy slot" a single operation with no gap for a
+        // second caller to slip through.
+        var claimed = false
+        _uiState.update { current ->
+            if (current.isBusy) {
+                current
+            } else {
+                claimed = true
+                current.copy(isBusy = true, currentTask = taskTitle, progress = 0f, transferSpeedMbps = 0.0)
             }
+        }
+        if (!claimed) return
+        viewModelScope.launch(Dispatchers.IO) {
             try {
                 // Every operation -- including a plain info read -- confirms the server
                 // connection first, in one place, with one message. No per-operation checks.
