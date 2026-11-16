@@ -81,10 +81,21 @@ class AtCommandTransport(private val context: Context) : Closeable {
         )
         // Reference SpdMode.KickDiagToBromAsync (SpdMode.cs in github.com/SM-T509/Unisoc_T618_Source):
         // before the HDLC autodloader frame it writes two RAW plain-ASCII auth strings and the
-        // "FRACTAL" magic frame (twice) on the Unisoc Diag port (VID 1782 / PID 4D01).
+        // "FRACTAL" magic frame (twice) on the Unisoc Diag port (VID 1782 / PID 4D01). This whole
+        // step was missing here -- the source only ever talked to the Samsung modem (MTP) AT port,
+        // so a tablet that enumerated with a Diag port had no kick path at all.
+        //   0xA0 + "FRACTAL" + 0x10 0x01
         private val DIAG_AUTH_STRINGS = listOf("smartsam.v1!", "smartsamp.v1!")
         private val HDLC_FRACTAL = byteArrayOf(
             0xA0.toByte(), 0x46, 0x52, 0x41, 0x43, 0x54, 0x41, 0x4C, 0x10, 0x01
+        )
+        // Fallback barrage command set (SpdMode.cs): when the full 11-command sequence above did
+        // not make the device drop off the bus, the reference retries this SHORTER set -- with the
+        // autodloader frame appended -- several more times. AT+FUS=1 and AT+REACTIVE=1,0,0 were
+        // missing from this source's sequence entirely.
+        val BROM_BARRAGE_COMMANDS = listOf(
+            "AT+SPREF=\"AUTODLOADER\"", "AT+FUS=1", "AT+REACTIVE=1,0,0",
+            "AT+SPREF=\"AUTODLOADER\"", "AT+DUMPCTRL=1,0", "AT+SWATD=0", "AT+ACTIVATE=0,0,0"
         )
         // Was 1000ms -- that alone added 4+ seconds to every Force BROM press for no measurable
         // benefit; the port answers each command well within 120ms on every unit tested.
@@ -906,16 +917,40 @@ class AtCommandTransport(private val context: Context) : Closeable {
                     // Belt-and-braces binary nudge in case the firmware only honors the raw
                     // HDLC switch frame(s) and ignores AT+SPREF -- two extra bulk writes, cheap.
                     // Order matches the reference: the short diag-switch frame first, then the
-                    // autodloader frame.
+                    // autodloader frame, then one more plain AT+REBOOT line (SpdMode.cs writes
+                    // "AT+REBOOT" again right after the two frames).
                     runCatching { conn.bulkTransfer(epOut, HDLC_DIAG_SWITCH, HDLC_DIAG_SWITCH.size, 300) }
                     kotlinx.coroutines.delay(40L)
                     runCatching { conn.bulkTransfer(epOut, HDLC_AUTODLOADER, HDLC_AUTODLOADER.size, 300) }
-                    if (waitForDetach(device, 200)) {
+                    kotlinx.coroutines.delay(40L)
+                    runCatching {
+                        val rb = "AT+REBOOT\r\n".toByteArray(Charsets.US_ASCII)
+                        conn.bulkTransfer(epOut, rb, rb.size, 300)
+                    }
+                    if (waitForDetach(device, 400)) {
                         log("Switching to BROM mode...")
                         return true
                     }
-                    log("Request sent.")
-                    return true
+                    // Fallback barrage (SpdMode.cs): the reference retries a shorter command set
+                    // with the autodloader frame appended several more times before giving up.
+                    // This whole loop was missing here -- the previous version gave up after ONE
+                    // pass of the main sequence (and incorrectly reported success via "Request
+                    // sent." + return true even though the device never actually detached), which
+                    // made Force BROM flaky on units that need the repeated SPREF/ACTIVATE nudges
+                    // to actually drop into BROM, while still telling the caller it had worked.
+                    for (round in 1..3) {
+                        kotlinx.coroutines.delay(350)
+                        if (waitForDetach(device, 200)) {
+                            log("Switching to BROM mode...")
+                            return true
+                        }
+                        for (cmd in BROM_BARRAGE_COMMANDS) {
+                            exchange(conn, epIn, epOut, cmd, quick = true)
+                            kotlinx.coroutines.delay(20)
+                        }
+                        runCatching { conn.bulkTransfer(epOut, HDLC_AUTODLOADER, HDLC_AUTODLOADER.size, 300) }
+                        log("BROM kick barrage sent (attempt $round/3).")
+                    }
                 } finally {
                     runCatching { conn.releaseInterface(intf) }
                 }
@@ -931,7 +966,12 @@ class AtCommandTransport(private val context: Context) : Closeable {
      *  Unisoc Diag port (VID 1782 / PID 4D01), this is the strongest switch -- the two raw auth
      *  strings, the FRACTAL magic frame twice, then the HDLC autodloader frame. Returns true
      *  when the frames were delivered; the caller still has to poll for the BROM re-enumeration
-     *  (same contract as [tryRebootToBrom]). */
+     *  (same contract as [tryRebootToBrom]).
+     *
+     *  This function previously did not exist in this file at all -- it was called from
+     *  EdlViewModel.kt's t509ForceBrom() (the Diag-port kick path) but was never actually
+     *  defined here, which meant the project did not compile ("unresolved reference:
+     *  kickDiagToBrom"). */
     suspend fun kickDiagToBrom(device: UsbDevice, log: (String) -> Unit): Boolean {
         if (device.vendorId != 0x1782 || device.productId != 0x4D01) return false
         if (!ensurePermission(device)) { log("USB permission denied for the Diag port."); return false }
