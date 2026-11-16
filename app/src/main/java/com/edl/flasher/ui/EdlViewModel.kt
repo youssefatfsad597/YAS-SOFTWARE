@@ -686,13 +686,14 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  missing/corrupt -- a bare reset only works if splloader is already fine), then
      *  reset. No partition other than splloader is touched; userdata is never erased.
      *
-     *  Falls back to loading T509_Fix.bin into FDL1's own 0x5500 slot (same substitution
-     *  [t509FixHandshake] uses) when splloader.bin itself is not staged on the server yet --
-     *  per the reference engine, that is what it uses instead in that case, since a bare
-     *  reset does nothing for a device stuck in BROM specifically because its bootloader is
-     *  corrupt. Only if NEITHER file is staged does this fall all the way back to a bare BSL
-     *  reset (the old behavior), which at least still works for a device that is in BROM for
-     *  a reason OTHER than a broken splloader/bootloader. */
+     *  Falls back to writing T509_Fix.bin AS the splloader partition's content (not as an FDL1
+     *  substitute -- that is a different role for the same file name, used only by
+     *  [t509FixHandshake]) when splloader.bin itself is not staged on the server yet, per
+     *  docs/T509_ENGINE.md's "Exit BROM (No Format)" section -- since a bare reset does nothing
+     *  for a device stuck in BROM specifically because its bootloader is corrupt. Only if
+     *  NEITHER file is staged does this fall all the way back to a bare BSL reset (the old
+     *  behavior), which at least still works for a device that is in BROM for a reason OTHER
+     *  than a broken splloader/bootloader. */
     fun t509ExitBrom() {
         runTask("T509 Exit BROM") { try {
             if (!_uiState.value.t509BromConnected && transport.findSprdBromDevice() == null) {
@@ -713,34 +714,36 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 false
             }
 
-            if (hasSplloader) {
+            // Per docs/T509_ENGINE.md's "Exit BROM (No Format)" section (FlashSplloaderOnly):
+            // whichever file is resolved here -- splloader.bin, or the T509_Fix.bin fallback --
+            // the engine ALWAYS starts a normal FDL session (real fdl1-dl.bin -> FDL2) and
+            // writes that file's bytes to the splloader PARTITION. T509_Fix.bin's role here is
+            // only as substitute splloader *content* (a captured known-good image) -- it is a
+            // completely different use of the same file name from t509FixHandshake's role for
+            // it, where T509_Fix.bin is instead loaded into FDL1's own 0x5500 RAM slot and no
+            // partition is written at all. A previous version of this function conflated the
+            // two: it tried to use T509_Fix.bin as an FDL1 substitute here too, which is not
+            // what the reference engine does and would either fail outright or silently skip
+            // the partition write a device stuck in BROM over a broken bootloader actually needs.
+            val fixSlug = if (!hasSplloader) {
+                try {
+                    if (RemoteFirmware.catalog(context, licenseService).any { it.slug == T509_FIX_SLUG }) T509_FIX_SLUG else null
+                } catch (_: Exception) {
+                    null
+                }
+            } else null
+            val splloaderSlug = if (hasSplloader) T509_SPLLOADER_SLUG else fixSlug
+
+            if (splloaderSlug != null) {
+                if (!hasSplloader) {
+                    appendLog("splloader.bin is not staged -- using T509_Fix.bin as the splloader image instead.")
+                }
                 t509EnterBromAndLoadFdl()
                 appendLog("=== Writing splloader ===")
-                sprdFdl.writePartitionByName("splloader", remoteFirmwareBytes(T509_SPLLOADER_SLUG))
+                sprdFdl.writePartitionByName("splloader", remoteFirmwareBytes(splloaderSlug))
             } else {
-                val hasFix = try {
-                    RemoteFirmware.catalog(context, licenseService).any { it.slug == T509_FIX_SLUG }
-                } catch (_: Exception) {
-                    false
-                }
-                if (hasFix) {
-                    // T509_Fix.bin is only ever a substitute FDL1 image for handshake repair
-                    // (same role it plays in t509FixHandshake) -- it is NOT a real FDL1 capable
-                    // of taking FDL2 on top of it, and per docs/T509_ENGINE.md "no partition is
-                    // written in this flow". The previous version here called
-                    // t509EnterBromAndLoadFdl(...), which always continues on to load FDL2 and
-                    // then tried to writePartitionByName("splloader", ...) through T509_Fix.bin
-                    // -- both steps this image was never meant to support, and both likely to
-                    // fail (or worse, "succeed" against a stub that doesn't actually implement
-                    // the real FDL2/partition-write protocol). Also misleading: the old log line
-                    // claimed this "repairs the bootloader", but nothing is written here -- it
-                    // only clears a desynced BROM/FDL1 session, same as Fix Handshake.
-                    appendLog("splloader.bin is not staged -- falling back to T509_Fix.bin to repair the handshake only (no partition can be written this way).")
-                    t509EnterBromAndLoadFdl1(fdl1Slug = T509_FIX_SLUG)
-                } else {
-                    appendLog("Neither splloader.bin nor T509_Fix.bin is staged on the server -- sending a bare reset instead.")
-                    appendLog("This only brings the device back if it was not stuck in BROM because of a broken bootloader.")
-                }
+                appendLog("Neither splloader.bin nor T509_Fix.bin is staged on the server -- sending a bare reset instead.")
+                appendLog("This only brings the device back if it was not stuck in BROM because of a broken bootloader.")
             }
 
             appendLog("=== Rebooting ===")
