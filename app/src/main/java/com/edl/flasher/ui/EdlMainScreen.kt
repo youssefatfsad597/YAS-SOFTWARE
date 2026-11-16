@@ -1719,8 +1719,11 @@ private fun X135GTab(
             confirmText = "Erase now",
             danger = true,
             onConfirm = {
-                onErasePartition(confirmErase)
-                confirmErase = null
+                // confirmErase is a delegated property -- no smart cast, read it safely.
+                confirmErase?.let { name ->
+                    onErasePartition(name)
+                    confirmErase = null
+                }
             },
             onDismiss = { confirmErase = null }
         )

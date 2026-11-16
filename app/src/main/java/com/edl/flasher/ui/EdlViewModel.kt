@@ -7,6 +7,7 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.edl.flasher.protocol.*
+import com.edl.flasher.protocol.MtkDaXml.MtkPartition
 import com.edl.flasher.auth.LicenseService
 import com.edl.flasher.auth.SensitiveOperationGate
 import android.content.Context
