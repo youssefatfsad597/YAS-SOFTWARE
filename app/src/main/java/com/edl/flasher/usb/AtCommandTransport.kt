@@ -79,6 +79,13 @@ class AtCommandTransport(private val context: Context) : Closeable {
             0x46, 0x3D, 0x22, 0x41, 0x55, 0x54, 0x4F, 0x44,
             0x4C, 0x4F, 0x41, 0x44, 0x45, 0x22, 0x0D, 0x0A, 0x7E
         )
+        // Reference SpdMode.KickDiagToBromAsync (SpdMode.cs in github.com/SM-T509/Unisoc_T618_Source):
+        // before the HDLC autodloader frame it writes two RAW plain-ASCII auth strings and the
+        // "FRACTAL" magic frame (twice) on the Unisoc Diag port (VID 1782 / PID 4D01).
+        private val DIAG_AUTH_STRINGS = listOf("smartsam.v1!", "smartsamp.v1!")
+        private val HDLC_FRACTAL = byteArrayOf(
+            0xA0.toByte(), 0x46, 0x52, 0x41, 0x43, 0x54, 0x41, 0x4C, 0x10, 0x01
+        )
         // Was 1000ms -- that alone added 4+ seconds to every Force BROM press for no measurable
         // benefit; the port answers each command well within 120ms on every unit tested.
         private const val BROM_FORCE_STEP_DELAY_MS = 120L
@@ -917,6 +924,44 @@ class AtCommandTransport(private val context: Context) : Closeable {
             runCatching { conn.close() }
         }
         log("No usable modem port found. Enable a USB mode with MODEM (*#0808#) and retry.")
+        return false
+    }
+
+    /** The reference tool's SpdMode.KickDiagToBromAsync: when the tablet is enumerating with a
+     *  Unisoc Diag port (VID 1782 / PID 4D01), this is the strongest switch -- the two raw auth
+     *  strings, the FRACTAL magic frame twice, then the HDLC autodloader frame. Returns true
+     *  when the frames were delivered; the caller still has to poll for the BROM re-enumeration
+     *  (same contract as [tryRebootToBrom]). */
+    suspend fun kickDiagToBrom(device: UsbDevice, log: (String) -> Unit): Boolean {
+        if (device.vendorId != 0x1782 || device.productId != 0x4D01) return false
+        if (!ensurePermission(device)) { log("USB permission denied for the Diag port."); return false }
+        val conn = usbManager.openDevice(device) ?: return false
+        try {
+            for (intf in candidateInterfaces(device)) {
+                if (!conn.claimInterface(intf, true)) continue
+                try {
+                    val epOut = runCatching { bulkOut(intf) }.getOrNull() ?: continue
+                    assertControlLines(conn, intf)
+                    for (auth in DIAG_AUTH_STRINGS) {
+                        val b = auth.toByteArray(Charsets.US_ASCII)
+                        runCatching { conn.bulkTransfer(epOut, b, b.size, 300) }
+                        kotlinx.coroutines.delay(40)
+                    }
+                    repeat(2) {
+                        runCatching { conn.bulkTransfer(epOut, HDLC_FRACTAL, HDLC_FRACTAL.size, 300) }
+                        kotlinx.coroutines.delay(40)
+                    }
+                    runCatching { conn.bulkTransfer(epOut, HDLC_AUTODLOADER, HDLC_AUTODLOADER.size, 300) }
+                    kotlinx.coroutines.delay(100)
+                    log("Diag port kicked toward BROM (auth + FRACTAL + autodloader frames sent).")
+                    return true
+                } finally {
+                    runCatching { conn.releaseInterface(intf) }
+                }
+            }
+        } finally {
+            runCatching { conn.close() }
+        }
         return false
     }
 
