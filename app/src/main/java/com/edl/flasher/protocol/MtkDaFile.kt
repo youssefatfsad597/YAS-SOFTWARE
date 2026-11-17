@@ -1,6 +1,7 @@
 package com.edl.flasher.protocol
 
 import java.io.IOException
+import java.nio.BufferUnderflowException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -78,6 +79,10 @@ class MtkDaFile private constructor(
 
     companion object {
         private const val HEADER_SIZE = 0x68
+        // Fixed entry layout inside each stride: 18 header fields on legacy loaders
+        // (22 on the new format) followed by N x 20-byte region descriptors.
+        private const val REGION_BYTES = 20
+        private const val ENTRY_HEADER_BYTES = 22
 
         fun parse(raw: ByteArray): MtkDaFile {
             if (raw.size < HEADER_SIZE + 4) throw DaFileException("DA file too small")
@@ -100,35 +105,44 @@ class MtkDaFile private constructor(
             for (i in 0 until count) {
                 val base = HEADER_SIZE + 4 + i * stride
                 if (base + stride > raw.size) break
-                val buf = ByteBuffer.wrap(raw, base, stride).order(ByteOrder.LITTLE_ENDIAN)
-                val magic = buf.short.toInt() and 0xFFFF
-                if (magic != 0xDADA) continue
-                val hwCode = buf.short.toInt() and 0xFFFF
-                val hwSubCode = buf.short.toInt() and 0xFFFF
-                val hwVersion = buf.short.toInt() and 0xFFFF
-                var swVersion = 0
-                if (!oldLoader) {
-                    swVersion = buf.short.toInt() and 0xFFFF
-                    buf.short // reserved
-                }
-                val pageSize = buf.short.toInt() and 0xFFFF
-                buf.short // reserved2
-                buf.short // entry_region_index
-                val regionCount = buf.short.toInt() and 0xFFFF
-                if (regionCount !in 1..16) continue
-                val regions = ArrayList<Region>(regionCount)
-                repeat(regionCount) {
-                    regions.add(
-                        Region(
-                            buf = buf.int,
-                            len = buf.int,
-                            startAddr = buf.int,
-                            startOffset = buf.int,
-                            sigLen = buf.int
+                try {
+                    val buf = ByteBuffer.wrap(raw, base, stride).order(ByteOrder.LITTLE_ENDIAN)
+                    val magic = buf.short.toInt() and 0xFFFF
+                    if (magic != 0xDADA) continue
+                    val hwCode = buf.short.toInt() and 0xFFFF
+                    val hwSubCode = buf.short.toInt() and 0xFFFF
+                    val hwVersion = buf.short.toInt() and 0xFFFF
+                    var swVersion = 0
+                    if (!oldLoader) {
+                        swVersion = buf.short.toInt() and 0xFFFF
+                        buf.short // reserved
+                    }
+                    val pageSize = buf.short.toInt() and 0xFFFF
+                    buf.short // reserved2
+                    buf.short // entry_region_index
+                    val regionCount = buf.short.toInt() and 0xFFFF
+                    if (regionCount !in 1..16) continue
+                    // A corrupt region count inside one entry must not escape as a raw
+                    // BufferUnderflowException (an app crash) -- the fixed stride can only
+                    // hold a bounded number of 20-byte regions after the 18/22-byte header.
+                    if (ENTRY_HEADER_BYTES + regionCount * REGION_BYTES > stride) continue
+                    val regions = ArrayList<Region>(regionCount)
+                    repeat(regionCount) {
+                        regions.add(
+                            Region(
+                                buf = buf.int,
+                                len = buf.int,
+                                startAddr = buf.int,
+                                startOffset = buf.int,
+                                sigLen = buf.int
+                            )
                         )
-                    )
+                    }
+                    entries.add(Entry(hwCode, hwSubCode, hwVersion, swVersion, pageSize, regions))
+                } catch (_: BufferUnderflowException) {
+                    // Truncated entry inside its stride: skip it, keep parsing the rest.
+                    continue
                 }
-                entries.add(Entry(hwCode, hwSubCode, hwVersion, swVersion, pageSize, regions))
             }
             if (entries.isEmpty()) throw DaFileException("No valid DA chip entries found")
             return MtkDaFile(version, v6, oldLoader, entries)

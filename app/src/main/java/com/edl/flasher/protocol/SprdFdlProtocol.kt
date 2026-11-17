@@ -409,8 +409,13 @@ class SprdFdlProtocol(
      *
      *  [fdl1Addr] defaults to [fdl1LoadAddr] (0x5500) for the normal flow; pass the same
      *  address with T509_Fix.bin as [fdl1Bytes] instead to repair a desynced handshake --
-     *  per the same doc, "the boot SPL capture is preferred for handshake repair". */
-    fun uploadFdl1WithRecoveryStub(fdl1Bytes: ByteArray, stubBytes: ByteArray, fdl1Addr: Int = fdl1LoadAddr, stubAddr: Int = 0x3EE8) {
+     *  per the same doc, "the boot SPL capture is preferred for handshake repair".
+     *
+     *  [reopen] is called once after the EXEC, before the first CONNECT attempt: running
+     *  FDL1 usually makes the tablet drop the BROM USB handle and re-enumerate as a new
+     *  "FDL1" device, so the caller closes the old handle and opens the new port (see
+     *  EdlViewModel.reopenBromDeviceAfterFdl1Exec). Null = keep the current handle. */
+    fun uploadFdl1WithRecoveryStub(fdl1Bytes: ByteArray, stubBytes: ByteArray, fdl1Addr: Int = fdl1LoadAddr, stubAddr: Int = 0x3EE8, reopen: (() -> Unit)? = null) {
         require(fdl1Bytes.isNotEmpty()) { "FDL1 file is empty -- refusing to upload nothing." }
         require(stubBytes.size == 128) { "Recovery stub should be exactly 128 bytes (per docs/T509_ENGINE.md); got ${stubBytes.size}. Refusing to run an unexpected payload at 0x${stubAddr.toUInt().toString(16)}." }
         sendStartAndData("FDL1", fdl1Bytes, fdl1Addr)
@@ -427,6 +432,7 @@ class SprdFdlProtocol(
         execLoaded()
 
         Thread.sleep(FDL1_SETTLE_MS)
+        reopen?.invoke()
         useCrc16 = false
         drainStale()
         var last: Exception? = null
@@ -439,11 +445,14 @@ class SprdFdlProtocol(
     }
 
     /** Uploads FDL1, then re-syncs with it: FDL1 is a new program with its own link state
-     *  (checksum framing instead of CRC16) and must be CONNECTed again before FDL2. */
-    fun uploadFdl1(bytes: ByteArray) {
+     *  (checksum framing instead of CRC16) and must be CONNECTed again before FDL2.
+     *  [reopen] behaves exactly like the one in [uploadFdl1WithRecoveryStub]: called once
+     *  after the EXEC so the caller can re-open the re-enumerated FDL1 USB port. */
+    fun uploadFdl1(bytes: ByteArray, reopen: (() -> Unit)? = null) {
         require(bytes.isNotEmpty()) { "FDL1 file is empty -- refusing to upload nothing." }
         uploadStage("FDL1", bytes, fdl1LoadAddr)
         Thread.sleep(FDL1_SETTLE_MS)
+        reopen?.invoke()
         useCrc16 = false
         drainStale()
         var last: Exception? = null

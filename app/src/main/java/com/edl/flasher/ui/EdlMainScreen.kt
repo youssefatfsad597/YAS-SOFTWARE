@@ -662,6 +662,8 @@ fun EdlMainScreen(
     onX135gConnect: () -> Unit,
     onX135gPickDa: () -> Unit,
     onX135gPickAuth: () -> Unit,
+    onX135gPickPreloader: () -> Unit,
+    onX135gToggleSlaBypass: (Boolean) -> Unit,
     onX135gSelectPartition: (String) -> Unit,
     onX135gReadPartition: (String) -> Unit,
     onX135gWritePartition: (String) -> Unit,
@@ -792,6 +794,8 @@ fun EdlMainScreen(
                 onConnect = onX135gConnect,
                 onPickDa = onX135gPickDa,
                 onPickAuth = onX135gPickAuth,
+                onPickPreloader = onX135gPickPreloader,
+                onToggleSlaBypass = onX135gToggleSlaBypass,
                 onSelectPartition = onX135gSelectPartition,
                 onReadPartition = onX135gReadPartition,
                 onWritePartition = onX135gWritePartition,
@@ -1697,6 +1701,8 @@ private fun X135GTab(
     onConnect: () -> Unit,
     onPickDa: () -> Unit,
     onPickAuth: () -> Unit,
+    onPickPreloader: () -> Unit,
+    onToggleSlaBypass: (Boolean) -> Unit,
     onSelectPartition: (String) -> Unit,
     onReadPartition: (String) -> Unit,
     onWritePartition: (String) -> Unit,
@@ -1780,6 +1786,7 @@ private fun X135GTab(
             ) {
                 StatusBadge("MTK port", if (state.x135gConnected) Yas.Success else Yas.Idle)
                 StatusBadge("DA", if (state.x135gDaReady) Yas.Success else Yas.Idle)
+                StatusBadge("BYPASS", if (state.x135gSlaBypass) Yas.Success else Yas.Idle)
                 StatusBadge(
                     if (state.x135gPartitions.isEmpty()) "PARTITIONS" else "PARTITIONS  ${state.x135gPartitions.size}",
                     if (state.x135gPartitions.isNotEmpty()) Yas.Success else Yas.Idle
@@ -1802,6 +1809,22 @@ private fun X135GTab(
                 enabled = !state.isBusy
             )
             YASButton(
+                text = state.x135gPreloaderName,
+                onClick = onPickPreloader,
+                modifier = Modifier.fillMaxWidth(),
+                style = BtnStyle.Ghost,
+                compact = true,
+                enabled = !state.isBusy
+            )
+            YASButton(
+                text = if (state.x135gSlaBypass) "SLA BYPASS: ON (try payload first, keys on rejection)" else "SLA BYPASS: OFF",
+                onClick = { onToggleSlaBypass(!state.x135gSlaBypass) },
+                modifier = Modifier.fillMaxWidth(),
+                style = BtnStyle.Ghost,
+                compact = true,
+                enabled = !state.isBusy
+            )
+            YASButton(
                 text = if (state.x135gConnected) "Re-connect" else "Connect (BROM / Preloader)",
                 onClick = onConnect,
                 modifier = Modifier.fillMaxWidth(),
@@ -1812,7 +1835,7 @@ private fun X135GTab(
             if (state.x135gInfoText.isNotBlank()) {
                 YText(state.x135gInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
             }
-            Hint("النتيجة: الاتصال بجهاز X135G في وضع BROM أو Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل (Preloader)، أو امسك Vol+ / Vol- وأوصل الكابل (BROM). لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق.")
+            Hint("النتيجة: الاتصال بجهاز X135G في وضع BROM أو Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل (Preloader)، أو امسك Vol+ / Vol- وأوصل الكابل (BROM). لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق. للأجهزة المقفولة بـ SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader للجهاز (زي ملف preloader من الفيرموير) -- الأداة تقلع الـ preloader الأول (mtkclient-style) وتكمل رفع الـ DA من خلاله. ملفات الـ DA والـ Auth والـ Preloader كلها اختيارية يدويًا.")
         }
 
         YASCard(
@@ -3669,6 +3692,8 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 ## الملفات اللي تختارها يدويًا
 • "DA File": الـ Download Agent — الافتراضي ملف مدمج جوه التطبيق MTK_DA_V6.bin وبيغطي شريحة Helio G99 (HW code 0x1208) وغيرها من شرائح MTK الحديثة. لو عندك DA مخصوص للجهاز اختاره من هنا.
 • "Auth File": اختياري — المطلوب فقط لو الجهاز شغال بحماية DAA ورفض الـ DA العادي.
+• "Preloader File": اختياري — ملف الـ preloader بتاع الجهاز (زي اللي بييجي مع الفيرموير). لو الجهاز مقفول بـ SLA/DAA وبـ DA العادي مش بيرضى، الأداة بتقلع الـ preloader ده الأول (SEND_DA + JUMP_DA بنفس أسلوب mtkclient) وبتكمل رفع الـ DA من خلاله وبيه هو شغال — دي أشهر طريقة للتخطي.
+• "SLA BYPASS": زرار تشغيل/إيقاف — لما يكون ON، الاتصال بيجرب يرفع الملفات على طول من غير ما يجرب مفاتيح SLA المدمجة الأول، ولو الجهاز رفض (0x1D0D) بيجرب قاعدة المفاتيح تلقائيًا. ممكن يسرّع الاتصال على الأجهزة غير المقفولة، ومع ملف Preloader بيكون هو مسار تخطي SLA/DAA.
 
 ## العمليات
 • قائمة الأقسام: بيقرا جدول الأقسام كامل من الـ DA — دوّر على القسم واضغط عليه.

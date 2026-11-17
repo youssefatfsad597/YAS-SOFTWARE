@@ -174,6 +174,10 @@ class MainActivity : ComponentActivity() {
                     ActivityResultContracts.OpenDocument()
                 ) { uri -> uri?.let(viewModel::setX135gAuthUri) }
 
+                val x135gPreloaderPicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocument()
+                ) { uri -> uri?.let(viewModel::setX135gPreloaderUri) }
+
                 val x135gPartitionSaver = rememberLauncherForActivityResult(
                     ActivityResultContracts.CreateDocument("application/octet-stream")
                 ) { uri ->
@@ -207,6 +211,8 @@ class MainActivity : ComponentActivity() {
                     onX135gConnect = viewModel::x135gConnect,
                     onX135gPickDa = { x135gDaPicker.launch(arrayOf("*/*")) },
                     onX135gPickAuth = { x135gAuthPicker.launch(arrayOf("*/*")) },
+                    onX135gPickPreloader = { x135gPreloaderPicker.launch(arrayOf("*/*")) },
+                    onX135gToggleSlaBypass = viewModel::setX135gSlaBypass,
                     onX135gSelectPartition = viewModel::x135gSelectPartition,
                     onX135gReadPartition = { name ->
                         pendingX135gRead = name

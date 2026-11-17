@@ -7,6 +7,9 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.edl.flasher.protocol.*
+// MtkPartition is declared NESTED inside MtkDaXml (protocol/MtkDaXml.kt); without this
+// import the x135g state fields fail to compile with "Unresolved reference: MtkPartition".
+import com.edl.flasher.protocol.MtkDaXml.MtkPartition
 import com.edl.flasher.auth.LicenseService
 import com.edl.flasher.auth.SensitiveOperationGate
 import android.content.Context
@@ -78,6 +81,12 @@ data class EdlUiState(
     val x135gDaName: String = "DA File: MTK_DA_V6.bin (built-in)",
     val x135gAuthUri: Uri? = null,
     val x135gAuthName: String = "Auth File (optional): Not Selected",
+    // SLA bypass + manual preloader (mtkclient-style): bypass skips the proactive 0xE3
+    // challenge and lets SEND_DA's own SLA retry handle it; a preloader file boots the
+    // device's own agent first so an unsigned DA is accepted (SLA/DAA bypass path).
+    val x135gPreloaderUri: Uri? = null,
+    val x135gPreloaderName: String = "Preloader File (optional): Not Selected",
+    val x135gSlaBypass: Boolean = false,
     val loaderUri: Uri? = null,
     // Read GPT tab: which built-in loader (or manual file) to upload.
     val gptLoaderChoice: GptLoaderChoice = GptLoaderChoice.X216B,
@@ -625,7 +634,16 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             if (dev == null) kotlinx.coroutines.delay(500)
         }
         if (dev == null) {
-            appendLog("Device did not re-appear within 20 s -- will attempt reconnect on existing handle.")
+            // The handle was already closed above, so "reconnect on the existing handle"
+            // is impossible -- re-open whatever Unisoc device is still on the bus (the
+            // unit simply never re-enumerated), otherwise the next CONNECT is guaranteed
+            // to fail on a closed transport.
+            val stillThere = transport.findSprdBromDevice()
+            if (stillThere != null && transport.requestPermissionAndOpen(stillThere)) {
+                appendLog("Device never re-enumerated -- reopened the existing Unisoc port instead.")
+            } else {
+                appendLog("Device did not re-appear within 20 s and no Unisoc port is open -- reconnect will fail.")
+            }
             return
         }
         val opened = transport.requestPermissionAndOpen(dev)
@@ -2618,6 +2636,26 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         appendLog("X135G auth file set: $name")
     }
 
+    /** Manual preloader for the X135G tab (mtkclient --preloader): parsed with the
+     *  mtkclient container rules (magic 0x014D4D4D, load = base@0x1C + jump@0x30, body
+     *  starts at the jump offset; anything else is raw shellcode at 0x201000). */
+    fun setX135gPreloaderUri(uri: Uri) {
+        val name = runCatching { queryDisplayName(uri) }.getOrNull() ?: uri.lastPathSegment ?: "preloader file"
+        _uiState.update { it.copy(x135gPreloaderUri = uri, x135gPreloaderName = "Preloader File: $name") }
+        appendLog("X135G preloader file set: $name (it boots before the DA on the next Connect)")
+    }
+
+    /** SLA BYPASS toggle: skips the proactive BROM SLA challenge (0xE3) and goes straight
+     *  to the payload; SEND_DA itself still retries the embedded key database when the
+     *  device answers 0x1D0D (SLA error), exactly like mtkclient's flow. */
+    fun setX135gSlaBypass(enabled: Boolean) {
+        _uiState.update { it.copy(x135gSlaBypass = enabled) }
+        appendLog(
+            if (enabled) "X135G SLA BYPASS enabled: the connect will try the payload first and only use the key database if the device rejects it."
+            else "X135G SLA BYPASS disabled: back to the normal challenge-then-payload order."
+        )
+    }
+
     fun x135gSelectPartition(name: String) {
         _uiState.update { it.copy(x135gSelectedPartition = name) }
     }
@@ -2627,6 +2665,25 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             requireOperationAuthorized("boot_firehose_read_gpt")
             x135gConnectInternal()
         }
+    }
+
+    /** After JUMP_DA of a manual preloader the link resets: the device drops the old port
+     *  and usually re-enumerates as its preloader USB device (0x0E8D PID 0x2000/0x2001).
+     *  Closes the stale handle, polls for the new port (mtkclient sleeps ~2 s and re-inits
+     *  the port the same way), and never returns with the transport left closed. */
+    private suspend fun reopenMtkAfterPreloaderExec() {
+        mtkTransport.close()
+        val deadline = System.currentTimeMillis() + 15_000L
+        var dev: android.hardware.usb.UsbDevice? = null
+        while (dev == null && System.currentTimeMillis() < deadline) {
+            dev = mtkTransport.findMtkDevices().firstOrNull()
+            if (dev == null) kotlinx.coroutines.delay(500)
+        }
+        val target = dev
+            ?: throw IllegalStateException("The preloader USB port did not appear within 15 s. Disconnect, power off, reconnect and retry.")
+        if (!mtkTransport.ensurePermission(target)) throw IllegalStateException("USB permission denied for the preloader port.")
+        if (!mtkTransport.open(target)) throw IllegalStateException("Could not open the preloader USB interface (busy).")
+        appendLog("Preloader port reopened: ${describeUsb(target)}.")
     }
 
     private suspend fun x135gConnectInternal() {
@@ -2655,9 +2712,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { mtkBrom.getSocId() }
 
         if (mtkBrom.targetConfig.sla) {
-            appendLog("SLA is enabled -- trying the built-in key database...")
-            if (!mtkBrom.slaChallenge()) {
-                throw IllegalStateException("SLA authentication failed: none of the built-in keys unlocked this device.")
+            if (_uiState.value.x135gSlaBypass) {
+                // SLA BYPASS: skip the proactive challenge. sendDa() still falls back to the
+                // full embedded key database when the device answers 0x1D0D, so nothing is
+                // lost by trying the payload first -- this is mtkclient's lazy order.
+                appendLog("SLA is enabled -- SLA BYPASS: trying the payload first (key database still retried on rejection).")
+            } else {
+                appendLog("SLA is enabled -- trying the built-in key database...")
+                if (!mtkBrom.slaChallenge()) {
+                    throw IllegalStateException(
+                        "SLA authentication failed: none of the built-in keys unlocked this device. " +
+                            "Enable SLA BYPASS in the tab, pick the device's preloader file, and retry."
+                    )
+                }
             }
         }
         if (mtkBrom.targetConfig.daa) {
@@ -2671,6 +2738,42 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     throw IllegalStateException("The auth file was rejected by the device.")
                 }
             }
+        }
+
+        // Manual preloader boot (SLA/DAA bypass path, mtkclient parse_preloader flow):
+        // upload the user's preloader with SEND_DA (sig_len 0x100, same constant mtkclient
+        // uses for preloaders), JUMP_DA into it, then re-connect to the RUNNING preloader
+        // and continue the normal DA upload through it. A preloader already authenticated
+        // during normal boot, and one with secure-DA verification disabled accepts the DA
+        // without any BROM key -- the classic "Auth Bypass (SLA/DAA)" technique.
+        val preloaderUri = _uiState.value.x135gPreloaderUri
+        if (preloaderUri != null) {
+            val plRaw = openInputStreamOrThrow(preloaderUri).use { it.readBytes() }
+            val pl = MtkPreloaderFile.parse(plRaw)
+            appendLog(pl.describe())
+            appendLog("Booting the preloader (SEND_DA + JUMP_DA, sig_len 0x100)...")
+            if (!mtkBrom.sendDa(pl.loadAddr, pl.payload.size, 0x100, pl.payload)) {
+                throw IllegalStateException(
+                    "SEND_DA (preloader) was rejected even after SLA handling. Power the tablet " +
+                        "completely off, reconnect the cable, and try again."
+                )
+            }
+            if (!mtkBrom.jumpDa(pl.loadAddr)) throw IllegalStateException("JUMP_DA (preloader) failed.")
+            appendLog("Preloader is running -- waiting for its USB port to come back...")
+            reopenMtkAfterPreloaderExec()
+            appendLog("Re-handshaking with the running preloader...")
+            if (!mtkBrom.handshake()) {
+                throw IllegalStateException(
+                    "Handshake with the running preloader failed. Disconnect, power off, " +
+                        "reconnect and retry (keep SLA BYPASS on)."
+                )
+            }
+            mtkBrom.resetState()
+            mtkBrom.detectBromMode()
+            mtkBrom.getHwCode()
+            appendLog(mtkBrom.describe())
+            runCatching { mtkBrom.getHwSwVer() }
+            // The running preloader gates nothing for the DA upload below -- continue as usual.
         }
 
         // Download Agent: user-picked file wins, otherwise the bundled MTK_DA_V6.bin.
@@ -2691,7 +2794,10 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
         appendLog("Uploading DA stage 1 (${da1.size} bytes) to 0x${da1Region.startAddr.toString(16).uppercase()}...")
         if (!mtkBrom.sendDa(da1Region.startAddr, da1.size, da1Region.sigLen, da1)) {
-            throw IllegalStateException("SEND_DA (stage 1) was rejected. If the port needs an auth file, pick it in the tab and retry.")
+            throw IllegalStateException(
+                "SEND_DA (stage 1) was rejected. If the port needs an auth file, pick it in the tab; " +
+                    "for SLA/DAA-locked devices enable SLA BYPASS and pick the device's preloader file, then retry."
+            )
         }
         appendLog("Stage 1 uploaded -- jumping to 0x${da1Region.startAddr.toString(16).uppercase()}...")
         if (!mtkBrom.jumpDa(da1Region.startAddr)) throw IllegalStateException("JUMP_DA (stage 1) failed.")
