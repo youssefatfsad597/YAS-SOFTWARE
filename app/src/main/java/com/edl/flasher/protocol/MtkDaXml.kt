@@ -25,9 +25,16 @@ class MtkDaXml(
         const val DT_PROTOCOL_FLOW = 1
         const val DT_MESSAGE = 2
 
-        // Storage areas the DA exposes (EMMC-USER for eMMC, UFS-LUA0 for UFS LUN0).
+        // Storage areas the DA exposes (mtkclient Library/DA/storage.py XML strings):
+        // eMMC user area / boot1 / boot2 / rpmb, UFS LUN0..LUN3.
         const val PART_EMMC_USER = "EMMC-USER"
+        const val PART_EMMC_BOOT1 = "EMMC-BOOT1"
+        const val PART_EMMC_BOOT2 = "EMMC-BOOT2"
+        const val PART_EMMC_RPMB = "EMMC-RPMB"
         const val PART_UFS_LUA0 = "UFS-LUA0"
+        const val PART_UFS_LUA1 = "UFS-LUA1"
+        const val PART_UFS_LUA2 = "UFS-LUA2"
+        const val PART_UFS_LUA3 = "UFS-LUA3"
 
         // AOSP bootloader_message (BCB) lives at misc offset 0; modern recovery has NO
         // magic -- the preloader just reads the command field. Layout: command[32],
@@ -76,7 +83,7 @@ class MtkDaXml(
         val userSize: Long = 0,
         val cid: String = ""
     ) {
-        val partType: String get() = if (type.equals("UFS", ignoreCase = true)) PART_UFS_LUA0 else PART_EMMC_USER
+        val partType: String get() = if (type.equals("UFS", ignoreCase = true)) PART_UFS_LUA2 else PART_EMMC_USER
     }
 
     var storage: StorageInfo = StorageInfo(type = "UNKNOWN", blockSize = 512)
@@ -346,11 +353,21 @@ class MtkDaXml(
         sendCommand(cmdSetRuntimeParameter())
     }
 
-    /** Host capability + hardware init + host info (+ optional USB speed bump). */
+    /** Host capability + hardware init + host info (mtkclient upload_da1 tail). */
     fun setupHost() {
         sendCommand(cmdHostSupportedCommands())
         sendCommand(cmdNotifyInitHw())
         sendCommand(cmdSetHostInfo("YAS-SOFTWARE"))
+    }
+
+    /** host capability + hardware init AGAIN once DA2 is running (mtkclient upload_da). */
+    fun setupHwInit() {
+        sendCommand(cmdHostSupportedCommands())
+        sendCommand(cmdNotifyInitHw())
+    }
+
+    /** USB speed bump -- only sent after DA2 is up (mtkclient change_usb_speed). */
+    fun bumpUsbSpeed() {
         runCatching { sendCommand(cmdCanHigherUsbSpeed()) }
             .onFailure { log("CAN-HIGHER-USB-SPEED not supported by this DA (non-fatal).") }
     }
@@ -362,13 +379,19 @@ class MtkDaXml(
     private fun upload(file: DwnFile, data: ByteArray, raw: Boolean = false) {
         val length = Regex(":0x([0-9a-fA-F]+)$").find(file.sourceFile)?.groupValues?.get(1)
             ?.toLong(16) ?: data.size.toLong()
-        ackValue(length.toInt())
+        // Guard: the DA's source_file length must match what we actually have; without
+        // this check a mismatched length would loop forever sending empty chunks.
+        if (length <= 0L || length > data.size) {
+            log("Upload length mismatch: DA asked for 0x${java.lang.Long.toHexString(length)}, payload is ${data.size} bytes -- using the payload size.")
+        }
+        val realLength = length.coerceIn(1L, data.size.toLong())
+        ackValue(realLength.toInt())
         var resp = getResponse()
         if (resp != "OK") throw DaXmlException("Upload: DA did not accept length ($resp)")
         val packetLen = if (file.packetLength > 0) file.packetLength else 0x1000
         var pos = 0
         var sent = 0L
-        while (sent < length) {
+        while (sent < realLength) {
             ackValue(0)
             resp = getResponse()
             if (!resp.contains("OK")) throw DaXmlException("Upload: stage ACK0 failed ($resp)")
@@ -379,7 +402,7 @@ class MtkDaXml(
             if (!resp.contains("OK")) throw DaXmlException("Upload: chunk write failed at 0x${java.lang.Long.toHexString(sent)}")
             pos = end
             sent += packetLen
-            onProgress(minOf(sent, length), length)
+            onProgress(minOf(sent, realLength), realLength)
         }
         if (raw) ack()
         val r = getCommandResult()
@@ -433,9 +456,14 @@ class MtkDaXml(
                 cid = field(data, "id").ifEmpty { field(data, "emmc_cid") }
             )
         } else {
+            // UFS: LUA0/1 are the boot LUNs, LUA2 the user area (mtkclient storage.py),
+            // LUA3 the RPMB-sized LUN.
             StorageInfo(
                 type = "UFS",
                 blockSize = block,
+                boot1Size = field(data, "lua0_size").removePrefix("0x").toLongOrNull(16) ?: 0,
+                boot2Size = field(data, "lua1_size").removePrefix("0x").toLongOrNull(16) ?: 0,
+                rpmbSize = field(data, "lua3_size").removePrefix("0x").toLongOrNull(16) ?: 0,
                 userSize = field(data, "lua2_size").removePrefix("0x").toLongOrNull(16) ?: 0,
                 cid = field(data, "id").ifEmpty { field(data, "ufs_cid") }
             )
@@ -466,23 +494,12 @@ class MtkDaXml(
 
     /** GET-SYS-PROPERTY DA.SLA -- "DISABLED" means the agent accepts plain commands. */
     fun checkSla(): Boolean {
-        return try {
-            sendCommand(cmdGetSysProperty("DA.SLA"), noack = true)
-            val r = getCommandResult()
-            if (r !is CmdUp) return false
-            val data = download(r.file)
-            val end = getCommandResult()
-            ack()
-            if (end !is CmdEnd || end.result != "OK") return false
-            if (getCommandResult() !is CmdStart) return false
-            val text = String(data, Charsets.UTF_8)
-            if (text.contains("item key=")) {
-                val value = text.substringAfter("item key=").substringAfter('>').substringBefore('<')
-                value.uppercase() != "DISABLED"
-            } else false
-        } catch (_: Exception) {
-            false
+        val text = getSysProperty("DA.SLA") ?: return false
+        if (text.contains("item key=")) {
+            val value = text.substringAfter("item key=").substringAfter('>').substringBefore('<')
+            return value.uppercase() != "DISABLED"
         }
+        return false
     }
 
     private fun String.hexToBytesSafe(): ByteArray {
@@ -625,6 +642,103 @@ class MtkDaXml(
         sendCommand(cmdReboot())
     }
 
+    /** GET-SYS-PROPERTY for any key ("DA.SLA", "DA.CERT", "DA.RPMB", ...) -- raw XML. */
+    fun getSysProperty(key: String): String? {
+        return try {
+            sendCommand(cmdGetSysProperty(key), noack = true)
+            val r = getCommandResult()
+            if (r !is CmdUp) return null
+            val data = download(r.file)
+            val end = getCommandResult()
+            ack()
+            if (end !is CmdEnd || end.result != "OK") return null
+            if (getCommandResult() !is CmdStart) return null
+            String(data, Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Raw value of the DA.SLA property ("DISABLED" / "ENABLED" / ...), or null when the
+     *  agent does not report it. Used for the "SLA PROP" line in the connect readout. */
+    fun getSlaPropertyText(): String? {
+        val text = getSysProperty("DA.SLA") ?: return null
+        if (!text.contains("item key=")) return null
+        return text.substringAfter("item key=").substringAfter('>').substringBefore('<').trim()
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Device info readout (build properties from the flash, reference-tool style)
+    // ---------------------------------------------------------------------------------
+
+    /** Detects the filesystem of a partition from its first bytes:
+     *  EROFS (magic 0xE0F5E1E2 little-endian at offset 0) or ext4 (0xEF53 at 0x438). */
+    fun detectFsMagic(header: ByteArray): String {
+        val erofs = byteArrayOf(0xE2.toByte(), 0xE1.toByte(), 0xF5.toByte(), 0xE0.toByte())
+        if (header.size >= 4 && header.copyOfRange(0, 4).contentEquals(erofs)) return "EROFS"
+        if (header.size >= 0x43A && header[0x438] == 0x53.toByte() && header[0x439] == 0xEF.toByte()) return "EXT4"
+        return ""
+    }
+
+    /** build.prop keys the reader looks for, mapped to logical field names. Samsung puts
+     *  the same key in system/vendor/product scopes (ro.product.model / ro.product.vendor.
+     *  model / ...), so the regexes accept the scope prefixes and keep the first hit. */
+    private val PROP_KEYS: Map<String, Regex> = linkedMapOf(
+        "marketName" to Regex("(?:^|[\n\r])ro[.a-z]*smarket[.a-z]*=(\\S+)"),
+        "model" to Regex("(?:^|[\n\r])ro\\.product\\.(?:vendor\\.|system\\.|odm\\.)?model=(\\S+)"),
+        "manufacturer" to Regex("(?:^|[\n\r])ro\\.product\\.(?:vendor\\.|system\\.|odm\\.)?manufacturer=(\\S+)"),
+        "brand" to Regex("(?:^|[\n\r])ro\\.product\\.(?:vendor\\.|system\\.)?brand=(\\S+)"),
+        "device" to Regex("(?:^|[\n\r])ro\\.product\\.(?:vendor\\.|system\\.)?device=(\\S+)"),
+        "product" to Regex("(?:^|[\n\r])ro\\.product\\.(?:vendor\\.|system\\.)?name=(\\S+)"),
+        "android" to Regex("(?:^|[\n\r])ro\\.build\\.version\\.release=(\\S+)"),
+        "sdk" to Regex("(?:^|[\n\r])ro\\.build\\.version\\.sdk=(\\S+)"),
+        "securityPatch" to Regex("(?:^|[\n\r])ro\\.build\\.version\\.security_patch=(\\S+)"),
+        "oneui" to Regex("(?:^|[\n\r])ro\\.[a-z.]*oneui=(\\S+)"),
+        "buildId" to Regex("(?:^|[\n\r])ro\\.build\\.id=(\\S+)"),
+        "displayId" to Regex("(?:^|[\n\r])ro\\.build\\.display\\.id=(\\S+)"),
+        "buildDate" to Regex("(?:^|[\n\r])ro\\.build\\.date=([^\n\r]+)"),
+        "fingerprint" to Regex("(?:^|[\n\r])ro\\.build\\.fingerprint=(\\S+)"),
+    )
+
+    /** Reads the Android build properties ("device info") straight from the flash:
+     *  scans the first bytes of the vendor / system / product / omr partitions for
+     *  build.prop text. build.prop files are small and EROFS stores small files
+     *  inline uncompressed, so a bounded plain-text scan finds them without a full
+     *  filesystem driver (the same read-only trick the reference tools use).
+     *  Returns the found values plus "fs" = filesystem detected on the first scanned
+     *  partition (EROFS / EXT4). Read-only; never writes anything. */
+    fun readDeviceProps(
+        partitions: List<MtkPartition>,
+        maxBytesPerPartition: Long = 8L * 1024 * 1024,
+        preferredNames: List<String> = listOf("vendor", "system", "product", "omr")
+    ): Map<String, String> {
+        val found = linkedMapOf<String, String>()
+        val targets = partitions.filter { p ->
+            preferredNames.any { n -> p.name.equals(n, ignoreCase = true) || p.name.startsWith(n, ignoreCase = true) }
+        }
+        var fsType = ""
+        for (part in targets) {
+            if (found.size >= PROP_KEYS.size) break
+            val length = minOf(maxBytesPerPartition, part.sizeBytes).coerceAtLeast(0L)
+            if (length < 0x440L) continue
+            val data = try {
+                readFlash(storage.partType, part.startByte, length)
+            } catch (e: IOException) {
+                log("Device info: could not read '${part.name}' -- ${e.message ?: "read failed"}")
+                continue
+            }
+            if (fsType.isEmpty()) fsType = detectFsMagic(data.copyOfRange(0, minOf(data.size, 0x440)))
+            val text = String(data, Charsets.ISO_8859_1)
+            for ((key, rx) in PROP_KEYS) {
+                if (found.containsKey(key)) continue
+                val m = rx.find(text)
+                if (m != null) found[key] = m.groupValues[1].trim().trim('\u0000')
+            }
+        }
+        if (fsType.isNotEmpty()) found["fs"] = fsType
+        return found
+    }
+
     // ---------------------------------------------------------------------------------
     // Format-via-MISC + FRP
     // ---------------------------------------------------------------------------------
@@ -718,16 +832,26 @@ class MtkDaXml(
     private fun sha256(data: ByteArray): ByteArray =
         java.security.MessageDigest.getInstance("SHA-256").digest(data)
 
+    /** Fixed SLA signature mtkclient uploads for Transsion (Infinix/Tecno/itel) agents
+     *  when no key matches -- embedded from mtkclient xml_lib.py upload_da(). */
+    private val TRANSSION_SLA_SIGNATURE: ByteArray = run {
+        val hex =
+            "46177D7539E98DF6D6FF46C2E5BB459A059F91E5100EA9AE5908804F009E339372BD94D937C366B0320CD58ED905997D2D529E6285E3358EDE178C33BDD067295F4B18E701C39B96A7B6F4C8B8CE3DAC115BAF30254561CC5A64FB9FDCD45A28F7058EBC0A707EC5146C296FF72E7C33C0CC254A2F2A78F6C7BD9D2692B2145C2334A10BEE6D8B9303D8F368E630B49AA2C783A170A5449F7E9DCFF8C8EA8690F05B6F3ED4D3DED5B1FAB30A82E93FBFC91D3B4F03728597AB27E3A4F06600D76FA0D50DE3D8BAD6E0CF45654DBA23121F601130C2AB61B3F4C867E5BC0FD6B25C3F9FEBCD1B3393EF6406AF8C440CE3454C3689AE88405F8A2B875EC0C32A9B"
+        hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    }
+
     /** DA-stage SLA: match a da_sla_keys entry by its modulus embedded in DA2, then
      *  upload the OAEP(rnd) signature via SECURITY-SET-FLASH-POLICY (mtkclient handle_sla:
-     *  the DA answers with DOWNLOAD-FILE and the signature is streamed as the payload). */
+     *  the DA answers with DOWNLOAD-FILE and the signature is streamed as the payload).
+     *  No-match fallback follows mtkclient upload_da: the Transsion fixed signature when
+     *  the agent contains "Transsion", otherwise the all-zero signature. */
     fun handleDaSla(da2: ByteArray): Boolean {
         if (!checkSla()) return true // disabled: nothing to do
         log("DA XML SLA is enabled -- looking for a matching key...")
         val info = getDevInfo()
         val rnd = info["rnd"] ?: throw DaXmlException("DA did not report rnd for SLA")
         var matched: MtkSlaKey? = null
-        for (key in MtkSlaKeys.daSlaKeys) {
+        for (key in MtkSlaKeys.usableDaSlaKeys) {
             val nBytes = key.n.toByteArray().let { if (it[0] == 0.toByte()) it.copyOfRange(1, it.size) else it }
             if (indexOfBytes(da2, nBytes) != -1) {
                 matched = key
@@ -735,8 +859,13 @@ class MtkDaXml(
             }
         }
         val signature: ByteArray = if (matched == null) {
-            log("No DA SLA key matched this agent -- trying the zero signature...")
-            ByteArray(0x100)
+            if (String(da2, Charsets.ISO_8859_1).contains("Transsion")) {
+                log("No DA SLA key matched -- agent is Transsion (Infinix/Tecno/itel): using the embedded fixed signature.")
+                TRANSSION_SLA_SIGNATURE
+            } else {
+                log("No DA SLA key matched this agent -- trying the zero signature...")
+                ByteArray(0x100)
+            }
         } else {
             log("DA SLA key matched: ${matched.vendor} / ${matched.name}")
             oaepEncrypt(matched.n, matched.e, rnd)

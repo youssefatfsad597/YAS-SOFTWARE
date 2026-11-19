@@ -39,6 +39,10 @@ class MtkBromProtocol(
         const val STATUS_SLA_CHALLENGE_DONE = 0x7017 // SLA already unlocked / not required
         const val STATUS_SLA_REQUIRED = 0x1D0D       // returned by SEND_DA when SLA is enforced
         const val STATUS_AUTH_NOT_NEEDED = 0x1D0C
+
+        /** PIDs that speak plain BROM (no lone-0xA0 wake byte before the handshake),
+         *  copied from mtkclient run_handshake brom_pids. */
+        val BROM_PIDS = listOf(0x0003, 0xF200, 0xD1E9, 0xD1E2, 0xD1EC, 0xD1DD)
     }
 
     var hwCode: Int = 0
@@ -133,10 +137,11 @@ class MtkBromProtocol(
 
     /** The BROM handshake: each of the four start bytes must be echoed inverted
      *  (mtkclient run_handshake: startcmd A0 0A 50 05, expected 5F F5 AF FA).
-     *  Non-BROM PIDs get one extra lone 0xA0 first (preloader ports wake on it). */
+     *  Non-BROM PIDs get one extra lone 0xA0 first (preloader ports wake on it) --
+     *  mtkclient brom_pids = [0x3, 0xF200, 0xD1E9, 0xD1E2, 0xD1EC, 0xD1DD]. */
     fun handshake(retries: Int = 8): Boolean {
         val startcmd = byteArrayOf(0xA0.toByte(), 0x0A, 0x50, 0x05)
-        if (usb.pid != MtkUsbTransport.BROM_PID) {
+        if (usb.pid !in BROM_PIDS) {
             // mtkclient sends one lone 0xA0 before the sequence on preloader-mode ports.
             runCatching { write(byteArrayOf(0xA0.toByte())) }
             // Drain whatever the lone byte shook loose.
@@ -239,15 +244,17 @@ class MtkBromProtocol(
     // SLA / DAA authentication
     // ---------------------------------------------------------------------------------
 
-    /** PKCS#1 v1.5 type-01 signature with a raw (n, e) pair -- mtkclient customized_sign.
+    /** PKCS#1 v1.5 type-01 signature with a raw (n, e) pair -- mtkclient sla.customized_sign.
      *  MTK signs with the "public" exponent of their stored key pair, hence the custom
-     *  padding + the byte-pair swaps the challenge flow adds on both sides. */
+     *  padding + the byte-pair swaps the challenge flow adds on both sides.
+     *  EM layout is byte-exact mtkclient: 00 01 FF..FF 00 || msg -- the FF padding
+     *  starts at INDEX 2 (em = b'\x00\x01' + b'\xFF'*(k-len-3) + b'\x00' + msg). */
     private fun customizedSign(modulus: BigInteger, exponent: BigInteger, msg: ByteArray): ByteArray {
         val k = (modulus.bitLength() + 7) / 8
         val em = ByteArray(k)
         em[0] = 0x00
         em[1] = 0x01
-        for (i in 3 until k - msg.size - 1) em[i] = 0xFF.toByte()
+        for (i in 2 until k - msg.size - 1) em[i] = 0xFF.toByte()
         System.arraycopy(msg, 0, em, k - msg.size, msg.size)
         val sig = BigInteger(1, em).modPow(exponent, modulus)
         return toUnsignedBytes(sig, k)
@@ -279,19 +286,22 @@ class MtkBromProtocol(
     }
 
     /** BROM SLA challenge flow (0xE3). Tries every key in mtkclient's brom_sla_keys DB.
-     *  A device that already accepts the command (status 0x7017) is simply unlocked. */
+     *  A device that already accepts the command (status 0x7017) is simply unlocked.
+     *  The SLA command is re-echoed and a fresh challenge is read FOR EVERY KEY, exactly
+     *  like mtkclient handle_sla: after a failed key attempt the device expects the next
+     *  SLA command, so reusing the stale challenge would desync the USB stream. */
     fun slaChallenge(): Boolean {
-        if (!echo(byteArrayOf(CMD_SLA.toByte()))) return false
-        val status = rwordBe()
-        if (status == STATUS_SLA_CHALLENGE_DONE) return true
-        if (status > 0xFF) {
-            log("SLA command error: 0x${status.toString(16)}")
-            return false
-        }
-        val challengeLen = rdwordBe()
-        if (challengeLen <= 0 || challengeLen > 0x400) throw BromException("SLA challenge length invalid: $challengeLen")
-        val challenge = swapBytePairs(rbyte(challengeLen))
-        for (key in MtkSlaKeys.bromSlaKeys) {
+        for (key in MtkSlaKeys.usableBromSlaKeys) {
+            if (!echo(byteArrayOf(CMD_SLA.toByte()))) return false
+            val status = rwordBe()
+            if (status == STATUS_SLA_CHALLENGE_DONE) return true
+            if (status > 0xFF) {
+                log("SLA command error: 0x${status.toString(16)}")
+                return false
+            }
+            val challengeLen = rdwordBe()
+            if (challengeLen <= 0 || challengeLen > 0x400) throw BromException("SLA challenge length invalid: $challengeLen")
+            val challenge = swapBytePairs(rbyte(challengeLen))
             val response = swapBytePairs(customizedSign(key.n, key.d, challenge))
             // Response length is written LITTLE-endian here (mtkclient quirk), echoed back BE.
             write(
@@ -315,8 +325,9 @@ class MtkBromProtocol(
                 log("SLA challenge solved with key: ${key.vendor} / ${key.name}")
                 return true
             }
+            log("SLA key rejected (status 0x${done.toString(16)}) -- trying the next key...")
         }
-        log("SLA challenge failed: none of the ${MtkSlaKeys.bromSlaKeys.size} known keys matched this device.")
+        log("SLA challenge failed: none of the ${MtkSlaKeys.usableBromSlaKeys.size} known keys matched this device.")
         return false
     }
 
@@ -366,8 +377,9 @@ class MtkBromProtocol(
     )
 
     /** Bulk-out body writer: chunked writes, optional ZLP every 0x2000 bytes + trailing ZLP,
-     *  then the loader answers [checksum, status] (two big-endian u16). */
-    private fun uploadBody(data: ByteArray, expectedChecksum: Int, zlpEvery0x2000: Boolean, settleMs: Long) {
+     *  then the loader answers [checksum, status] (two big-endian u16).
+     *  Returns true when the loader accepted the body (mtkclient upload_data semantics). */
+    private fun uploadBody(data: ByteArray, expectedChecksum: Int, zlpEvery0x2000: Boolean, settleMs: Long): Boolean {
         val pkt = usb.maxInPacketSize.coerceAtLeast(64)
         var pos = 0
         while (pos < data.size) {
@@ -384,6 +396,7 @@ class MtkBromProtocol(
         if (checksum != expectedChecksum && checksum != 0) {
             log("Warning: loader checksum echo differs from host checksum (mtkclient treats this as non-fatal).")
         }
+        return true
     }
 
     /** SEND_DA (0xD7): address + length + sig_len, then body = data[without sig] + signature.
@@ -400,15 +413,16 @@ class MtkBromProtocol(
         if (status == STATUS_SLA_REQUIRED) {
             log("Device requires SLA authentication -- trying known keys...")
             if (!slaChallenge()) return false
-            // After a successful SLA the sequence must restart from SEND_DA.
-            return sendDa(address, size, sigLen, daData)
+            // mtkclient send_da: after a successful SLA challenge the parameters are
+            // already accepted -- the upload CONTINUES on the same command (status = 0),
+            // it is NOT re-issued from SEND_DA.
+            return uploadBody(daData, checksum, zlpEvery0x2000 = true, settleMs = 120)
         }
         if (status !in 0..0xFF) {
             log("DA_Send status error: 0x${status.toString(16)}")
             return false
         }
-        uploadBody(daData, checksum, zlpEvery0x2000 = true, settleMs = 120)
-        return true
+        return uploadBody(daData, checksum, zlpEvery0x2000 = true, settleMs = 120)
     }
 
     /** JUMP_DA (0xD5): device re-enumerates once the code starts (or starts the XML DA). */
@@ -434,14 +448,15 @@ class MtkBromProtocol(
         targetConfig = TargetConfig()
     }
 
-    /** Human-readable identity line for the console / info panel. */
+    /** Human-readable identity block for the console / info panel (reference-tool style). */
     fun describe(): String = buildString {
-        append("HW code: 0x${hwCode.toString(16).uppercase()}")
-        if (chipName(hwCode) != null) append(" (${chipName(hwCode)})")
-        append(" | HW ver: 0x${hwVer.toString(16).uppercase()}")
-        append(" | Mode: ${if (isBrom) "BROM" else "Preloader"}")
-        append(" | Security: ${targetConfig.secureDescription.trim()}")
-        if (meId.isNotEmpty()) append(" | ME_ID: ${meId.toHexString()}")
+        append("Chipset ID : ${chipName(hwCode) ?: "MTK"}")
+        append(" (${hwCode.toString(16).uppercase()}")
+        if (hwSubCode != 0) append(" ${hwSubCode.toString(16).uppercase()}")
+        if (hwVer != 0) append(" ${hwVer.toString(16).uppercase()}")
+        append(") | Mode: ${if (isBrom) "BROM" else "Preloader"}")
+        if (meId.isNotEmpty()) append("\nMEID : 0x${meId.toHexString()}")
+        if (socId.isNotEmpty()) append("\nSOC ID : 0x${socId.toHexString()}")
     }
 
     private fun ByteArray.toHexString(): String = joinToString("") { "%02X".format(it) }
@@ -450,12 +465,16 @@ class MtkBromProtocol(
 /** Short name map for the most common hwcodes (subset of mtkclient's brom_config). */
 fun chipName(hwCode: Int): String? = when (hwCode) {
     0x0907 -> "MT6983 (Dimensity 9000)"
-    0x1066 -> "MT6781 (Dimensity 8100)"
+    0x1066 -> "MT6781 (Helio G96)"
     0x1129 -> "MT6855 (Dimensity 900)"
     0x1172 -> "MT6895 (Dimensity 8200)"
+    0x1203 -> "MT6897 (Dimensity 8300 Ultra)"
     0x1208 -> "MT6789/MT8781 (Helio G99)"
-    0x1229 -> "MT6886 (Dimensity 8300)"
-    0x1296 -> "MT6985 (Dimensity 8200+)"
+    0x1209 -> "MT6835 (Dimensity 6100+)"
+    0x1229 -> "MT6886 (Dimensity 7200)"
+    0x1236 -> "MT6989 (Dimensity 9300+)"
+    0x1296 -> "MT6985 (Dimensity 9200)"
+    0x1375 -> "MT6878 (Dimensity 7300)"
     0x0765 -> "MT6580"
     0x0707 -> "MT6765"
     0x0709 -> "MT6768"
