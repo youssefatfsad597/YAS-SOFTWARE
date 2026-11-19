@@ -38,6 +38,11 @@ import java.util.*
  *  X216B / T505N = bundled in the APK (no file picker needed); MANUAL = user-picked file. */
 enum class GptLoaderChoice { X216B, T505N, MANUAL }
 
+/** Result of the X135G DA-file v6 gate: the tool ONLY accepts MTK All-In-One DA v6
+ *  (XML mode) -- legacy agents would need the SEND_DA1 / SEND_DA2 / "setup da environment"
+ *  / DA-extensions flow, which is not implemented here. Shown as a dialog in the tab. */
+data class DaDialog(val accepted: Boolean, val message: String)
+
 /** A value the running task needs from the user mid-operation (e.g. the new serial/CSC to
  *  write, once the device's current info has already been read in the background). The UI
  *  shows this as a dialog whenever it is non-null, independent of [EdlUiState.isBusy] --
@@ -78,7 +83,9 @@ data class EdlUiState(
     val x135gPartitions: List<MtkPartition> = emptyList(),
     val x135gSelectedPartition: String = "",
     val x135gDaUri: Uri? = null,
-    val x135gDaName: String = "DA File: MTK_DA_V6.bin (built-in)",
+    val x135gDaName: String = "DA File (v6 XML): Not Selected",
+    // Result of validating the picked DA file (v6-only gate) -- rendered as a dialog.
+    val x135gDaDialog: DaDialog? = null,
     val x135gAuthUri: Uri? = null,
     val x135gAuthName: String = "Auth File (optional): Not Selected",
     // SLA bypass + manual preloader (mtkclient-style): bypass skips the proactive 0xE3
@@ -2617,17 +2624,85 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     //  partition table -> read / write / erase partitions, FRP erase, format via misc.
     // =====================================================================================
 
-    /** Built-in Download Agent: app/src/main/assets/x135g/MTK_DA_V6.bin (the mtkclient
-     *  patched All-In-One DA v6). Its 7 chip entries include HW code 0x1208 =
-     *  MT6789/MT8781 = Helio G99, the X135G's SoC. A user-picked DA file overrides it. */
-    private fun loadBundledMtkDa(): ByteArray =
-        context.assets.open("x135g/MTK_DA_V6.bin").use { it.readBytes() }
+    /** Download Agent: MANUAL SELECTION ONLY -- no DA file is bundled with the app.
+     *  Only MTK All-In-One DA v6 (XML mode) is accepted: legacy agents need the
+     *  SEND_DA1 / SEND_DA2 / "setup da environment" / DA-extensions flow, which this
+     *  tool does not implement (it speaks the XML v6 protocol exclusively). The picked
+     *  file is parsed and gated right here, and the tab shows the result as a dialog. */
+    fun x135gResolveDaDialog(accepted: Boolean) {
+        if (!accepted) {
+            mtkDaRaw = null
+            _uiState.update {
+                it.copy(
+                    x135gDaUri = null,
+                    x135gDaName = "DA File (v6 XML): Not Selected",
+                    x135gDaDialog = null
+                )
+            }
+            appendLog("X135G DA file rejected -- select a valid MTK All-In-One DA v6 (XML) file.")
+        } else {
+            _uiState.update { it.copy(x135gDaDialog = null) }
+        }
+    }
 
     fun setX135gDaUri(uri: Uri) {
+        // Read + parse on IO: All-In-One DA files are ~10 MB and the SAF read would
+        // otherwise run on the main thread (appendLog / _uiState.update are thread-safe).
+        viewModelScope.launch(Dispatchers.IO) {
         val name = runCatching { queryDisplayName(uri) }.getOrNull() ?: uri.lastPathSegment ?: "DA file"
-        mtkDaRaw = null
-        _uiState.update { it.copy(x135gDaUri = uri, x135gDaName = "DA File: $name") }
-        appendLog("X135G DA file set: $name")
+        val raw = try {
+            openInputStreamOrThrow(uri).use { it.readBytes() }
+        } catch (e: Exception) {
+            _uiState.update { it.copy(x135gDaDialog = DaDialog(false, "تعذر قراءة الملف:\n${e.message ?: "unknown error"}")) }
+            appendLog("X135G DA file could not be read: ${e.message}")
+            return@launch
+        }
+        val dialog: DaDialog = try {
+            val parsed = MtkDaFile.parse(raw)
+            if (!parsed.isXmlDa) {
+                DaDialog(
+                    false,
+                    "الملف ليس DA الإصدار السادس (وضع XML).\n\n" +
+                        "الإصدار المقروء: ${parsed.versionString}\n\n" +
+                        "الأداة تدعم فقط ملفات All-In-One DA بصيغة MTK_DA_v6.\n" +
+                        "ملفات الـ DA القديمة (Legacy) تعمل بمسار مختلف تمامًا " +
+                        "(Send DA1 ثم Send DA2 ثم Setup DA Environment ثم DA Extensions) " +
+                        "وهذا المسار غير مدعوم في الأداة."
+                )
+            } else {
+                val chips = parsed.entries.joinToString("، ") { e ->
+                    "0x${e.hwCode.toString(16).uppercase()}" + (chipName(e.hwCode)?.let { " ($it)" } ?: "")
+                }
+                DaDialog(
+                    true,
+                    "تم قبول ملف DA v6 بنجاح.\n\n" +
+                        "الملف: $name\n" +
+                        "الإصدار: ${parsed.versionString}\n\n" +
+                        "الشرائح المدعومة في الملف (${parsed.entries.size}):\n$chips"
+                )
+            }
+        } catch (e: Exception) {
+            DaDialog(
+                false,
+                "الملف ليس ملف DA صالح (MTK_DOWNLOAD_AGENT).\n\n" +
+                    "التفاصيل: ${e.message ?: "invalid file"}\n\n" +
+                    "الأداة تدعم فقط ملفات All-In-One DA الإصدار السادس (MTK_DA_v6)."
+            )
+        }
+        val accepted = dialog.accepted
+        if (accepted) mtkDaRaw = raw else mtkDaRaw = null
+        _uiState.update {
+            it.copy(
+                x135gDaUri = if (accepted) uri else null,
+                x135gDaName = if (accepted) "DA File (v6 XML): $name" else "DA File (v6 XML): Not Selected",
+                x135gDaDialog = dialog
+            )
+        }
+        appendLog(
+            if (accepted) "X135G DA file accepted: $name (v6 XML, ${raw.size} bytes)"
+            else "X135G DA file rejected: $name -- only MTK All-In-One DA v6 (XML) is supported."
+        )
+        }
     }
 
     fun setX135gAuthUri(uri: Uri) {
@@ -2776,11 +2851,21 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             // The running preloader gates nothing for the DA upload below -- continue as usual.
         }
 
-        // Download Agent: user-picked file wins, otherwise the bundled MTK_DA_V6.bin.
+        // Download Agent: MANUAL SELECTION ONLY -- no DA file is bundled with the app.
+        // The v6 gate already ran at pick time (with the dialog); re-validate here so a
+        // stale or replaced file can never slip into the legacy SEND_DA1/SEND_DA2 flow.
         val daUri = _uiState.value.x135gDaUri
-        val daRaw = if (daUri != null) openInputStreamOrThrow(daUri).use { it.readBytes() }
-        else loadBundledMtkDa()
+            ?: throw IllegalStateException(
+                "لا يوجد ملف DA. اختر ملف DA v6 (XML) من زرار DA File في تبويب X135G ثم اتصل من جديد."
+            )
+        val daRaw = mtkDaRaw ?: openInputStreamOrThrow(daUri).use { it.readBytes() }
         val daFile = MtkDaFile.parse(daRaw)
+        if (!daFile.isXmlDa) {
+            throw IllegalStateException(
+                "ملف الـ DA المختار ليس الإصدار السادس (XML). الأداة تدعم فقط All-In-One DA بصيغة MTK_DA_v6؛ " +
+                    "ملفات الـ DA القديمة تعمل بمسار مختلف (Send DA1 / Send DA2) وهي غير مدعومة."
+            )
+        }
         appendLog("DA file: ${daFile.versionString} (XML mode: ${daFile.isXmlDa})")
         val entry = daFile.select(mtkBrom.hwCode, mtkBrom.hwVer, mtkBrom.swVer)
         appendLog(
@@ -2811,28 +2896,133 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         da.setupHost()
         appendLog("Uploading DA stage 2 (${da2.size} bytes) to 0x${da2Region.startAddr.toString(16).uppercase()}...")
         da.bootTo(da2Region.startAddr, da2)
-        da.setupHost()
+        // mtkclient upload_da tail: host-capability + hw-init again on the live DA2,
+        // then the USB speed bump, then SLA handling.
+        da.setupHwInit()
+        da.bumpUsbSpeed()
 
         val hw = da.getHwInfo()
-        appendLog("Storage: ${hw.type}, block size ${hw.blockSize}, user area 0x${hw.userSize.toString(16).uppercase()}${if (hw.cid.isNotEmpty()) ", CID ${hw.cid.take(32)}" else ""}")
+        appendLog(
+            storageLine(hw) +
+                if (hw.cid.isNotEmpty()) " | Flash ID: ${hw.cid.take(32)} ${cidAscii(hw.cid)}" else ""
+        )
         da.handleDaSla(da2)
 
         val parts = da.readPartitionTable()
+        appendLog("Partition table : OK [${parts.size}]")
+
+        // Read-only device-info pass (same order the reference tools show):
+        // 1) SLA PROP straight from the agent -- DISABLED means no SLA gate is active.
+        val slaProp = runCatching { da.getSlaPropertyText() }.getOrNull()
+        appendLog(
+            "SLA PROP : " + (slaProp?.uppercase() ?: "NOT REPORTED") +
+                (if (slaProp != null && slaProp.contains("DISABLED", true)) "  (معطل)" else "")
+        )
+        // 2) Android build properties read from build.prop data on the flash (read-only).
+        val props = runCatching { da.readDeviceProps(parts) }.getOrElse {
+            appendLog("Reading Device Info : failed -- ${it.message ?: "read error"}")
+            emptyMap()
+        }
+        if (props.isNotEmpty()) {
+            appendLog("Reading Device Info : OK [${props["fs"] ?: "UNKNOWN FS"}]")
+            deviceInfoLines(props).forEach { appendLog(it) }
+        } else {
+            appendLog("Reading Device Info : لم تُعثر على خصائص داخل النطاق المفحوص (قراءة فقط، غير مؤثرة)")
+        }
+
         mtkDa = da
         mtkDaFile = daFile
         mtkDaRaw = daRaw
         mtkPartitions = parts
+        val info = buildString {
+            append(mtkBrom.describe())
+            append("\nActive Sec Flag : ")
+            append(
+                buildList {
+                    if (mtkBrom.targetConfig.sbc) add("SBC")
+                    if (mtkBrom.targetConfig.sla) add("SLA")
+                    if (mtkBrom.targetConfig.daa) add("DAA")
+                    if (mtkBrom.targetConfig.cert) add("CERT")
+                }.joinToString(",").ifEmpty { "none" }
+            )
+            append("\nSLA PROP : ")
+            append(slaProp?.uppercase() ?: "NOT REPORTED")
+            append("\n")
+            append(storageLine(hw))
+            if (hw.cid.isNotEmpty()) append(" | Flash ID: ${hw.cid.take(32)} ${cidAscii(hw.cid)}")
+            deviceInfoLines(props).forEach {
+                append("\n")
+                append(it)
+            }
+        }
         _uiState.update {
             it.copy(
                 x135gConnected = true,
                 x135gDaReady = true,
                 x135gHwCode = mtkBrom.hwCode,
-                x135gInfoText = mtkBrom.describe() + " | Storage: ${hw.type}",
+                x135gInfoText = info,
                 x135gPartitions = parts,
                 x135gSelectedPartition = ""
             )
         }
         appendLog("X135G ready: ${parts.size} partitions read. FRP / format / read / write are available now.")
+    }
+
+    /** "- Storage : LU0: 4.00MB | LU1: 4.00MB | LU2: 59.59GB" (UFS) or the eMMC equivalent. */
+    private fun storageLine(hw: MtkDaXml.StorageInfo): String {
+        val b1 = if (hw.boot1Size > 0) formatBytes(hw.boot1Size) else "n/a"
+        val b2 = if (hw.boot2Size > 0) formatBytes(hw.boot2Size) else "n/a"
+        val user = if (hw.userSize > 0) formatBytes(hw.userSize) else "n/a"
+        return when {
+            hw.type.equals("UFS", true) -> "- Storage : LU0: $b1 | LU1: $b2 | LU2: $user"
+            hw.type.equals("EMMC", true) -> "- Storage : BOOT1: $b1 | BOOT2: $b2 | USER: $user"
+            else -> "- Storage : ${hw.type} | USER: $user"
+        }
+    }
+
+    /** Decodes the printable ASCII embedded in the flash CID (UFS IDs read as plain text,
+     *  e.g. 4B4D3550... -> "KM5P9001DM-B424"). */
+    private fun cidAscii(cid: String): String {
+        val clean = cid.trim().removePrefix("0x")
+        if (clean.length < 16 || clean.any { Character.digit(it, 16) < 0 }) return ""
+        val sb = StringBuilder()
+        for (chunk in clean.chunked(2)) {
+            val v = chunk.toIntOrNull(16) ?: continue
+            val c = v.toChar()
+            if (c in '!'..'~') sb.append(c)
+        }
+        val ascii = sb.toString().trim()
+        return if (ascii.length >= 4) "($ascii)" else ""
+    }
+
+    /** Formats the device-info fields found on the flash (reference-tool style lines). */
+    private fun deviceInfoLines(props: Map<String, String>): List<String> {
+        val lines = mutableListOf<String>()
+        props["marketName"]?.let { lines.add("- Market Name : $it") }
+        props["model"]?.let { lines.add("- Model : $it") }
+        props["manufacturer"]?.let { lines.add("- Manufacturer : $it") }
+        props["brand"]?.let { lines.add("- Brand : $it") }
+        props["device"]?.let { lines.add("- Device : $it") }
+        props["product"]?.let { lines.add("- Product : $it") }
+        props["android"]?.let { android ->
+            var line = "- Android Version : $android"
+            props["sdk"]?.let { line += " [SDK:$it]" }
+            props["oneui"]?.let { line += " [ONEUI:${formatOneUi(it)}]" }
+            lines.add(line)
+        }
+        props["securityPatch"]?.let { lines.add("- Security Patch : $it") }
+        props["buildId"]?.let { lines.add("- Build ID : $it") }
+        props["displayId"]?.let { lines.add("- Display ID : $it") }
+        props["buildDate"]?.let { lines.add("- Build Date : $it") }
+        props["fingerprint"]?.let { lines.add("- Fingerprint : $it") }
+        return lines
+    }
+
+    /** OneUI compact code (e.g. "80000") -> "8.0.0"; anything else passes through. */
+    private fun formatOneUi(raw: String): String {
+        val n = raw.toLongOrNull() ?: return raw
+        if (n < 10000) return raw
+        return "${n / 10000}.${(n / 100) % 100}.${n % 100}"
     }
 
     private fun x135gDaOrThrow(): MtkDaXml =

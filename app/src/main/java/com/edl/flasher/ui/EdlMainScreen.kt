@@ -671,6 +671,7 @@ fun EdlMainScreen(
     onX135gEraseFrp: () -> Unit,
     onX135gFormatWipe: () -> Unit,
     onX135gReboot: () -> Unit,
+    onX135gResolveDaDialog: (Boolean) -> Unit,
     onToggleEmbeddedFirmware: (Boolean) -> Unit,
     onForceBrom: () -> Unit,
     onFixHandshake: () -> Unit,
@@ -795,6 +796,7 @@ fun EdlMainScreen(
                 onPickDa = onX135gPickDa,
                 onPickAuth = onX135gPickAuth,
                 onPickPreloader = onX135gPickPreloader,
+                onResolveDaDialog = onX135gResolveDaDialog,
                 onToggleSlaBypass = onX135gToggleSlaBypass,
                 onSelectPartition = onX135gSelectPartition,
                 onReadPartition = onX135gReadPartition,
@@ -1702,6 +1704,7 @@ private fun X135GTab(
     onPickDa: () -> Unit,
     onPickAuth: () -> Unit,
     onPickPreloader: () -> Unit,
+    onResolveDaDialog: (Boolean) -> Unit,
     onToggleSlaBypass: (Boolean) -> Unit,
     onSelectPartition: (String) -> Unit,
     onReadPartition: (String) -> Unit,
@@ -1715,6 +1718,19 @@ private fun X135GTab(
     var confirmFrp by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
     val selected = state.x135gSelectedPartition
+
+    // DA v6 gate dialog: the tool accepts ONLY MTK All-In-One DA v6 (XML mode). Legacy
+    // agents would need the SEND_DA1 / SEND_DA2 flow, which is not implemented here.
+    state.x135gDaDialog?.let { dlg ->
+        YASConfirmDialog(
+            title = if (dlg.accepted) "ملف DA v6 — مقبول" else "ملف DA غير مدعوم",
+            message = dlg.message,
+            confirmText = "موافق",
+            danger = !dlg.accepted,
+            onConfirm = { onResolveDaDialog(dlg.accepted) },
+            onDismiss = { onResolveDaDialog(dlg.accepted) }
+        )
+    }
 
     if (confirmErase != null) {
         val target = state.x135gPartitions.firstOrNull { it.name == confirmErase }
@@ -1835,7 +1851,8 @@ private fun X135GTab(
             if (state.x135gInfoText.isNotBlank()) {
                 YText(state.x135gInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
             }
-            Hint("النتيجة: الاتصال بجهاز X135G في وضع BROM أو Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل (Preloader)، أو امسك Vol+ / Vol- وأوصل الكابل (BROM). لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق. للأجهزة المقفولة بـ SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader للجهاز (زي ملف preloader من الفيرموير) -- الأداة تقلع الـ preloader الأول (mtkclient-style) وتكمل رفع الـ DA من خلاله. ملفات الـ DA والـ Auth والـ Preloader كلها اختيارية يدويًا.")
+            Hint("شرح الأزرار:\n• DA File — اختيار ملف DA (إجباري). الأداة تقبل فقط ملفات All-In-One DA الإصدار السادس (MTK_DA_v6 / XML) وترفض الباقي برسالة واضحة.\n• Auth File — اختياري: مطلوب فقط لو الجهاز شغال بحماية DAA.\n• Preloader File — اختياري: ملف preloader الجهاز (من الفيرموير) للتخطي على الأجهزة المقفولة SLA/DAA.\n• SLA BYPASS — تشغيل/إيقاف: مع ملف Preloader يقلّع الـ preloader الأول ويتخطى الحماية.\n• Connect — الاتصال بوضع BROM أو Preloader وقراءة كل المعلومات وجدول الأقسام.")
+            Hint("خطوات الاتصال: 1) اقفل الجهاز تمامًا وأوصل الكابل (Preloader) أو امسك Vol+ / Vol- وأوصل الكابل (BROM). 2) اختار ملف DA v6. 3) دوس Connect. لو طلع DAA اختار ملف Auth، ولو الجهاز مقفول SLA فعّل SLA BYPASS واختار ملف Preloader.")
         }
 
         YASCard(
@@ -1927,7 +1944,7 @@ private fun X135GTab(
                 style = BtnStyle.Secondary,
                 enabled = state.x135gDaReady && !state.isBusy
             )
-            Hint("Erase FRP — النتيجة: مسح قسم FRP نهائيًا فلا يظهر طلب الحساب السابق. Format (via misc) — النتيجة: كتابة إشارة boot-recovery في قسم misc وإعادة تشغيل الجهاز، فمسح بيانات المستخدم يتم بواسطة الريكفري نفسه بأمان ثم reboot. Reboot — النتيجة: إعادة تشغيل عادية. الوضع المطلوب: جهاز متصل.")
+            Hint("شرح الأزرار:\n• Erase FRP — مسح قسم frp نهائيًا فلا يظهر طلب الحساب السابق.\n• Format (via misc) — فورمات آمن: بيكتب إشارة boot-recovery في قسم misc ويعيد التشغيل، فالريكفري نفسه بيعمل فورمات كامل.\n• Reboot — إعادة تشغيل عادية للجهاز.\nالوضع المطلوب: جهاز متصل.")
         }
     }
 }
@@ -3681,19 +3698,25 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
     ExplainSection(
         title = "تبويب X135G (MTK BROM / Preloader -- Galaxy Tab A11 / SM-X135G)",
         body = """
-التبويب ده مخصوص لأجهزة MTK (منها Samsung Galaxy Tab A11 / SM-X135G اللي شريحتها MediaTek Helio G99)، وبيشتغل في وضع Preloader أو وضع BROM بنفس بروتوكول mtkclient.
+التبويب ده مخصوص لأجهزة MTK (منها Samsung Galaxy Tab A11 / SM-X135G اللي شريحتها MediaTek Helio G99)، وبيشتغل في وضع Preloader أو وضع BROM بنفس بروتوكول mtkclient، وبيقرا معلومات أي جهاز MTK طالما اختاره ملف DA مناسب لشريحته.
 
-## تجهيز الجهاز والاتصال
-1. اقفل الجهاز تمامًا (شاشة مطفية خالص) وأوصل الكابل: هيشتغل في وضع Preloader.
-2. لو عايز وضع BROM: امسك Vol+ و Vol- (أو كل الأزرار) وأنت واصّل الكابل.
-3. افتح تبويب X135G واضغط "Connect (BROM / Preloader)" — التطبيق بيعمل handshake وبيقري HW code وMEID وحالة الحماية، وبرفع الـ DA المدمج (MTK_DA_V6.bin وبيعمل setup للـ XML DA ويقرا جدول الأقسام كامل.
-4. لو الجهاز طلب مصادقة DAA: اختار ملف الـ Auth بتاع الجهاز من الزرار اللي فوق قبل الاتصال.
+## ملف الـ DA (إجباري)
+1. الأداة مش بتاجي معاها ملف DA — لازم تختاره بنفسك بزرار "DA File".
+2. الأداة بتقبل فقط ملفات All-In-One DA الإصدار السادس (MTK_DA_v6 / وضع XML).
+3. أول ما تختار الملف هيظهر حوار: لو الملف v6 سليم يظهر معاه رقم إصداره وشرائح الموجودة جواه، ولو الملف قديم (Legacy) أو مش ملف DA يظهر رفض بتفسير واضح — لأن ملفات الـ DA القديمة بتشتغل بمسار مختلف تمامًا (Send DA1 / Send DA2 / Setup DA Environment / DA Extensions) والأداة مش بتدعم المسار ده.
+4. ملف DA واحد بيدعم شرائح كتير، فمش محتاج ملفات تانية غيره — لو شريحة جهازك مش موجودة جوا الملف، هستخدم ملف DA تاني فيه شريحتك.
 
-## الملفات اللي تختارها يدويًا
-• "DA File": الـ Download Agent — الافتراضي ملف مدمج جوه التطبيق MTK_DA_V6.bin وبيغطي شريحة Helio G99 (HW code 0x1208) وغيرها من شرائح MTK الحديثة. لو عندك DA مخصوص للجهاز اختاره من هنا.
-• "Auth File": اختياري — المطلوب فقط لو الجهاز شغال بحماية DAA ورفض الـ DA العادي.
-• "Preloader File": اختياري — ملف الـ preloader بتاع الجهاز (زي اللي بييجي مع الفيرموير). لو الجهاز مقفول بـ SLA/DAA وبـ DA العادي مش بيرضى، الأداة بتقلع الـ preloader ده الأول (SEND_DA + JUMP_DA بنفس أسلوب mtkclient) وبتكمل رفع الـ DA من خلاله وبيه هو شغال — دي أشهر طريقة للتخطي.
-• "SLA BYPASS": زرار تشغيل/إيقاف — لما يكون ON، الاتصال بيجرب يرفع الملفات على طول من غير ما يجرب مفاتيح SLA المدمجة الأول، ولو الجهاز رفض (0x1D0D) بيجرب قاعدة المفاتيح تلقائيًا. ممكن يسرّع الاتصال على الأجهزة غير المقفولة، ومع ملف Preloader بيكون هو مسار تخطي SLA/DAA.
+## الاتصال وقراءة المعلومات
+1. اقفل الجهاز تمامًا وأوصل الكابل (وضع Preloader)، أو امسك Vol+ و Vol- وأنت بتوصل الكابل (وضع BROM).
+2. اختار ملف DA v6 من زرار "DA File".
+3. دوس "Connect (BROM / Preloader)" — الأداة تعمل handshake وتقرا بالترتيب: Chipset ID (رمز الشريحة)، MEID، Active Sec Flag (حالة الحماية SBC / SLA / DAA)، ثم تقلع الـ DA وتقرا SLA PROP (لو مكتوب DISABLED يبقى الحماية معطلة)، والفلاشة اللي على الجهاز (نوعها وأحجام أقسامها ورقمها التسلسلي Flash ID)، وجدول الأقسام كامل، ثم Read Device Info: الموديل والمصنع وإصدار الأندرويد ورقعة الأمان وBuild ID والـ Fingerprint — بتتقرا من build.prop المكتوبة على الفلاشة نفسها.
+4. كل المعلومات دي بتظهر في السجل وفي لوحة المعلومات فوق الأزرار.
+
+## ملفات اختيارية
+• "Auth File": مطلوب فقط لو الجهاز شغال بحماية DAA ورفض الـ DA.
+• "Preloader File": ملف الـ preloader بتاع الجهاز (من الفيرموير) — للأجهزة المقفولة SLA/DAA: الأداة بتقلع الـ preloader الأول وتكمل رفع الـ DA من خلاله (طريقة التخطي المعروفة).
+• "SLA BYPASS": تشغيل/إيقاف — مع ملف Preloader بيكون هو مسار التخطي؛ وبدونه الأداة بتجرب قاعدة المفاتيح المدمجة الأول.
+! الأداة بتدعم أي جهاز MTK بنفس الملفات دي — مفيش أي ملف إضافي مطلوب غير ملف DA المناسب للشريحة.
 
 ## العمليات
 • قائمة الأقسام: بيقرا جدول الأقسام كامل من الـ DA — دوّر على القسم واضغط عليه.
@@ -3701,9 +3724,9 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 • "Write image": يكتب صورة (image) على القسم المحدد — لازم حجم الصورة أقل من أو يساوي حجم القسم.
 • "Erase": يمسح القسم المحدد نهائيًا.
 • "Erase FRP": يمسح قسم frp — بعد كده الجهاز مش هيطلب حساب جوجل القديم.
-• "Format (via misc)": الفورمات بيتم بطريقة تعديل misc — يكتب إشارة boot-recovery في قسم misc ويعيد تشغيل الجهاز، فالريكفري بتاع الجهاز نفسه يعمل فورمات كامل ويعيد بناء المساحة — دي أسلم طريقة للفورمات على MTK.
+• "Format (via misc)": فورمات آمن — يكتب إشارة boot-recovery في قسم misc ويعيد التشغيل، فالريكفري بتاع الجهاز نفسه يعمل فورمات كامل.
 • "Reboot": يعيد تشغيل الجهاز للوضع العادي.
-! متفصلش الكابل أثناء أي عملية. الفورمات بيمسح كل بيانات المستخدم — خد نسخة احتياطية من الأقسام المهمة الأول بـ Read to file.
+! متفصلش الكابل أثناء أي عملية، وخد نسخة احتياطية من الأقسام المهمة بـ Read to file قبل أي كتابة أو مسح.
 """.trimIndent()
     ),
     ExplainSection(
