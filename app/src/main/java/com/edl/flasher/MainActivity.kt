@@ -226,6 +226,7 @@ class MainActivity : ComponentActivity() {
                     onX135gEraseFrp = viewModel::x135gEraseFrp,
                     onX135gFormatWipe = viewModel::x135gFormatWipe,
                     onX135gReboot = viewModel::x135gReboot,
+                    onX135gResolveDaDialog = viewModel::x135gResolveDaDialog,
                     onToggleEmbeddedFirmware = viewModel::setUseEmbeddedFirmware,
                     onForceBrom = viewModel::t509ForceBrom,
                     onFixHandshake = viewModel::t509FixHandshake,
