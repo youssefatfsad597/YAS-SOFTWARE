@@ -84,6 +84,8 @@ class MtkDaXml(
         val cid: String = ""
     ) {
         val partType: String get() = if (type.equals("UFS", ignoreCase = true)) PART_UFS_LUA2 else PART_EMMC_USER
+        /** Gate 0 "Save EMI preloader from device": boot0 = UFS LUN0 / eMMC BOOT1. */
+        val boot1PartType: String get() = if (type.equals("UFS", ignoreCase = true)) PART_UFS_LUA0 else PART_EMMC_BOOT1
     }
 
     var storage: StorageInfo = StorageInfo(type = "UNKNOWN", blockSize = 512)
