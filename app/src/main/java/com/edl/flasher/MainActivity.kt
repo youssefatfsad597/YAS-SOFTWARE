@@ -196,6 +196,17 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Gate 4 ("Write BCB / RO / MISC / PARA") verified raw-image picker.
+                var pendingX135gRaw by remember { mutableStateOf<String?>(null) }
+                val x135gRawImagePicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    val name = pendingX135gRaw
+                    if (uri != null && name != null) {
+                        viewModel.x135gWriteRawVerified(name, uri)
+                    }
+                }
+
                 EdlMainScreen(
                     state = state,
                     onConnectUsb = viewModel::connectUsb,
@@ -227,6 +238,18 @@ class MainActivity : ComponentActivity() {
                     onX135gFormatWipe = viewModel::x135gFormatWipe,
                     onX135gReboot = viewModel::x135gReboot,
                     onX135gResolveDaDialog = viewModel::x135gResolveDaDialog,
+                    onX135gSetEmiMode = viewModel::setX135gEmiMode,
+                    onX135gSaveEmiPreloader = viewModel::x135gSaveEmiPreloader,
+                    onX135gShowCacheFolder = viewModel::x135gShowCacheFolder,
+                    onX135gResolveEmiDialog = viewModel::x135gResolveEmiDialog,
+                    onX135gReadBcb = viewModel::x135gReadBcb,
+                    onX135gWriteBcb = viewModel::x135gWriteBcb,
+                    onX135gBackupToCache = viewModel::x135gBackupPartitionToCache,
+                    onX135gEraseRaw = viewModel::x135gEraseRawVerified,
+                    onX135gPickRawImage = { name ->
+                        pendingX135gRaw = name
+                        x135gRawImagePicker.launch(arrayOf("*/*"))
+                    },
                     onToggleEmbeddedFirmware = viewModel::setUseEmbeddedFirmware,
                     onForceBrom = viewModel::t509ForceBrom,
                     onFixHandshake = viewModel::t509FixHandshake,
