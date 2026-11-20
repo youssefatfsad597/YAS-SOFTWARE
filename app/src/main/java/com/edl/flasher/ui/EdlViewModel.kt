@@ -3,6 +3,7 @@ package com.edl.flasher.ui
 import android.app.Application
 import android.hardware.usb.UsbDevice
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -29,6 +30,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.text.SimpleDateFormat
@@ -94,6 +96,14 @@ data class EdlUiState(
     val x135gPreloaderUri: Uri? = null,
     val x135gPreloaderName: String = "Preloader File (optional): Not Selected",
     val x135gSlaBypass: Boolean = false,
+    // Gate 0 -- "Use EMI preloader from device": connection mode ("device" | "file"), the
+    // BROM-fallback dialog, and the device preloader cached by "Save EMI preloader".
+    val x135gEmiMode: String = "device",
+    val x135gEmiDialog: DaDialog? = null,
+    val x135gEmiSavedPath: String = "",
+    val x135gEmiInfoText: String = "",
+    // Gate 4 -- parsed bootloader_message of misc (BCB tab display).
+    val x135gBcbInfo: BcbInfo? = null,
     val loaderUri: Uri? = null,
     // Read GPT tab: which built-in loader (or manual file) to upload.
     val gptLoaderChoice: GptLoaderChoice = GptLoaderChoice.X216B,
@@ -246,6 +256,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var mtkDaFile: MtkDaFile? = null
     @Volatile private var mtkDaRaw: ByteArray? = null
     @Volatile private var mtkPartitions: List<MtkPartition> = emptyList()
+    /** Android build props captured at connect -- Gate 3 MDM profile lookup needs the model. */
+    private var mtkLastProps: Map<String, String> = emptyMap()
     @Volatile private var quietInfoRead = false
     private val adbClient = AdbClient(context) { msg -> if (!quietInfoRead) appendLog(msg) }
     private val licenseService by lazy { LicenseService(context) }
@@ -2662,12 +2674,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             if (!parsed.isXmlDa) {
                 DaDialog(
                     false,
-                    "الملف ليس DA الإصدار السادس (وضع XML).\n\n" +
+                    "الملف ليس DA الإصدار السادس بوضع XML.\n\n" +
                         "الإصدار المقروء: ${parsed.versionString}\n\n" +
-                        "الأداة تدعم فقط ملفات All-In-One DA بصيغة MTK_DA_v6.\n" +
-                        "ملفات الـ DA القديمة (Legacy) تعمل بمسار مختلف تمامًا " +
-                        "(Send DA1 ثم Send DA2 ثم Setup DA Environment ثم DA Extensions) " +
-                        "وهذا المسار غير مدعوم في الأداة."
+                        "الأداة تدعم فقط ملفات All-In-One DA بصيغة MTK_DA_v6 (XML).\n" +
+                        "ملفات DA القديمة أو المستخرجة (v5 أو ملفات DA1/DA2 منفصلة) تعمل " +
+                        "ببروتوكول ثنائي قديم مختلف ولا تدعم هنا.\n" +
+                        "ملاحظة: مع ملف v6 الأداة تنفذ الخطوات الكاملة:\n" +
+                        "Send DA1 ← Jump ← Setup DA Environment ← Download DA2"
                 )
             } else {
                 val chips = parsed.entries.joinToString("، ") { e ->
@@ -2678,7 +2691,9 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     "تم قبول ملف DA v6 بنجاح.\n\n" +
                         "الملف: $name\n" +
                         "الإصدار: ${parsed.versionString}\n\n" +
-                        "الشرائح المدعومة في الملف (${parsed.entries.size}):\n$chips"
+                        "الشرائح المدعومة في الملف (${parsed.entries.size}):\n$chips\n\n" +
+                        "الاتصال سيمر بنفس خطوات الأدوات الاحترافية:\n" +
+                        "Send DA1 ← Jump ← Setup DA Environment ← Download DA2"
                 )
             }
         } catch (e: Exception) {
@@ -2761,12 +2776,66 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         appendLog("Preloader port reopened: ${describeUsb(target)}.")
     }
 
-    private suspend fun x135gConnectInternal() {
-        val dev = mtkTransport.findMtkDevices().firstOrNull()
-            ?: throw IllegalStateException(
-                "No MTK device on USB. Power the tablet OFF (hold Vol+ / Vol- for BROM), " +
-                    "or boot it to preloader mode, then connect the cable and press Connect again."
+    /** Waits up to [timeoutMs] for an MTK port to appear (mtkclient-style polling), so a
+     *  button pressed while the device is still re-enumerating -- or before the cable is
+     *  plugged at all -- still succeeds once the port shows up. */
+    private suspend fun x135gWaitForDevice(timeoutMs: Long = 30_000L): UsbDevice {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var announced = false
+        while (true) {
+            val dev = runCatching { mtkTransport.findMtkDevices().firstOrNull() }.getOrNull()
+            if (dev != null) return dev
+            if (!announced) {
+                appendLog("No MTK port yet -- waiting up to ${timeoutMs / 1000} s (plug the cable / boot to BROM or preloader mode)...")
+                announced = true
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                throw IllegalStateException(
+                    "No MTK device appeared within ${timeoutMs / 1000} s. Power the tablet OFF " +
+                        "(hold Vol+ / Vol- for BROM), or boot it to preloader mode, connect the cable and try again."
+                )
+            }
+            kotlinx.coroutines.delay(500)
+        }
+    }
+
+    /** Gate 0: uploads a preloader image (the user's external file or the cached EMI dump)
+     *  with SEND_DA (sig_len 0x100 -- the same constant mtkclient uses for preloaders) +
+     *  JUMP_DA, waits for its USB port, and re-handshakes so the DA upload continues
+     *  through the RUNNING preloader. Used by both connection modes. */
+    private suspend fun bootPreloaderBytes(raw: ByteArray) {
+        val pl = MtkPreloaderFile.parse(raw)
+        appendLog(pl.describe())
+        appendLog("Booting the preloader (SEND_DA + JUMP_DA, sig_len 0x100)...")
+        if (!mtkBrom.sendDa(pl.loadAddr, pl.payload.size, 0x100, pl.payload)) {
+            throw IllegalStateException(
+                "SEND_DA (preloader) was rejected even after SLA handling. Power the tablet " +
+                    "completely off, reconnect the cable, and try again."
             )
+        }
+        if (!mtkBrom.jumpDa(pl.loadAddr)) throw IllegalStateException("JUMP_DA (preloader) failed.")
+        appendLog("Preloader is running -- waiting for its USB port to come back...")
+        reopenMtkAfterPreloaderExec()
+        appendLog("Re-handshaking with the running preloader...")
+        if (!mtkBrom.handshake()) {
+            throw IllegalStateException(
+                "Handshake with the running preloader failed. Disconnect, power off, " +
+                    "reconnect and retry (keep SLA BYPASS on)."
+            )
+        }
+        mtkBrom.resetState()
+        mtkBrom.detectBromMode()
+        mtkBrom.getHwCode()
+        appendLog(mtkBrom.describe())
+        runCatching { mtkBrom.getHwSwVer() }
+        // The running preloader gates nothing for the DA upload below -- continue as usual.
+    }
+
+    private suspend fun x135gConnectInternal() {
+        _uiState.update { it.copy(x135gEmiDialog = null) }
+        // Every X135G button tolerates the cable being plugged AFTER the tap: wait up to
+        // 30 s for an MTK port (BROM or preloader) to show up before giving up.
+        val dev = x135gWaitForDevice()
         if (!mtkTransport.ensurePermission(dev)) throw IllegalStateException("USB permission denied for the MTK port.")
         if (!mtkTransport.open(dev)) throw IllegalStateException("Could not open the MTK USB interface (busy).")
 
@@ -2780,6 +2849,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         mtkBrom.resetState()
         mtkBrom.detectBromMode()
         mtkBrom.getHwCode()
+        appendLog("Device Mode: " + if (mtkBrom.isBrom) "BROM mode" else "Preloader mode detected")
+        appendLog("Found port: ${describeUsb(dev)}")
         appendLog(mtkBrom.describe())
         mtkBrom.getTargetConfig()
         runCatching { mtkBrom.getHwSwVer() }
@@ -2804,51 +2875,65 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (mtkBrom.targetConfig.daa) {
             val authUri = _uiState.value.x135gAuthUri
+            if (authUri != null) {
+                appendLog("Auth file: ${queryDisplayName(authUri) ?: authUri.lastPathSegment ?: "auth file"}")
+            }
+            appendLog("DAA: True -- Device is protected!")
             if (authUri == null) {
                 appendLog("WARNING: DAA is enabled and no auth file is selected. If the DA upload is rejected, pick the device's auth file in the tab and reconnect.")
             } else {
                 appendLog("DAA is enabled -- uploading the selected auth file...")
                 val authBytes = openInputStreamOrThrow(authUri).use { it.readBytes() }
                 if (!mtkBrom.sendAuth(authBytes)) {
+                    appendLog("booting device to da: FAIL")
                     throw IllegalStateException("The auth file was rejected by the device.")
                 }
             }
         }
 
-        // Manual preloader boot (SLA/DAA bypass path, mtkclient parse_preloader flow):
-        // upload the user's preloader with SEND_DA (sig_len 0x100, same constant mtkclient
-        // uses for preloaders), JUMP_DA into it, then re-connect to the RUNNING preloader
-        // and continue the normal DA upload through it. A preloader already authenticated
-        // during normal boot, and one with secure-DA verification disabled accepts the DA
-        // without any BROM key -- the classic "Auth Bypass (SLA/DAA)" technique.
-        val preloaderUri = _uiState.value.x135gPreloaderUri
-        if (preloaderUri != null) {
-            val plRaw = openInputStreamOrThrow(preloaderUri).use { it.readBytes() }
-            val pl = MtkPreloaderFile.parse(plRaw)
-            appendLog(pl.describe())
-            appendLog("Booting the preloader (SEND_DA + JUMP_DA, sig_len 0x100)...")
-            if (!mtkBrom.sendDa(pl.loadAddr, pl.payload.size, 0x100, pl.payload)) {
-                throw IllegalStateException(
-                    "SEND_DA (preloader) was rejected even after SLA handling. Power the tablet " +
-                        "completely off, reconnect the cable, and try again."
-                )
+        // ===== Gate 0 -- connection mode ==============================================
+        // "Use EMI preloader from device" (default): in preloader mode the device's OWN
+        // preloader is already running and has initialized DRAM with its own EMI params,
+        // so NO preloader file is needed. In BROM mode the preloader is not running, so
+        // the cached copy saved by "Save EMI preloader from device" is booted (auth/DAA
+        // respected), or the connect aborts with a clear dialog. "External preloader
+        // file" keeps the classic manual flow untouched (mtkclient parse_preloader flow:
+        // SEND_DA sig_len 0x100 + JUMP_DA, then continue the DA upload through the
+        // running preloader -- the classic SLA/DAA "Auth Bypass" path).
+        val emiFromDevice = _uiState.value.x135gEmiMode == "device"
+        if (emiFromDevice && !mtkBrom.isBrom) {
+            appendLog(
+                "Use EMI preloader from device: the device's own preloader is already running " +
+                    "(DRAM initialized by its own EMI) -- no preloader file needed."
+            )
+        } else if (emiFromDevice && mtkBrom.isBrom) {
+            appendLog("BROM mode: the device's own preloader is NOT running, so it cannot be taken from the device right now.")
+            val cached = findCachedEmiPreloader(mtkBrom.hwCode)
+            if (cached == null) {
+                _uiState.update {
+                    it.copy(
+                        x135gEmiDialog = DaDialog(
+                            false,
+                            "الجهاز الآن في وضع BROM -- الـ preloader بتاعه مش شغال، فمش ممكن يُؤخذ من الجهاز في اللحظة دي.\n\n" +
+                                "اختار أحد الحلين:\n" +
+                                "1) وصّل الجهاز في وضع Preloader (اقفله عادي ووصّل الكابل من غير ما تضغط أي زرار) واتصل تاني.\n" +
+                                "2) اختار ملف preloader خارجي من زرار Preloader File واتصل تاني.\n\n" +
+                                "زرار \"Save EMI preloader from device\" بيحفظ نسخة من preloader الجهاز في ذاكرة الأداة: بعد أول حفظ (من اتصال في وضع Preloader)، أي اتصال في وضع BROM هيتقلع من النسخة المحفوظة تلقائيًا من غير أي ملف خارجي."
+                        )
+                    )
+                }
+                appendLog("Connect aborted: BROM mode with no cached EMI preloader and no external preloader file.")
+                runCatching { mtkTransport.close() }
+                return
             }
-            if (!mtkBrom.jumpDa(pl.loadAddr)) throw IllegalStateException("JUMP_DA (preloader) failed.")
-            appendLog("Preloader is running -- waiting for its USB port to come back...")
-            reopenMtkAfterPreloaderExec()
-            appendLog("Re-handshaking with the running preloader...")
-            if (!mtkBrom.handshake()) {
-                throw IllegalStateException(
-                    "Handshake with the running preloader failed. Disconnect, power off, " +
-                        "reconnect and retry (keep SLA BYPASS on)."
-                )
+            appendLog("Booting the cached EMI preloader: ${cached.name} (DAA auth respected)...")
+            bootPreloaderBytes(cached.readBytes())
+        } else {
+            val preloaderUri = _uiState.value.x135gPreloaderUri
+            if (preloaderUri != null) {
+                val plRaw = openInputStreamOrThrow(preloaderUri).use { it.readBytes() }
+                bootPreloaderBytes(plRaw)
             }
-            mtkBrom.resetState()
-            mtkBrom.detectBromMode()
-            mtkBrom.getHwCode()
-            appendLog(mtkBrom.describe())
-            runCatching { mtkBrom.getHwSwVer() }
-            // The running preloader gates nothing for the DA upload below -- continue as usual.
         }
 
         // Download Agent: MANUAL SELECTION ONLY -- no DA file is bundled with the app.
@@ -2862,8 +2947,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         val daFile = MtkDaFile.parse(daRaw)
         if (!daFile.isXmlDa) {
             throw IllegalStateException(
-                "ملف الـ DA المختار ليس الإصدار السادس (XML). الأداة تدعم فقط All-In-One DA بصيغة MTK_DA_v6؛ " +
-                    "ملفات الـ DA القديمة تعمل بمسار مختلف (Send DA1 / Send DA2) وهي غير مدعومة."
+                "ملف الـ DA المختار ليس الإصدار السادس بوضع XML. الأداة تدعم فقط All-In-One DA بصيغة MTK_DA_v6؛ " +
+                    "ملفات DA القديمة أو المستخرجة (v5 أو DA1/DA2 منفصلة) تعمل ببروتوكول ثنائي مختلف غير مدعوم هنا."
             )
         }
         appendLog("DA file: ${daFile.versionString} (XML mode: ${daFile.isXmlDa})")
@@ -2879,27 +2964,39 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
         appendLog("Uploading DA stage 1 (${da1.size} bytes) to 0x${da1Region.startAddr.toString(16).uppercase()}...")
         if (!mtkBrom.sendDa(da1Region.startAddr, da1.size, da1Region.sigLen, da1)) {
+            appendLog("Downloading DA file... [FAIL]")
             throw IllegalStateException(
                 "SEND_DA (stage 1) was rejected. If the port needs an auth file, pick it in the tab; " +
                     "for SLA/DAA-locked devices enable SLA BYPASS and pick the device's preloader file, then retry."
             )
         }
+        appendLog("Downloading DA file... [OK]")
         appendLog("Stage 1 uploaded -- jumping to 0x${da1Region.startAddr.toString(16).uppercase()}...")
-        if (!mtkBrom.jumpDa(da1Region.startAddr)) throw IllegalStateException("JUMP_DA (stage 1) failed.")
+        if (!mtkBrom.jumpDa(da1Region.startAddr)) {
+            appendLog("Jumping To 0x${da1Region.startAddr.toString(16).uppercase()}: FAIL")
+            throw IllegalStateException("JUMP_DA (stage 1) failed.")
+        }
+        appendLog("Jumping To 0x${da1Region.startAddr.toString(16).uppercase()}: OK")
 
         val progress: (Long, Long) -> Unit = { done, total ->
             setTaskProgress(if (total > 0) done.toFloat() / total else 0f)
         }
         val da = MtkDaXml(mtkTransport, ::appendLog, progress)
-        da.expectStart()
-        da.setupEnv()
-        da.setupHost()
-        appendLog("Uploading DA stage 2 (${da2.size} bytes) to 0x${da2Region.startAddr.toString(16).uppercase()}...")
-        da.bootTo(da2Region.startAddr, da2)
-        // mtkclient upload_da tail: host-capability + hw-init again on the live DA2,
-        // then the USB speed bump, then SLA handling.
-        da.setupHwInit()
-        da.bumpUsbSpeed()
+        try {
+            da.expectStart()
+            da.setupEnv()
+            da.setupHost()
+            appendLog("Uploading DA stage 2 (${da2.size} bytes) to 0x${da2Region.startAddr.toString(16).uppercase()}...")
+            da.bootTo(da2Region.startAddr, da2)
+            // mtkclient upload_da tail: host-capability + hw-init again on the live DA2,
+            // then the USB speed bump, then SLA handling.
+            da.setupHwInit()
+            da.bumpUsbSpeed()
+        } catch (e: Exception) {
+            appendLog("booting device to da: FAIL -- ${e.message ?: "error"}")
+            throw e
+        }
+        appendLog("booting device to da: OK")
 
         val hw = da.getHwInfo()
         appendLog(
@@ -2910,6 +3007,10 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
         val parts = da.readPartitionTable()
         appendLog("Partition table : OK [${parts.size}]")
+        // Gate 2 -- read-only GPT sanity checks + the partition-presence report the
+        // service gates rely on. Zero writes.
+        runCatching { verifyGate2(da, parts) }
+            .onFailure { appendLog("GPT verification : FAILED -- ${it.message}") }
 
         // Read-only device-info pass (same order the reference tools show):
         // 1) SLA PROP straight from the agent -- DISABLED means no SLA gate is active.
@@ -2934,6 +3035,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         mtkDaFile = daFile
         mtkDaRaw = daRaw
         mtkPartitions = parts
+        mtkLastProps = props
         val info = buildString {
             append(mtkBrom.describe())
             append("\nActive Sec Flag : ")
@@ -3025,8 +3127,39 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         return "${n / 10000}.${(n / 100) % 100}.${n % 100}"
     }
 
+    /** Gate 2 -- read-only GPT sanity verification (primary header parse + CRC, backup
+     *  header parse + entry-array match, every extent inside the user area) plus the
+     *  presence report for the partitions the service gates touch. Zero writes. */
+    private fun verifyGate2(da: MtkDaXml, parts: List<MtkPartition>) {
+        val user = da.storage.userSize
+        val primary = da.readFlash(da.storage.partType, 0, 34L * 512)
+        val winStart = MtkGptVerify.backupWindowStart(user)
+        val backup = if (user > 33L * 512) {
+            da.readFlash(da.storage.partType, winStart, user - winStart)
+        } else ByteArray(0)
+        MtkGptVerify.verify(primary, backup, MtkGptVerify.backupHeaderOffset(user) - winStart, parts, user)
+            .forEach { appendLog(it) }
+        val wanted = listOf("frp", "misc", "userdata", "para", "ro")
+        appendLog(
+            "Gate targets : " + wanted.joinToString(" | ") { n ->
+                "$n ${if (parts.any { it.name.equals(n, true) }) "OK" else "MISSING"}"
+            }
+        )
+    }
+
     private fun x135gDaOrThrow(): MtkDaXml =
-        mtkDa ?: throw IllegalStateException("Not connected. Connect from the X135G tab first (Connect button).")
+        mtkDa ?: throw IllegalStateException("Not connected. Connect from the X135G tab first (Boot Device / Read Info button).")
+
+    /** Every X135G operation boots on demand: with no live DA session it runs the full
+     *  BROM/preloader connect flow (which itself waits up to 30 s for the MTK port), so
+     *  any button pressed before the cable is plugged still succeeds once the device
+     *  shows up. The connect flow also (re)fills the Device Identity panel. */
+    private suspend fun x135gEnsureDa(): MtkDaXml {
+        mtkDa?.let { return it }
+        appendLog("No active DA session -- booting the device automatically (Boot Device / Read Info flow, waits up to 30 s for the port)...")
+        x135gConnectInternal()
+        return mtkDa ?: throw IllegalStateException("The DA did not come up; see the log above for the failure reason.")
+    }
 
     private fun x135gPartitionOrThrow(name: String): MtkPartition =
         mtkPartitions.firstOrNull { it.name.equals(name, ignoreCase = true) }
@@ -3035,7 +3168,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     /** Reads a whole partition (streamed, never fully buffered) to a SAF document. */
     fun x135gSavePartition(name: String, destUri: Uri) {
         runTask("X135G: Read partition '$name'") {
-            val da = x135gDaOrThrow()
+            val da = x135gEnsureDa()
             val part = x135gPartitionOrThrow(name)
             appendLog("Reading '${part.name}' (${formatBytes(part.sizeBytes)} at 0x${part.startByte.toString(16).uppercase()})...")
             context.contentResolver.openOutputStream(destUri, "w")?.use { out ->
@@ -3045,12 +3178,22 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Writes a partition image file (padded to 512-byte blocks) into its partition. */
+    /** Writes a partition image file (padded to 512-byte blocks) into its partition.
+     *  The image size is probed via SAF BEFORE reading it into memory (crash guard). */
     fun x135gWritePartition(name: String, imageUri: Uri) {
         runTask("X135G: Write partition '$name'") {
             requireOperationAuthorized("flash_partition")
-            val da = x135gDaOrThrow()
+            val da = x135gEnsureDa()
             val part = x135gPartitionOrThrow(name)
+            val cap = minOf(part.sizeBytes, 512L * 1024 * 1024)
+            val declared = queryUriSize(imageUri)
+            if (declared != null && declared > cap) {
+                throw IllegalStateException(
+                    "Image (${formatBytes(declared)}) is larger than partition '${part.name}' " +
+                        "(${formatBytes(part.sizeBytes)})" +
+                        (if (part.sizeBytes > cap) " -- and above the ${formatBytes(cap)} write cap of this flow" else "") + "."
+                )
+            }
             val data = openInputStreamOrThrow(imageUri).use { it.readBytes() }
             if (data.isEmpty()) throw IllegalStateException("The selected image file is empty.")
             if (data.size.toLong() > part.sizeBytes) {
@@ -3071,7 +3214,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     fun x135gErasePartition(name: String) {
         runTask("X135G: Erase partition '$name'") {
             requireOperationAuthorized("erase_partition")
-            val da = x135gDaOrThrow()
+            val da = x135gEnsureDa()
             val part = x135gPartitionOrThrow(name)
             appendLog("Erasing '${part.name}' (${formatBytes(part.sizeBytes)})...")
             da.erasePartition(part.name)
@@ -3079,16 +3222,14 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** FRP removal on MTK: erase the device's own frp partition through the DA. */
+    /** FRP removal on MTK: erase the device's own frp partition through the DA. Boots the
+     *  device on demand (waits up to 30 s for the port) if no DA session is live. */
     fun x135gEraseFrp() {
-        val target = mtkPartitions.firstOrNull { it.name.equals("frp", ignoreCase = true) }
-        if (target == null) {
-            appendLog("ERROR: No 'frp' partition found. Press Connect first so the partition table is read.")
-            return
-        }
         runTask("X135G: Erase FRP") {
             requireOperationAuthorized("flash_frp")
-            val da = x135gDaOrThrow()
+            val da = x135gEnsureDa()
+            val target = mtkPartitions.firstOrNull { it.name.equals("frp", ignoreCase = true) }
+                ?: throw IllegalStateException("No 'frp' partition found in the device's partition table.")
             appendLog("Erasing the FRP partition (${formatBytes(target.sizeBytes)})...")
             runCatching { da.erasePartition(target.name) }
                 .onFailure {
@@ -3099,18 +3240,33 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Factory reset the mtkclient way: write a boot-recovery BCB into misc, reboot, and
-     *  let the tablet's own recovery wipe + rebuild userdata at its full size. */
+    /** Format = the verified BCB step only: backup misc, write the AOSP bootloader_message
+     *  (command "boot-recovery" + --wipe_data), READ BACK to verify, then reboot -- the
+     *  tablet's own recovery wipes + rebuilds userdata at full size. (The Patch MDM step
+     *  was removed for now; FRP has its own button.) Boots on demand like every op. */
     fun x135gFormatWipe() {
-        if (mtkPartitions.none { it.name.equals("misc", ignoreCase = true) }) {
-            appendLog("ERROR: No 'misc' partition found. Press Connect first so the partition table is read.")
-            return
-        }
-        runTask("X135G: Format (via misc)") {
+        runTask("X135G: Format (BCB -> misc + reboot)") {
+            val t0 = System.currentTimeMillis()
             requireOperationAuthorized("factory_reset")
-            val da = x135gDaOrThrow()
-            da.formatViaMisc(mtkPartitions)
-            appendLog("The tablet now boots into recovery and wipes all user data by itself.")
+            val da = x135gEnsureDa()
+            val part = x135gPartitionOrThrow("misc")
+            val (command, recovery) = MtkBcb.presetFactoryReset()
+            appendLog("Format... (misc: command=\"$command\")")
+            val img = MtkBcb.build(command, recovery)
+            if (img.size > part.sizeBytes) throw IllegalStateException("misc partition smaller than the 2 KB BCB.")
+            val original = da.readFlash(da.storage.partType, part.startByte, MtkBcb.SIZE.toLong())
+            val backup = File(mtkCacheDir(), "misc_bcb_backup_${System.currentTimeMillis()}.bin")
+            backup.writeBytes(original)
+            da.writeFlash(da.storage.partType, part.startByte, img)
+            val parsed = MtkBcb.parse(da.readFlash(da.storage.partType, part.startByte, MtkBcb.SIZE.toLong()))
+            if (parsed == null || parsed.command != command) {
+                throw IllegalStateException("BCB read-back does not show the written command -- FAILED (original misc saved as ${backup.name}).")
+            }
+            appendLog("Format... [OK] (verified: magic + command read back; original misc backed up as ${backup.name})")
+            appendLog("Rebooting to apply the BCB flag -- the tablet's own recovery wipes ALL user data...")
+            da.reboot()
+            appendLog("Reboot OK")
+            appendLog("All Tasks Completed -- Elapsed ${fmtElapsed(System.currentTimeMillis() - t0)}")
             // The DA session is gone after the reboot.
             x135gResetSessionState()
         }
@@ -3118,10 +3274,236 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     fun x135gReboot() {
         runTask("X135G: Reboot") {
-            val da = x135gDaOrThrow()
+            val da = x135gEnsureDa()
             appendLog("Rebooting the tablet to normal mode...")
             da.reboot()
             x135gResetSessionState()
+        }
+    }
+
+    // ==============================================================================
+    // Gate 0 -- "Use EMI preloader from device": cache + save + show-folder
+    // ==============================================================================
+
+    private fun mtkCacheDir(): File = File(context.filesDir, "mtk_cache").apply { mkdirs() }
+
+    /** Newest cached device preloader matching the HW code (saved by "Save EMI preloader
+     *  from device"). Naming: <model>_0x<hwcode>_emi_preloader.bin */
+    private fun findCachedEmiPreloader(hwCode: Int): File? {
+        val suffix = "_0x${hwCode.toString(16)}_emi_preloader.bin"
+        return mtkCacheDir().listFiles()
+            ?.filter { it.name.lowercase().endsWith(suffix.lowercase()) }
+            ?.maxByOrNull { it.lastModified() }
+    }
+
+    /** Reads the device's OWN preloader from boot0 (UFS LUN0 / eMMC BOOT1) through the
+     *  running DA and stores it in the app cache. This cache is what makes later
+     *  BROM-mode sessions work with no external preloader file. */
+    fun x135gSaveEmiPreloader() {
+        runTask("X135G: Save EMI preloader from device") {
+            val da = x135gEnsureDa()
+            val len = if (da.storage.boot1Size in 1..(16L * 1024 * 1024)) da.storage.boot1Size else 4L * 1024 * 1024
+            appendLog("Reading the device's own preloader from boot0 (${da.storage.boot1PartType}, ${formatBytes(len)})...")
+            val dump = da.readFlash(da.storage.boot1PartType, 0, len)
+            if (dump.all { it == 0.toByte() }) {
+                throw IllegalStateException("boot0 read back all zeros -- empty preloader dump, aborting.")
+            }
+            val pl = runCatching { MtkPreloaderFile.parse(dump) }.getOrNull()
+            if (pl != null) appendLog(pl.describe())
+            else appendLog("WARNING: the dump does not carry the standard preloader container header -- saved raw (raw-shellcode rules apply when booting it).")
+            val model = mtkLastProps["model"]?.takeIf { it.isNotBlank() } ?: "mtk"
+            val f = File(mtkCacheDir(), "${model}_0x${mtkBrom.hwCode.toString(16)}_emi_preloader.bin")
+            f.writeBytes(dump)
+            _uiState.update {
+                it.copy(
+                    x135gEmiSavedPath = f.absolutePath,
+                    x135gEmiInfoText = "EMI preloader cached:\n${f.name} (${formatBytes(f.length())})" +
+                        (pl?.let { p -> "\nload 0x${java.lang.Integer.toHexString(p.loadAddr).uppercase()}" } ?: "") +
+                        "\n(EMI/DRAM parameters live inside this preloader body; DRAM is only initialized from them on the BROM path.)"
+                )
+            }
+            appendLog("EMI preloader saved: ${f.absolutePath}")
+            appendLog("Later BROM-mode sessions with \"Use EMI preloader from device\" ON will boot from this cached preloader automatically.")
+        }
+    }
+
+    /** "Show folder" -- lists the app-private cache folder (backups + EMI dumps). */
+    fun x135gShowCacheFolder() {
+        runTask("X135G: Cache folder") {
+            val dir = mtkCacheDir()
+            appendLog("Cache folder: ${dir.absolutePath}")
+            val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+            if (files.isEmpty()) appendLog("  (empty -- nothing cached yet)")
+            files.take(10).forEach { appendLog("  - ${it.name} (${formatBytes(it.length())})") }
+            if (files.size > 10) appendLog("  ... and ${files.size - 10} more")
+            _uiState.update { it.copy(x135gEmiSavedPath = dir.absolutePath) }
+        }
+    }
+
+    fun setX135gEmiMode(mode: String) {
+        _uiState.update { it.copy(x135gEmiMode = mode) }
+        appendLog(
+            if (mode == "device") "Connection mode: Use EMI preloader from device (no preloader file needed in preloader mode)."
+            else "Connection mode: External preloader file (classic manual flow)."
+        )
+    }
+
+    fun x135gResolveEmiDialog() {
+        _uiState.update { it.copy(x135gEmiDialog = null) }
+    }
+
+    // ==============================================================================
+    // Gate 3 -- Format = the verified BCB step (implemented in x135gFormatWipe above).
+    // The old multi-step service chain (direct userdata erase / FRP / Patch MDM) was
+    // removed per request -- FRP keeps its own button, Patch MDM is dropped for now.
+    // ==============================================================================
+
+    /** SAF size probe BEFORE a picked image is read into memory -- reading a multi-GB
+     *  file with readBytes() was producing OutOfMemoryError crashes. */
+    private fun queryUriSize(uri: Uri): Long? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
+        }
+    }.getOrNull()
+
+    /** mm:ss elapsed stamp, reference-tool style ("Elapsed 00m:05s"). */
+    private fun fmtElapsed(ms: Long): String =
+        String.format(Locale.US, "%02dm:%02ds", ms / 60000, (ms % 60000) / 1000)
+
+    /** True when a block reads back erased (all 0x00 or all 0xFF). */
+    private fun isErased(data: ByteArray): Boolean =
+        data.all { it == 0.toByte() } || data.all { it == (-1).toByte() }
+
+    // ==============================================================================
+    // Gate 4 -- "Write BCB / RO / MISC / PARA" dialog functions
+    // ==============================================================================
+
+    /** Reads and parses the current bootloader_message of misc (BCB tab display). */
+    fun x135gReadBcb() {
+        runTask("X135G: Read BCB (misc)") {
+            val da = x135gEnsureDa()
+            val part = x135gPartitionOrThrow("misc")
+            val block = da.readFlash(da.storage.partType, part.startByte, MtkBcb.SIZE.toLong())
+            val info = MtkBcb.parse(block)
+            if (info == null) {
+                appendLog("misc carries no recognizable bootloader_message (all zeros = clean).")
+                _uiState.update { it.copy(x135gBcbInfo = null) }
+            } else {
+                appendLog("Current BCB [${info.variant}]:")
+                appendLog("  command   = \"${info.command}\"")
+                if (info.status.isNotBlank()) appendLog("  status    = \"${info.status}\"")
+                if (info.recovery.isNotBlank()) appendLog("  recovery  = ${info.recovery.replace("\n", " | ")}")
+                if (info.stage.isNotBlank()) appendLog("  stage     = \"${info.stage}\"")
+                _uiState.update { it.copy(x135gBcbInfo = info) }
+            }
+        }
+    }
+
+    /** Writes a BCB (command + recovery payload) into misc with backup + read-back verify. */
+    fun x135gWriteBcb(command: String, recovery: String) {
+        runTask("X135G: Write BCB") {
+            requireOperationAuthorized("flash_partition")
+            val da = x135gEnsureDa()
+            val part = x135gPartitionOrThrow("misc")
+            appendLog("Write BCB... (misc: command=\"$command\")")
+            val img = MtkBcb.build(command, recovery)
+            if (img.size > part.sizeBytes) throw IllegalStateException("misc partition smaller than the 2 KB BCB.")
+            val original = da.readFlash(da.storage.partType, part.startByte, MtkBcb.SIZE.toLong())
+            val backup = File(mtkCacheDir(), "misc_bcb_backup_${System.currentTimeMillis()}.bin")
+            backup.writeBytes(original)
+            da.writeFlash(da.storage.partType, part.startByte, img)
+            val parsed = MtkBcb.parse(da.readFlash(da.storage.partType, part.startByte, MtkBcb.SIZE.toLong()))
+            if (parsed == null || parsed.command != command) {
+                throw IllegalStateException("BCB read-back does not show the written command -- FAILED (original saved as ${backup.name}).")
+            }
+            appendLog("Write BCB... [OK] (verified: magic + command read back; original backed up as ${backup.name})")
+            _uiState.update { it.copy(x135gBcbInfo = parsed) }
+        }
+    }
+
+    /** Backs up the first 64 KB (or the whole small partition) to the app cache. */
+    fun x135gBackupPartitionToCache(name: String) {
+        runTask("X135G: Backup '$name' head to cache") {
+            val da = x135gEnsureDa()
+            val part = x135gPartitionOrThrow(name)
+            val len = minOf(part.sizeBytes, 64L * 1024)
+            appendLog("Backing up the first ${formatBytes(len)} of '${part.name}'...")
+            val data = da.readFlash(da.storage.partType, part.startByte, len)
+            val modelTag = (mtkLastProps["model"] ?: "mtk").replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val f = File(mtkCacheDir(), "${modelTag}_${part.name}_head_${System.currentTimeMillis()}.bin")
+            f.writeBytes(data)
+            appendLog("Backup saved: ${f.absolutePath}")
+            _uiState.update { it.copy(x135gEmiSavedPath = f.absolutePath) }
+        }
+    }
+
+    /** Gate 4 raw image write with a head backup + FULL read-back compare (chunked) --
+     *  only then the OK line. Used by the MISC / PARA / RO tabs. */
+    fun x135gWriteRawVerified(name: String, imageUri: Uri) {
+        runTask("X135G: Write '$name' (verified)") {
+            requireOperationAuthorized("flash_partition")
+            val da = x135gEnsureDa()
+            val part = x135gPartitionOrThrow(name)
+            val cap = minOf(part.sizeBytes, 512L * 1024 * 1024)
+            val declared = queryUriSize(imageUri)
+            if (declared != null && declared > cap) {
+                throw IllegalStateException(
+                    "Image (${formatBytes(declared)}) is larger than partition '${part.name}' " +
+                        "(${formatBytes(part.sizeBytes)})" +
+                        (if (part.sizeBytes > cap) " -- and above the ${formatBytes(cap)} write cap of this flow" else "") + "."
+                )
+            }
+            val data = openInputStreamOrThrow(imageUri).use { it.readBytes() }
+            if (data.isEmpty()) throw IllegalStateException("The selected image file is empty.")
+            if (data.size.toLong() > part.sizeBytes) {
+                throw IllegalStateException(
+                    "Image (${formatBytes(data.size.toLong())}) is larger than partition " +
+                        "'${part.name}' (${formatBytes(part.sizeBytes)})."
+                )
+            }
+            appendLog("Writing ${formatBytes(data.size.toLong())} into '${part.name}' at 0x${part.startByte.toString(16).uppercase()}...")
+            val head = da.readFlash(da.storage.partType, part.startByte, minOf(part.sizeBytes, 64L * 1024))
+            val backup = File(mtkCacheDir(), "${part.name}_head_backup_${System.currentTimeMillis()}.bin")
+            backup.writeBytes(head)
+            da.writeFlash(da.storage.partType, part.startByte, data)
+            val chunk = 1024L * 1024
+            var off = 0L
+            while (off < data.size) {
+                val n = minOf(chunk, (data.size - off).toLong()).toInt()
+                val back = da.readFlash(da.storage.partType, part.startByte + off, n.toLong())
+                if (!back.contentEquals(data.copyOfRange(off.toInt(), off.toInt() + n))) {
+                    throw IllegalStateException("Read-back mismatch at offset $off -- FAILED (original head saved as ${backup.name}).")
+                }
+                off += n
+            }
+            appendLog("Write '${part.name}'... [OK] (verified: ${data.size} bytes read back identical; original head backed up as ${backup.name})")
+        }
+    }
+
+    /** Gate 4 raw erase with a head backup + erased-pattern sample verification. */
+    fun x135gEraseRawVerified(name: String) {
+        runTask("X135G: Erase '$name' (verified)") {
+            requireOperationAuthorized("erase_partition")
+            val da = x135gEnsureDa()
+            val part = x135gPartitionOrThrow(name)
+            appendLog("Erasing '${part.name}' (${formatBytes(part.sizeBytes)})...")
+            val head = da.readFlash(da.storage.partType, part.startByte, minOf(part.sizeBytes, 64L * 1024))
+            val backup = File(mtkCacheDir(), "${part.name}_head_backup_${System.currentTimeMillis()}.bin")
+            backup.writeBytes(head)
+            runCatching { da.erasePartition(part.name) }
+                .onFailure {
+                    appendLog("ERASE-PARTITION rejected (${it.message}) -- raw range erase instead...")
+                    da.eraseFlash(da.storage.partType, part.startByte, part.sizeBytes)
+                }
+            val n = 4096L.coerceAtMost(part.sizeBytes)
+            val sampleOffsets = listOf(0L, part.sizeBytes / 2, (part.sizeBytes - n).coerceAtLeast(0))
+            val bad = sampleOffsets.mapNotNull { rel ->
+                if (!isErased(da.readFlash(da.storage.partType, part.startByte + rel, n))) "0x${rel.toString(16)}" else null
+            }
+            if (bad.isNotEmpty()) {
+                throw IllegalStateException("erase verification FAILED at ${bad.joinToString()} (original head saved as ${backup.name}).")
+            }
+            appendLog("Erase '${part.name}'... [OK] (verified: sample sectors read back erased; original head backed up as ${backup.name})")
         }
     }
 
@@ -3992,15 +4374,18 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 block()
-            } catch (e: Exception) {
-                appendLog("ERROR [$taskTitle]: ${e.message}")
+            } catch (t: Throwable) {
+                // Throwable (not Exception): OOM from a picked image or an Error thrown by
+                // the USB stack must end up as a log line, never as an app crash.
+                appendLog("ERROR [$taskTitle]: ${t.message ?: t.javaClass.simpleName}")
             } finally {
                 quietInfoRead = false
                 _uiState.update {
                     it.copy(isBusy = false, currentTask = "Ready")
                 }
                 // USB attach/detach events that arrived while busy were skipped: catch up now.
-                scanUsb()
+                // Guarded -- a failure here must never crash the app from a finally block.
+                runCatching { scanUsb() }
             }
         }
     }
