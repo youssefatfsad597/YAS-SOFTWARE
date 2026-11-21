@@ -676,7 +676,6 @@ fun EdlMainScreen(
     onX135gSaveEmiPreloader: () -> Unit,
     onX135gShowCacheFolder: () -> Unit,
     onX135gResolveEmiDialog: () -> Unit,
-    onX135gRunServiceTasks: (Boolean, Boolean, Boolean, Boolean, String) -> Unit,
     onX135gReadBcb: () -> Unit,
     onX135gWriteBcb: (String, String) -> Unit,
     onX135gBackupToCache: (String) -> Unit,
