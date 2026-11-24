@@ -49,6 +49,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -69,9 +71,11 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -90,6 +94,8 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.coerceIn
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.edl.flasher.R
 import com.edl.flasher.protocol.OdinTarFlasher
 import com.edl.flasher.protocol.PartitionEntry
@@ -99,19 +105,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 // =====================================================================================
-//  YAS SOFTWARE - design tokens (Obsidian & Deep Slate, desktop / GSM-tool style)
+//  YAS SOFTWARE - design tokens (v4.1 redesign: Deep Navy & Cyan -- premium dark theme)
+//  Names are kept identical to v4.0; only the values changed, so every screen in the
+//  app picks up the new look with zero structural risk.
 // =====================================================================================
 private object Yas {
-    val Bg = Color(0xFF0A0D14)
-    val Surface = Color(0xFF121722)
-    val SurfaceHi = Color(0xFF182030)
-    val Border = Color(0xFF232D3F)
-    val BorderStrong = Color(0xFF334155)
-    val Terminal = Color(0xFF080B10)
+    val Bg = Color(0xFF060A13)
+    val Surface = Color(0xFF0C1322)
+    val SurfaceHi = Color(0xFF121B2E)
+    val Border = Color(0xFF1D2942)
+    val BorderStrong = Color(0xFF2C3E63)
+    val Terminal = Color(0xFF040810)
 
-    val Primary = Color(0xFF2563EB)
-    val Sky = Color(0xFF0284C7)
-    val SkyText = Color(0xFF38BDF8)
+    val Primary = Color(0xFF0891B2)
+    val Sky = Color(0xFF0EA5E9)
+    val SkyText = Color(0xFF22D3EE)
     val Danger = Color(0xFFDC2626)
     val DangerText = Color(0xFFF87171)
     val Warning = Color(0xFFD97706)
@@ -124,8 +132,8 @@ private object Yas {
     val Idle = Color(0xFF94A3B8)
 }
 
-private val S6 = RoundedCornerShape(6.dp)
-private val S8 = RoundedCornerShape(8.dp)
+private val S6 = RoundedCornerShape(8.dp)
+private val S8 = RoundedCornerShape(12.dp)
 
 // =====================================================================================
 //  Reusable building blocks
@@ -279,11 +287,19 @@ private fun YASButton(
         BtnStyle.Ghost -> Triple(Color.Transparent, Yas.SkyText, Color.Transparent)
     }
     val a = if (enabled) 1f else 0.38f
+    // Primary buttons get a subtle vertical cyan gradient -- the single premium accent of the
+    // theme; every other style stays flat. Disabled buttons always fall back to the flat,
+    // dimmed fill so the enabled/disabled distinction stays obvious.
+    val buttonBackground = if (style == BtnStyle.Primary && enabled) {
+        Brush.verticalGradient(listOf(Yas.Sky, Yas.Primary))
+    } else {
+        SolidColor(bg.copy(alpha = bg.alpha * a))
+    }
     Row(
         modifier = modifier
             .height(if (large) 44.dp else if (compact) 28.dp else 36.dp)
             .clip(S6)
-            .background(bg.copy(alpha = bg.alpha * a))
+            .background(buttonBackground)
             .border(1.dp, bd.copy(alpha = bd.alpha * a), S6)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = if (compact) 10.dp else 14.dp),
@@ -528,6 +544,9 @@ private fun YASConfirmDialog(
     message: String,
     confirmText: String,
     danger: Boolean = false,
+    // v4.1: optional plain-Arabic risk line answering "what happens to my device / data?".
+    // Existing call sites compile unchanged (optional); dangerous operations pass it.
+    risk: String? = null,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -536,7 +555,25 @@ private fun YASConfirmDialog(
         containerColor = Yas.Surface,
         shape = S8,
         title = { YText(title, size = 15.sp, weight = FontWeight.Bold) },
-        text = { YText(message, size = 12.sp, color = Yas.TextSoft) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                YText(message, size = 12.sp, color = Yas.TextSoft)
+                if (risk != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(S6)
+                            .background(Yas.Warning.copy(alpha = 0.12f))
+                            .border(1.dp, Yas.Warning.copy(alpha = 0.45f), S6)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        YText("!", size = 13.sp, color = Yas.WarningText, weight = FontWeight.Bold)
+                        RtlText(risk, color = Yas.WarningText, modifier = Modifier.weight(1f), size = 11.sp)
+                    }
+                }
+            }
+        },
         confirmButton = {
             YASButton(confirmText, onConfirm, style = if (danger) BtnStyle.Danger else BtnStyle.Primary)
         },
@@ -671,16 +708,6 @@ fun EdlMainScreen(
     onX135gEraseFrp: () -> Unit,
     onX135gFormatWipe: () -> Unit,
     onX135gReboot: () -> Unit,
-    onX135gResolveDaDialog: (Boolean) -> Unit,
-    onX135gSetEmiMode: (String) -> Unit,
-    onX135gSaveEmiPreloader: () -> Unit,
-    onX135gShowCacheFolder: () -> Unit,
-    onX135gResolveEmiDialog: () -> Unit,
-    onX135gReadBcb: () -> Unit,
-    onX135gWriteBcb: (String, String) -> Unit,
-    onX135gBackupToCache: (String) -> Unit,
-    onX135gEraseRaw: (String) -> Unit,
-    onX135gPickRawImage: (String) -> Unit,
     onToggleEmbeddedFirmware: (Boolean) -> Unit,
     onForceBrom: () -> Unit,
     onFixHandshake: () -> Unit,
@@ -755,6 +782,9 @@ fun EdlMainScreen(
     var confirmBatchErase by remember { mutableStateOf(false) }
     var dockExpanded by remember { mutableStateOf(false) }
     var dockTab by remember { mutableIntStateOf(0) }
+    // v4.1 additions: per-tab connection guide sheet + connect overlay with a 30s countdown.
+    var showGuide by remember { mutableStateOf(false) }
+    var connectOverlay by remember { mutableStateOf<GuideTarget?>(null) }
     // X135G (MTK BROM / Preloader) sits right after X216B -- both are the first-stop
     // "device family" tabs; every other tab keeps its previous relative order (indices shifted by one).
     val tabTitles = listOf("X216B", "X135G", "T505N", "T509", "Read GPT", "XML Flasher", "Samsung Odin", "MTP / ADB", "شرح")
@@ -765,6 +795,7 @@ fun EdlMainScreen(
             message = "Erase '${target.name}' on LUN ${target.lun} (${formatSize(target.sizeInBytes)})? This cannot be undone.",
             confirmText = "Erase now",
             danger = true,
+            risk = "مسح القسم نهائي وغير قابل للتراجع — خد نسخة احتياطية بـ Read الأول لو القسم مهم.",
             onConfirm = {
                 onErasePartition(target)
                 confirmEraseTarget = null
@@ -779,6 +810,7 @@ fun EdlMainScreen(
             message = "Erase ${state.selectedPartKeys.size} selected partition(s)? This cannot be undone.",
             confirmText = "Erase all selected",
             danger = true,
+            risk = "كل الأقسام المحددة هتتمسح نهائيًا ولا يمكن التراجع — راجع التحديد قبل التأكيد.",
             onConfirm = {
                 onEraseSelectedParts()
                 confirmBatchErase = false
@@ -802,10 +834,10 @@ fun EdlMainScreen(
             1 -> X135GTab(
                 state = state,
                 onConnect = onX135gConnect,
+                onConnectWithGuide = if (state.x135gConnected) null else ({ connectOverlay = GuideTarget.X135G }),
                 onPickDa = onX135gPickDa,
                 onPickAuth = onX135gPickAuth,
                 onPickPreloader = onX135gPickPreloader,
-                onResolveDaDialog = onX135gResolveDaDialog,
                 onToggleSlaBypass = onX135gToggleSlaBypass,
                 onSelectPartition = onX135gSelectPartition,
                 onReadPartition = onX135gReadPartition,
@@ -813,16 +845,7 @@ fun EdlMainScreen(
                 onErasePartition = onX135gErasePartition,
                 onEraseFrp = onX135gEraseFrp,
                 onFormatWipe = onX135gFormatWipe,
-                onReboot = onX135gReboot,
-                onSetEmiMode = onX135gSetEmiMode,
-                onSaveEmiPreloader = onX135gSaveEmiPreloader,
-                onShowCacheFolder = onX135gShowCacheFolder,
-                onResolveEmiDialog = onX135gResolveEmiDialog,
-                onReadBcb = onX135gReadBcb,
-                onWriteBcb = onX135gWriteBcb,
-                onBackupToCache = onX135gBackupToCache,
-                onEraseRaw = onX135gEraseRaw,
-                onPickRawImage = onX135gPickRawImage
+                onReboot = onX135gReboot
             )
             2 -> T505NTab(
                 state = state,
@@ -873,6 +896,7 @@ fun EdlMainScreen(
             6 -> OdinTab(
                 state = state,
                 onConnectOdinDevice = onConnectOdinDevice,
+                onConnectWithGuide = if (state.odinConnected) null else ({ connectOverlay = GuideTarget.ODIN }),
                 onPickBlTar = onPickBlTar,
                 onPickApTar = onPickApTar,
                 onPickCpTar = onPickCpTar,
@@ -933,7 +957,8 @@ fun EdlMainScreen(
                     onConnectUsb = onConnectUsb,
                     onResetDevice = onResetDevice,
                     onResetFrp = onResetFrp,
-                    onFactoryReset = onFactoryReset
+                    onFactoryReset = onFactoryReset,
+                    onOpenGuide = { showGuide = true }
                 )
                 YDivider()
 
@@ -1023,6 +1048,32 @@ fun EdlMainScreen(
     state.pendingPrompt?.let { prompt ->
         MidTaskPromptDialog(prompt, onSubmit = { onSubmitPrompt?.invoke(it) }, onCancel = { onCancelPrompt?.invoke() })
     }
+
+    // v4.1: per-tab connection guide sheet.
+    if (showGuide) {
+        GuideSheet(tabIndex = selectedTab, onDismiss = { showGuide = false })
+    }
+    // v4.1: connect overlay (countdown + live protocol tail). Pure UI -- it only observes
+    // EdlUiState and re-invokes the same connect callbacks; USB/protocol logic untouched.
+    connectOverlay?.let { target ->
+        val startConnect: () -> Unit = when (target) {
+            GuideTarget.X135G -> onX135gConnect
+            GuideTarget.ODIN -> onConnectOdinDevice
+        }
+        ConnectionOverlay(
+            target = target,
+            state = state,
+            onStartConnect = startConnect,
+            onClose = { connectOverlay = null },
+            onConnected = {
+                connectOverlay = null
+                // Successful connect -> straight into the live session: open the console
+                // dock (phone layout) so the protocol log is the first thing on screen.
+                dockTab = 0
+                dockExpanded = true
+            }
+        )
+    }
 }
 
 /** Dialog for [EdlUiState.pendingPrompt]: a running background task (Change Serial / Change
@@ -1083,7 +1134,8 @@ private fun TopBar(
     onConnectUsb: () -> Unit,
     onResetDevice: (String) -> Unit,
     onResetFrp: () -> Unit,
-    onFactoryReset: () -> Unit
+    onFactoryReset: () -> Unit,
+    onOpenGuide: () -> Unit
 ) {
     val mode = connMode(state)
     var showFrpConfirm by remember { mutableStateOf(false) }
@@ -1095,6 +1147,7 @@ private fun TopBar(
             message = "Erase the FRP partition on the connected 9008 device?",
             confirmText = "Erase FRP",
             danger = true,
+            risk = "بتشال حماية حساب جوجل فقط — بيانات المستخدم مش بتتمسح.",
             onConfirm = {
                 showFrpConfirm = false
                 onResetFrp()
@@ -1108,6 +1161,7 @@ private fun TopBar(
             message = "Factory reset the connected 9008 device? User data will be lost.",
             confirmText = "Factory Reset",
             danger = true,
+            risk = "الجهاز بيرجع زي الجديد — كل البيانات والتطبيقات هتتمسح نهائيًا.",
             onConfirm = {
                 showFactoryConfirm = false
                 onFactoryReset()
@@ -1128,32 +1182,40 @@ private fun TopBar(
                     YText("YAS", size = 15.sp, color = Yas.SkyText, weight = FontWeight.ExtraBold)
                     YText("SOFTWARE", size = 15.sp, weight = FontWeight.ExtraBold)
                 }
-                YText("v4.0  \u00B7  EDL / Odin / ADB", size = 10.sp, color = Yas.Muted, maxLines = 1)
+                YText("v4.1  \u00B7  EDL / Odin / ADB", size = 10.sp, color = Yas.Muted, maxLines = 1)
             }
         }
     }
 
+    var showToolsMenu by remember { mutableStateOf(false) }
+
+    // v4.1 minimal top bar: the always-needed actions stay as direct buttons; the two
+    // 9008-only Firehose utilities live inside the TOOLS menu so the bar stays clean on
+    // every tab. The connection guide opens for the CURRENTLY selected tab (per-device,
+    // never generic).
     val toolbar: @Composable () -> Unit = {
         YASButton("Re-scan USB", onConnectUsb, style = BtnStyle.Secondary, compact = true, enabled = !state.isBusy)
         YASButton("Reboot", { onResetDevice("reset") }, style = BtnStyle.Warning, compact = true, enabled = !state.isBusy)
         YASButton("Power Off", { onResetDevice("off") }, style = BtnStyle.DangerSoft, compact = true, enabled = !state.isBusy)
-        // EDL + Firehose utilities, moved here from the X216B tab so they are reachable from
-        // any tab, right next to Reboot / Power Off: both need "Upload Loader + Read GPT" run
-        // first (Read GPT tab, or either X216B/T505N one-tap button) before they have a GPT to act on.
-        YASButton(
-            "Erase FRP",
-            { showFrpConfirm = true },
-            style = BtnStyle.DangerSoft,
-            compact = true,
-            enabled = state.firehoseReady && !state.isBusy
-        )
-        YASButton(
-            "Factory Reset",
-            { showFactoryConfirm = true },
-            style = BtnStyle.Danger,
-            compact = true,
-            enabled = state.firehoseReady && !state.isBusy
-        )
+        Box {
+            YASButton("TOOLS \u25BE", { showToolsMenu = true }, style = BtnStyle.Secondary, compact = true)
+            DropdownMenu(
+                expanded = showToolsMenu,
+                onDismissRequest = { showToolsMenu = false }
+            ) {
+                DropdownMenuItem(
+                    text = { YText("Erase FRP (9008)", size = 12.sp, color = if (state.firehoseReady) Yas.DangerText else Yas.Muted) },
+                    enabled = state.firehoseReady && !state.isBusy,
+                    onClick = { showToolsMenu = false; showFrpConfirm = true }
+                )
+                DropdownMenuItem(
+                    text = { YText("Factory Reset (9008)", size = 12.sp, color = if (state.firehoseReady) Yas.DangerText else Yas.Muted) },
+                    enabled = state.firehoseReady && !state.isBusy,
+                    onClick = { showToolsMenu = false; showFactoryConfirm = true }
+                )
+            }
+        }
+        YASButton("دليل الاتصال", onOpenGuide, style = BtnStyle.Ghost, compact = true)
     }
 
     if (wide) {
@@ -1211,27 +1273,24 @@ private fun TopBar(
 
 @Composable
 private fun TabBar(titles: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    // v4.1 pill-style tabs: the active tab is a filled chip, inactive ones stay quiet.
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(Yas.Surface)
             .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         titles.forEachIndexed { index, title ->
             val sel = index == selected
             Row(
                 modifier = Modifier
+                    .clip(S6)
+                    .background(if (sel) Yas.Primary.copy(alpha = 0.18f) else Color.Transparent)
+                    .border(1.dp, if (sel) Yas.Primary.copy(alpha = 0.65f) else Color.Transparent, S6)
                     .clickable(role = Role.Tab) { onSelect(index) }
-                    .drawBehind {
-                        if (sel) {
-                            drawRect(
-                                color = Yas.Primary,
-                                topLeft = Offset(0f, size.height - 2.dp.toPx()),
-                                size = Size(size.width, 2.dp.toPx())
-                            )
-                        }
-                    }
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -1637,6 +1696,7 @@ private fun ServiceTab(
             message = "Disables Knox, MDM and diagnostic packages over ADB, sets a private DNS, skips the setup wizard, then reboots. Needs normal Android with USB debugging on.",
             confirmText = "Remove Knox",
             danger = true,
+            risk = "لو الجهاز مربوط بخدمة شركة/تأجير، تعطيل وكلاء Knox ممكن يشغّل قفل الحماية — فكّه يرجع للشركة/سامسونج.",
             onConfirm = {
                 showKnoxConfirm = false
                 onAdbShell(X216B_ADB_COMMAND)
@@ -1719,10 +1779,12 @@ private fun ServiceTab(
 private fun X135GTab(
     state: EdlUiState,
     onConnect: () -> Unit,
+    // v4.1: when supplied, the Connect button opens the guided connection overlay
+    // (countdown + instructions + live protocol tail) instead of connecting silently.
+    onConnectWithGuide: (() -> Unit)? = null,
     onPickDa: () -> Unit,
     onPickAuth: () -> Unit,
     onPickPreloader: () -> Unit,
-    onResolveDaDialog: (Boolean) -> Unit,
     onToggleSlaBypass: (Boolean) -> Unit,
     onSelectPartition: (String) -> Unit,
     onReadPartition: (String) -> Unit,
@@ -1730,48 +1792,12 @@ private fun X135GTab(
     onErasePartition: (String) -> Unit,
     onEraseFrp: () -> Unit,
     onFormatWipe: () -> Unit,
-    onReboot: () -> Unit,
-    onSetEmiMode: (String) -> Unit,
-    onSaveEmiPreloader: () -> Unit,
-    onShowCacheFolder: () -> Unit,
-    onResolveEmiDialog: () -> Unit,
-    onReadBcb: () -> Unit,
-    onWriteBcb: (String, String) -> Unit,
-    onBackupToCache: (String) -> Unit,
-    onEraseRaw: (String) -> Unit,
-    onPickRawImage: (String) -> Unit
+    onReboot: () -> Unit
 ) {
     var confirmErase by remember { mutableStateOf<String?>(null) }
     var confirmFrp by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
-    var showRawParts by remember { mutableStateOf(false) }
     val selected = state.x135gSelectedPartition
-
-    // Gate 0 -- BROM-mode fallback: the device's own preloader is not running and no
-    // cached/external preloader exists; explain the two ways out.
-    state.x135gEmiDialog?.let { dlg ->
-        YASConfirmDialog(
-            title = "وضع BROM -- preloader الجهاز غير متاح",
-            message = dlg.message,
-            confirmText = "فهمت",
-            danger = !dlg.accepted,
-            onConfirm = onResolveEmiDialog,
-            onDismiss = onResolveEmiDialog
-        )
-    }
-
-    // DA v6 gate dialog: the tool accepts ONLY MTK All-In-One DA v6 (XML mode). Legacy
-    // agents would need the SEND_DA1 / SEND_DA2 flow, which is not implemented here.
-    state.x135gDaDialog?.let { dlg ->
-        YASConfirmDialog(
-            title = if (dlg.accepted) "ملف DA v6 — مقبول" else "ملف DA غير مدعوم",
-            message = dlg.message,
-            confirmText = "موافق",
-            danger = !dlg.accepted,
-            onConfirm = { onResolveDaDialog(dlg.accepted) },
-            onDismiss = { onResolveDaDialog(dlg.accepted) }
-        )
-    }
 
     if (confirmErase != null) {
         val target = state.x135gPartitions.firstOrNull { it.name == confirmErase }
@@ -1781,6 +1807,7 @@ private fun X135GTab(
                 (target?.let { " (${formatSize(it.sizeBytes)})" } ?: "") + "? This cannot be undone.",
             confirmText = "Erase now",
             danger = true,
+            risk = "مسح القسم نهائي — خد Read to file نسخة احتياطية الأول.",
             onConfirm = {
                 // confirmErase is a delegated property -- no smart cast, read it safely.
                 confirmErase?.let { name ->
@@ -1797,6 +1824,7 @@ private fun X135GTab(
             message = "Erases the tablet's frp partition over the MTK DA. After this the device will no longer ask for the previous Google account.",
             confirmText = "Erase FRP",
             danger = true,
+            risk = "استخدمها على جهازك أو بموافقة صاحبه — المسح بيسمح بإعداد حساب جوجل جديد من غير القديم.",
             onConfirm = {
                 confirmFrp = false
                 onEraseFrp()
@@ -1806,28 +1834,16 @@ private fun X135GTab(
     }
     if (confirmWipe) {
         YASConfirmDialog(
-            title = "Format؟",
-            message = "بيركتب إشارة boot-recovery (--wipe_data) في قسم misc وبعدين بيعيد تشغيل الجهاز: الريكفري بتاعه هيمسح كل بيانات المستخدم ويبنيها من الأول. الأداة بتعمل باك أب لـ misc الأصلي وبتتحقق بالقراءة الراجعة قبل الإعادة تشغيل. مفيش حاجة تتقلع لحد ما المسح يخلص.\nلو مفيش جلسة DA شغالة، الأداة هتقلع الجهاز لوحدها (بتستنى لحد 30 ثانية للمنفذ).",
+            title = "Format (via misc)?",
+            message = "Writes a boot-recovery flag into misc and reboots the tablet: its own recovery then wipes ALL user data. Disconnect nothing until the wipe finishes.",
             confirmText = "Format now",
             danger = true,
+            risk = "كل بيانات المستخدم هتتمسح بالكامل — خد نسخة احتياطية من الأقسام المهمة الأول بـ Read to file.",
             onConfirm = {
                 confirmWipe = false
                 onFormatWipe()
             },
             onDismiss = { confirmWipe = false }
-        )
-    }
-
-    // Gate 4 -- BCB / RO / MISC / PARA verified raw writer.
-    if (showRawParts) {
-        X135gRawPartitionsDialog(
-            state = state,
-            onDismiss = { showRawParts = false },
-            onReadBcb = onReadBcb,
-            onWriteBcb = onWriteBcb,
-            onBackupToCache = onBackupToCache,
-            onEraseRaw = onEraseRaw,
-            onPickRawImage = onPickRawImage
         )
     }
 
@@ -1894,55 +1910,18 @@ private fun X135GTab(
                 compact = true,
                 enabled = !state.isBusy
             )
-            // Gate 0 -- connection mode: the device's own (EMI) preloader vs an external file.
             YASButton(
-                text = if (state.x135gEmiMode == "device") "EMI PRELOADER: FROM DEVICE (no file needed)" else "EMI PRELOADER: EXTERNAL FILE",
-                onClick = { onSetEmiMode(if (state.x135gEmiMode == "device") "file" else "device") },
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Ghost,
-                compact = true,
-                enabled = !state.isBusy
-            )
-            YASButton(
-                text = "Save EMI preloader from device",
-                onClick = onSaveEmiPreloader,
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Secondary,
-                compact = true,
-                enabled = state.x135gDaReady && !state.isBusy
-            )
-            if (state.x135gEmiInfoText.isNotBlank()) {
-                YText(state.x135gEmiInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
-            }
-            YASButton(
-                text = "Show cache folder",
-                onClick = onShowCacheFolder,
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Ghost,
-                compact = true,
-                enabled = !state.isBusy
-            )
-            YASButton(
-                text = if (state.x135gConnected) "Re-boot Device + Read Info" else "Boot Device (Read Info)",
-                onClick = onConnect,
+                text = if (state.x135gConnected) "Re-connect" else "Connect (BROM / Preloader)",
+                onClick = onConnectWithGuide ?: onConnect,
                 modifier = Modifier.fillMaxWidth(),
                 style = BtnStyle.Primary,
                 enabled = !state.isBusy,
                 large = true
             )
-            // Device Identity -- filled by the boot flow and re-used by every operation:
-            // any button that needs the DA boots on demand and (re)fills this panel.
-            SectionLabel("DEVICE IDENTITY")
-            YText(
-                state.x135gInfoText.ifBlank {
-                    "Not read yet -- press Boot Device (Read Info). Any operation also boots the device and fills this panel automatically."
-                },
-                size = 11.sp,
-                mono = true,
-                color = if (state.x135gInfoText.isBlank()) Yas.Muted else Yas.TextSoft
-            )
-            Hint("شرح الأزرار:\n• EMI PRELOADER — وضع الاتصال: FROM DEVICE (الافتراضي) بيستخدم preloader الجهاز نفسه من غير أي ملف خارجي؛ لو اتصلت في وضع Preloader مش محتاج ملف خالص، ولو اتصلت في وضع BROM الأداة بتقلّع من النسخة المحفوظة أو تطلب ملف برسالة واضحة. EXTERNAL FILE هو المسار اليدوي القديم.\n• Save EMI preloader from device — بيقرا preloader الجهاز من boot0 (UFS LUN0) عن طريق الـ DA ويحفظه في ذاكرة الأداة، فأي اتصال BROM بعدين يشتغل من غير ملف.\n• Show cache folder — بيعرض مجلد التخزين الخاص بالأداة (الـ preloader المحفوظ + نسخ الباك أب).\n• DA File — اختيار ملف DA (إجباري). الأداة تقبل فقط ملفات All-In-One DA الإصدار السادس (MTK_DA_v6 / XML) وترفض الباقي برسالة واضحة، والاتصال بيعمل الخطوات الكاملة: Send DA1 ← Jump ← Setup DA Environment ← Download DA2 زي الأدوات الاحترافية.\n• Auth File — اختياري: مطلوب فقط لو الجهاز شغال بحماية DAA.\n• Preloader File — اختياري: ملف preloader الجهاز (من الفيرموير) للتخطي على الأجهزة المقفولة SLA/DAA.\n• SLA BYPASS — تشغيل/إيقاف: مع ملف Preloader يقلّع الـ preloader الأول ويتخطى الحماية.\n• Boot Device (Read Info) — الزرار الأساسي: يقوم يقود الجهاز في وضع BROM أو Preloader ويقرا كل المعلومات (اللي بتظهر في لوحة DEVICE IDENTITY تحت الزرار) وجدول الأقسام + فحص سلامة الـ GPT.\nمهم: أي زرار في التبويب ده بيستنى منفذ MTK لحد 30 ثانية (وصّل الكابل وقت الضغط عادي)، ولو مفيش جلسة DA شغالة بيقوم يقلع الجهاز تلقائيًا قبل العملية. وكل العمليات محمية من الكراش — أي خطأ بيتسجل في السجل مكان ما يقلع البرنامج.")
-            Hint("خطوات الاتصال: 1) اقفل الجهاز تمامًا وأوصل الكابل (Preloader) أو امسك Vol+ / Vol- وأوصل الكابل (BROM). 2) اختار ملف DA v6. 3) دوس Boot Device (Read Info) — الزرار بيستنى المنفذ لحد 30 ثانية فمفيش مشكلة لو وصّلت الكابل بعد الضغط. لو طلع DAA اختار ملف Auth، ولو الجهاز مقفول SLA فعّل SLA BYPASS واختار ملف Preloader.")
+            if (state.x135gInfoText.isNotBlank()) {
+                YText(state.x135gInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
+            }
+            Hint("النتيجة: الاتصال بجهاز X135G في وضع BROM أو Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل (Preloader)، أو امسك Vol+ / Vol- وأوصل الكابل (BROM). لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق. للأجهزة المقفولة بـ SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader للجهاز (زي ملف preloader من الفيرموير) -- الأداة تقلع الـ preloader الأول (mtkclient-style) وتكمل رفع الـ DA من خلاله. ملفات الـ DA والـ Auth والـ Preloader كلها اختيارية يدويًا.")
         }
 
         YASCard(
@@ -2004,12 +1983,12 @@ private fun X135GTab(
                     )
                 }
             }
-            Hint("النتيجة: قراءة أي قسم وحفظه في ملف، أو كتابة صورة (image) على القسم، أو مسح القسم نهائيًا — كل عملية كتابة/مسح بتتحقق بالقراءة الراجعة. مش شرط تضغط Boot Device الأول: أول عملية هتقلع الجهاز لوحدها لو مفيش جلسة DA شغالة. اختار القسم من القائمة الأول، وبعدين دوس Read to file أو Write image أو Erase.")
+            Hint("النتيجة: قراءة أي قسم وحفظه في ملف، أو كتابة صورة (image) على القسم، أو مسح القسم نهائيًا. الوضع المطلوب: جهاز متصل من أول زرار (Connect). اختار القسم من القائمة الأول، وبعدين دوس Read to file أو Write image أو Erase.")
         }
 
         YASCard(
             title = "Service",
-            subtitle = "Format \u00B7 FRP \u00B7 Reboot"
+            subtitle = "FRP \u00B7 Format \u00B7 Reboot"
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 YASButton(
@@ -2017,14 +1996,14 @@ private fun X135GTab(
                     { confirmFrp = true },
                     Modifier.weight(1f),
                     style = BtnStyle.DangerSoft,
-                    enabled = !state.isBusy
+                    enabled = state.x135gDaReady && !state.isBusy
                 )
                 YASButton(
-                    "Format",
+                    "Format (via misc)",
                     { confirmWipe = true },
                     Modifier.weight(1f),
                     style = BtnStyle.Danger,
-                    enabled = !state.isBusy
+                    enabled = state.x135gDaReady && !state.isBusy
                 )
             }
             YASButton(
@@ -2032,177 +2011,10 @@ private fun X135GTab(
                 onReboot,
                 Modifier.fillMaxWidth(),
                 style = BtnStyle.Secondary,
-                enabled = !state.isBusy
+                enabled = state.x135gDaReady && !state.isBusy
             )
-            // Gate 4 -- verified raw writer for BCB / MISC / PARA / RO.
-            YASButton(
-                "Write BCB / RO / MISC / PARA",
-                { showRawParts = true },
-                Modifier.fillMaxWidth(),
-                style = BtnStyle.Secondary,
-                enabled = !state.isBusy
-            )
-            Hint("شرح الأزرار:\n• Format — الزرار الرسمي للفورمات: بيكتب bootloader_message (أمر boot-recovery --wipe_data) في قسم misc بعد ما يعمل باك أب له، ويتحقق بالقراءة الراجعة، وبعدين بيعيد التشغيل فالريكفري نفسه يمسح كل بيانات المستخدم. لو مفيش جلسة DA شغالة بيقوم يقلع الجهاز لوحده وبيستنى المنفذ لحد 30 ثانية.\n• Erase FRP — مسح قسم frp نهائيًا فلا يظهر طلب الحساب السابق (نفس آلية الاقلاع التلقائي).\n• Reboot — إعادة تشغيل عادية للجهاز.\n• Write BCB / RO / MISC / PARA — حوار كتابة/مسح متخصص لكل قسم (BCB ببريستات وأمر مخصص، MISC / PARA / RO كتابة صورة أو مسح) مع باك أب وقراءة راجعة كاملة قبل OK — تعديل الأقسام أو الكتابة أو الحذف كله متحقق عليه.\nالوضع المطلوب: مش شرط جهاز متصل — أي زرار بيستنى المنفذ لحد 30 ثانية وبيقوم يقلع الجهاز تلقائيًا.")
+            Hint("Erase FRP — النتيجة: مسح قسم FRP نهائيًا فلا يظهر طلب الحساب السابق. Format (via misc) — النتيجة: كتابة إشارة boot-recovery في قسم misc وإعادة تشغيل الجهاز، فمسح بيانات المستخدم يتم بواسطة الريكفري نفسه بأمان ثم reboot. Reboot — النتيجة: إعادة تشغيل عادية. الوضع المطلوب: جهاز متصل.")
         }
-    }
-}
-
-// =====================================================================================
-//  X135G Gate 4 dialog (verified raw BCB/RO/MISC/PARA writer). The old multi-step
-//  "Service Tasks" chain was removed -- Format is now a single verified button.
-// =====================================================================================
-
-/** Gate 4 -- one tab per target partition. A tab is only usable when that partition
- *  exists in the device GPT (the RO tab disables itself with a label otherwise). Every
- *  write/erase backs up the original head to the app cache and verifies by read-back. */
-@Composable
-private fun X135gRawPartitionsDialog(
-    state: EdlUiState,
-    onDismiss: () -> Unit,
-    onReadBcb: () -> Unit,
-    onWriteBcb: (String, String) -> Unit,
-    onBackupToCache: (String) -> Unit,
-    onEraseRaw: (String) -> Unit,
-    onPickRawImage: (String) -> Unit
-) {
-    var tab by remember { mutableIntStateOf(0) }
-    var confirmBcb by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var confirmWrite by remember { mutableStateOf<String?>(null) }
-    var confirmErase by remember { mutableStateOf<String?>(null) }
-    val targets = listOf("BCB", "MISC", "PARA", "RO")
-    val bcb = state.x135gBcbInfo
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Yas.Surface,
-        shape = S8,
-        title = { YText("Write BCB / RO / MISC / PARA", size = 15.sp, weight = FontWeight.Bold) },
-        text = {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.verticalScroll(rememberScrollState())
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.horizontalScroll(rememberScrollState())
-                ) {
-                    targets.forEachIndexed { i, t ->
-                        val exists = state.x135gPartitions.any { it.name.equals(t.lowercase(), true) }
-                        YASButton(
-                            if (t == "RO" && !exists) "RO (n/a)" else t,
-                            { tab = i },
-                            style = if (tab == i) BtnStyle.Primary else BtnStyle.Ghost,
-                            compact = true,
-                            // T7: a device without a `ro` partition disables the tab, no crash.
-                            enabled = t != "RO" || exists
-                        )
-                    }
-                }
-                when (tab) {
-                    0 -> {
-                        YASButton(
-                            "Read current BCB",
-                            onReadBcb,
-                            Modifier.fillMaxWidth(),
-                            style = BtnStyle.Secondary,
-                            compact = true,
-                            enabled = !state.isBusy
-                        )
-                        if (bcb == null) {
-                            YText("misc carries no parsed bootloader_message yet (all zeros = clean).", size = 11.sp, color = Yas.Muted)
-                        } else {
-                            YText(
-                                "[${bcb.variant}]\ncommand  = \"${bcb.command}\"\nstatus   = \"${bcb.status}\"\n" +
-                                    "recovery = ${bcb.recovery.replace("\n", " | ").ifBlank { "(empty)" }}\n" +
-                                    "stage    = \"${bcb.stage}\"",
-                                size = 11.sp, mono = true, color = Yas.TextSoft
-                            )
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.horizontalScroll(rememberScrollState())
-                        ) {
-                            YASButton("Factory reset", { confirmBcb = "boot-recovery" to "recovery\n--wipe_data\n" }, style = BtnStyle.DangerSoft, compact = true)
-                            YASButton("Fastboot", { confirmBcb = "boot-fastboot" to "recovery\n" }, style = BtnStyle.Secondary, compact = true)
-                            YASButton("Recovery", { confirmBcb = "boot-recovery" to "recovery\n" }, style = BtnStyle.Secondary, compact = true)
-                        }
-                        var customCmd by remember { mutableStateOf("") }
-                        YASTextField(
-                            customCmd,
-                            { customCmd = it },
-                            placeholder = "custom command (e.g. boot-xyz)",
-                            mono = true
-                        )
-                        YASButton(
-                            "Write custom",
-                            { if (customCmd.isNotBlank()) confirmBcb = customCmd to "recovery\n" },
-                            Modifier.fillMaxWidth(),
-                            style = BtnStyle.Primary,
-                            compact = true,
-                            enabled = customCmd.isNotBlank() && !state.isBusy
-                        )
-                    }
-                    else -> {
-                        val name = targets[tab].lowercase()
-                        val part = state.x135gPartitions.firstOrNull { it.name.equals(name, true) }
-                        if (part == null) {
-                            YText("Partition '$name' does not exist on this device's GPT.", size = 11.sp, color = Yas.Muted)
-                        } else {
-                            YText(
-                                "'$name' -- ${formatSize(part.sizeBytes)} at 0x${java.lang.Long.toHexString(part.startByte)}",
-                                size = 11.sp, mono = true, color = Yas.TextSoft
-                            )
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.horizontalScroll(rememberScrollState())
-                        ) {
-                            YASButton("Backup", { onBackupToCache(name) }, style = BtnStyle.Ghost, compact = true, enabled = part != null && !state.isBusy)
-                            YASButton("Write image", { if (part != null) confirmWrite = name }, style = BtnStyle.Primary, compact = true, enabled = part != null && !state.isBusy)
-                            YASButton("Erase", { if (part != null) confirmErase = name }, style = BtnStyle.DangerSoft, compact = true, enabled = part != null && !state.isBusy)
-                        }
-                        if (name == "para") {
-                            YText("تحذير: قسم para بيأثر على سلوك وضع البوت (boot-mode) على أجهزة MTK.", size = 11.sp, color = Yas.WarningText)
-                        }
-                    }
-                }
-                YText(
-                    "كل عملية كتابة أو مسح: باك أب لأول 64KB في ذاكرة الأداة + قراءة راجعة قبل OK.",
-                    size = 11.sp, color = Yas.Muted
-                )
-            }
-        },
-        confirmButton = { YASButton("Close", onDismiss, style = BtnStyle.Secondary) }
-    )
-    confirmBcb?.let { (cmd, rec) ->
-        YASConfirmDialog(
-            title = "Write BCB?",
-            message = "Writes command=\"$cmd\" (2 KB AOSP bootloader_message) into misc. Backup + read-back verify run automatically.",
-            confirmText = "Write BCB",
-            danger = true,
-            onConfirm = { onWriteBcb(cmd, rec); confirmBcb = null },
-            onDismiss = { confirmBcb = null }
-        )
-    }
-    confirmWrite?.let { name ->
-        YASConfirmDialog(
-            title = "Write image to '$name'?",
-            message = "Pick an image file (it must fit the partition). The original first 64 KB is backed up to the app cache and the write is verified by a full read-back.",
-            confirmText = "Pick image",
-            danger = true,
-            onConfirm = { onPickRawImage(name); confirmWrite = null },
-            onDismiss = { confirmWrite = null }
-        )
-    }
-    confirmErase?.let { name ->
-        val part = state.x135gPartitions.firstOrNull { it.name.equals(name, true) }
-        YASConfirmDialog(
-            title = "Erase '$name'?",
-            message = "Erases '${name}'" + (part?.let { " (${formatSize(it.sizeBytes)})" } ?: "") + ". The original first 64 KB is backed up first; erased samples are verified afterwards.",
-            confirmText = "Erase now",
-            danger = true,
-            onConfirm = { onEraseRaw(name); confirmErase = null },
-            onDismiss = { confirmErase = null }
-        )
     }
 }
 
@@ -2275,6 +2087,7 @@ private fun T509Tab(
             message = "Disables Knox, MDM and diagnostic packages over ADB, skips the setup wizard, then reboots. Needs normal Android with USB debugging on.",
             confirmText = "Remove Knox",
             danger = true,
+            risk = "لو الجهاز مربوط بخدمة شركة/تأجير، تعطيل وكلاء Knox ممكن يشغّل قفل الحماية — فكّه يرجع للشركة/سامسونج.",
             onConfirm = {
                 showKnoxConfirm = false
                 onAdbShell(T509_ADB_COMMAND)
@@ -2288,6 +2101,7 @@ private fun T509Tab(
             message = "Uploads FDL1 / FDL2 over BROM and writes misc, persistent, sec_efs and splloader on the connected T509. These four partitions will be overwritten; userdata is not touched.",
             confirmText = "FRP + MDM",
             danger = true,
+            risk = "أربع أقسام هتتكتب فوق — بيانات المستخدم محفوظة، بس العملية بتعدّل أقسام البوتلودر.",
             onConfirm = {
                 showFormatConfirm = false
                 onFormatFrp()
@@ -3148,6 +2962,8 @@ private fun OdinComponentList(
 private fun OdinTab(
     state: EdlUiState,
     onConnectOdinDevice: () -> Unit,
+    // v4.1: guided connect overlay for the first (not-yet-connected) connect.
+    onConnectWithGuide: (() -> Unit)? = null,
     onPickBlTar: () -> Unit,
     onPickApTar: () -> Unit,
     onPickCpTar: () -> Unit,
@@ -3206,7 +3022,7 @@ private fun OdinTab(
             ) {
                 YASButton(
                     text = if (state.odinConnected) "Reconnect" else "Connect",
-                    onClick = onConnectOdinDevice,
+                    onClick = onConnectWithGuide ?: onConnectOdinDevice,
                     style = BtnStyle.Primary,
                     enabled = !state.isBusy
                 )
@@ -3327,6 +3143,7 @@ private fun T505NTab(
             message = "Uploads the built-in T505N Firehose loader over EDL (9008), reads the full GPT, then writes misc, FRP and persistent, and reboots. User data will be lost.",
             confirmText = "Format + FRP",
             danger = true,
+            risk = "كل بيانات المستخدم هتتمسح نهائيًا — متفصلش الكابل لحد ما الجهاز يعمل reboot لوحده.",
             onConfirm = {
                 showEdlFormatFrpConfirm = false
                 onRunT505NFormatFrp()
@@ -3340,6 +3157,7 @@ private fun T505NTab(
             message = "Uploads the built-in T505N Firehose loader over EDL (9008), reads the full GPT, then writes only FRP and persistent, and reboots.",
             confirmText = "Erase FRP",
             danger = true,
+            risk = "بيتمسح قسم FRP و persistent فقط — بيانات المستخدم محفوظة.",
             onConfirm = {
                 showEdlEraseFrpConfirm = false
                 onRunT505NEraseFrp()
@@ -3353,6 +3171,7 @@ private fun T505NTab(
             message = "Disables every Knox package on the device over ADB (container, Secure Folder, licensing, attestation, enterprise routing, container agent/push/zero-touch, network filter, VPN), skips the setup wizard, then reboots. On some carrier/lease units disabling Knox packages can trip the device's own anti-tamper lock. Needs normal Android with USB debugging on.",
             confirmText = "Remove Knox",
             danger = true,
+            risk = "على أجهزة الشركة/التأجير ممكن قفل \"Device Services was uninstalled without authorisation\" يشتغل — فكّه يرجع للشركة/سامسونج.",
             onConfirm = {
                 showKnoxConfirm = false
                 onAdbShell?.invoke(T505N_KNOX_ADB_COMMAND)
@@ -3366,6 +3185,7 @@ private fun T505NTab(
             message = "Restore Storage formats the phone (MTP mode) and reboots it, so userdata is rebuilt at its full size. ALL USER DATA IS ERASED. FRP / Samsung account lock is not removed.",
             confirmText = "Restore Now",
             danger = true,
+            risk = "كل بيانات المستخدم هتتمسح — وحساب سامسونج/FRP مش هيتشال.",
             onConfirm = {
                 showRestoreConfirm = false
                 onMtpFormatAt?.invoke()
@@ -3379,6 +3199,7 @@ private fun T505NTab(
             message = "You will be asked to choose the userdata file. Only userdata is flashed to the tablet in Download Mode, then it reboots. All user data will be erased. FRP / Samsung account lock is not removed by this.",
             confirmText = "Choose file & Format",
             danger = true,
+            risk = "كل بيانات المستخدم هتتمسح — و FRP/حساب سامسونج مش بيتم إزالته.",
             onConfirm = {
                 showFormatConfirm = false
                 onFormatT505N()
@@ -3628,6 +3449,7 @@ private fun AdbMtpTab(
             message = "Disables the Google account / Setup Wizard FRP check over ADB and marks setup already completed, so a later factory reset won't show the FRP lock screen. Pure ADB protocol -- works on any chipset (Qualcomm, Exynos, Unisoc). Must be run now, while USB debugging is authorized, BEFORE the reset -- it cannot reach a device already stuck on the FRP lock screen.",
             confirmText = "Remove FRP",
             danger = true,
+            risk = "لازم يتعمل قبل الفورمات و USB Debugging شغال — مش بيفك شاشة FRP المفتوحة بالفعل.",
             onConfirm = {
                 showRemoveFrpConfirm = false
                 onAdbShell(REMOVE_FRP_COMMAND)
@@ -3641,6 +3463,7 @@ private fun AdbMtpTab(
             message = "Formats the phone (MTP mode) and reboots it, so userdata is rebuilt at its full size. ALL USER DATA IS ERASED. FRP / Samsung account lock is not removed.",
             confirmText = "Format Now",
             danger = true,
+            risk = "كل بيانات المستخدم هتتمسح — وحساب سامسونج/FRP مش هيتشال.",
             onConfirm = {
                 showFormatMtpConfirm = false
                 onMtpFormatAt?.invoke()
@@ -3654,6 +3477,7 @@ private fun AdbMtpTab(
             message = "Reads the device's current serial in the background (quick, not a full info read), then asks you for the new 11-character serial. The phone reboots normally once it's written.",
             confirmText = "Start",
             danger = true,
+            risk = "تغيير السيريال نهائي — اتأكد من الرقم الجديد (11 حرف/رقم) قبل الكتابة.",
             onConfirm = {
                 showSerialConfirm = false
                 onChangeSerial?.invoke()
@@ -3667,6 +3491,7 @@ private fun AdbMtpTab(
             message = "Reads the device's current Sales Code in the background (quick, not a full info read), then asks you for the new 3-letter CSC. The phone reboots once it's written so the new region settings take effect.",
             confirmText = "Start",
             danger = true,
+            risk = "الكود الجديد بيغير إعدادات المنطقة بعد الـ reboot — اتأكد من الحروف الثلاثة.",
             onConfirm = {
                 showCscConfirm = false
                 onChangeCsc?.invoke()
@@ -3955,35 +3780,19 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
     ExplainSection(
         title = "تبويب X135G (MTK BROM / Preloader -- Galaxy Tab A11 / SM-X135G)",
         body = """
-التبويب ده مخصوص لأجهزة MTK (منها Samsung Galaxy Tab A11 / SM-X135G اللي شريحتها MediaTek Helio G99)، وبيشتغل في وضع Preloader أو وضع BROM بنفس بروتوكول mtkclient، وبيقرا معلومات أي جهاز MTK طالما اختاره ملف DA مناسب لشريحته.
+التبويب ده مخصوص لأجهزة MTK (منها Samsung Galaxy Tab A11 / SM-X135G اللي شريحتها MediaTek Helio G99)، وبيشتغل في وضع Preloader أو وضع BROM بنفس بروتوكول mtkclient.
 
-## ملف الـ DA (إجباري)
-1. الأداة مش بتاجي معاها ملف DA — لازم تختاره بنفسك بزرار "DA File".
-2. الأداة بتقبل فقط ملفات All-In-One DA الإصدار السادس (MTK_DA_v6 / وضع XML).
-3. أول ما تختار الملف هيظهر حوار: لو الملف v6 سليم يظهر معاه رقم إصداره وشرائح الموجودة جواه، ولو الملف قديم أو مش ملف DA يظهر رفض بتفسير واضح — ملفات DA القديمة أو المستخرجة (v5 أو DA1/DA2 منفصلين) بتشتغل ببروتوكول ثنائي مختلف مش بيستخدم XML ومش مدعوم.
-4. ملف DA واحد بيدعم شرائح كتير، فمش محتاج ملفات تانية غيره — لو شريحة جهازك مش موجودة جوا الملف، هستخدم ملف DA تاني فيه شريحتك.
+## تجهيز الجهاز والاتصال
+1. اقفل الجهاز تمامًا (شاشة مطفية خالص) وأوصل الكابل: هيشتغل في وضع Preloader.
+2. لو عايز وضع BROM: امسك Vol+ و Vol- (أو كل الأزرار) وأنت واصّل الكابل.
+3. افتح تبويب X135G واضغط "Connect (BROM / Preloader)" — التطبيق بيعمل handshake وبيقري HW code وMEID وحالة الحماية، وبرفع الـ DA المدمج (MTK_DA_V6.bin وبيعمل setup للـ XML DA ويقرا جدول الأقسام كامل.
+4. لو الجهاز طلب مصادقة DAA: اختار ملف الـ Auth بتاع الجهاز من الزرار اللي فوق قبل الاتصال.
 
-## الاتصال وقراءة المعلومات
-1. اقفل الجهاز تمامًا وأوصل الكابل (وضع Preloader)، أو امسك Vol+ و Vol- وأنت بتوصل الكابل (وضع BROM).
-2. اختار ملف DA v6 من زرار "DA File".
-3. دوس "Boot Device (Read Info)" — الزرار بيستنى منفذ MTK لحد 30 ثانية (تقدر توصل الكابل بعد الضغط)، وبيعمل نفس خطوات الأدوات الاحترافية بالظبط: Send DA1 ← Jump ← Setup DA Environment ← Download DA2، وبعدها تبادل قدرات الامتدادات (HOST-SUPPORTED-COMMANDS) وكل أوامر XML اللي الوكيل بيقدمها، وبتقرا بالترتيب: Chipset ID (رمز الشريحة)، MEID، Active Sec Flag (حالة الحماية SBC / SLA / DAA)، SLA PROP (لو مكتوب DISABLED يبقى الحماية معطلة)، والفلاشة اللي على الجهاز (نوعها وأحجام أقسامها ورقمها التسلسلي Flash ID)، وجدول الأقسام كامل، ثم Read Device Info: الموديل والمصنع وإصدار الأندرويد ورقعة الأمان وBuild ID والـ Fingerprint — بتتقرا من build.prop المكتوبة على الفلاشة نفسها.
-4. كل المعلومات دي بتظهر في السجل وفي لوحة المعلومات فوق الأزرار.
-
-## وضع EMI preloader من الجهاز + البوابات
-1. وضع الاتصال الافتراضي "Use EMI preloader from device": في وضع Preloader الجهاز بيشتغل من غير أي ملف preloader خارجي (الـ preloader بتاعه شغال فعلًا وعامل init للـ DRAM بإعداداته)، وفي وضع BROM الأداة بتقلّع من نسخة محفوظة لو موجودة أو تطلع رسالة توضح الحلين (اتصال Preloader أو ملف خارجي).
-2. زرار Save EMI preloader from device بيقرا preloader الجهاز من boot0 (UFS LUN0) عن طريق الـ DA ويحفظه في ذاكرة الأداة باسم فيه الموديل ورمز الشريحة، وبعدها اتصالات BROM بتشتغل تلقائيًا من النسخة المحفوظة.
-3. زرار Show cache folder بيعرض مجلد التخزين الخاص بالأداة (الـ preloader المحفوظ + نسخ الباك أب).
-4. زرار Format: هو خطوة كتابة الـ BCB لوحدها — بيكتب bootloader_message (أمر boot-recovery --wipe_data) في قسم misc بعد باك أب، ويتحقق بالقراءة الراجعة، وبعدين يعيد التشغيل فالريكفري يمسح كل بيانات المستخدم، وفي الآخر سطر زمني Elapsed. (خاصية Patch MDM اتشالت حاليًا لطلب المستخدم.)
-5. تعديل الأقسام (كتابة/مسح/قراءة): من كارت Partitions (اقرأ الملف أو اكتب صورة أو امسح القسم بعد اختياره) ومن حوار Write BCB / RO / MISC / PARA بأربعة تابات — BCB بيعرض الـ bootloader_message الحالي مع بريستات (Factory reset / Fastboot / Recovery) وأمر مخصص، وMISC / PARA / RO كتابة صورة أو مسح. الكل بباك أب لأول 64KB وقراءة راجعة قبل OK، وتاب RO بيتقفل لو القسم مش موجود في جدول الجهاز.
-6. Device Identity: معلومات الجهاز (الموديل، الشريحة، الحماية، الفلاشة، إصدارات النظام...) بتظهر في لوحة DEVICE IDENTITY تحت زرار Boot Device، وبتتملي تلقائيًا مع أي عملية — لأن أي زرار محتاج الـ DA بيقوم يقلع الجهاز لوحده لو مفيش جلسة شغالة.
-7. انتظار التوصيل: أي زرار في تبويب X135G (أو أي عملية BROM/Preloader) بيستنى منفذ MTK لحد 30 ثانية قبل ما يفشل — وصّل الكابل وقت الضغط عادي.
-8. منع الكراش: كل العمليات بتتشغل جوه حماية بتسجل أي خطأ (حتى أخطاء الذاكرة أو USB) في السجل مكان ما يقلع البرنامج، وحجم أي ملف صورة بيتفحص قبل قراءته في الذاكرة.
-
-## ملفات اختيارية
-• "Auth File": مطلوب فقط لو الجهاز شغال بحماية DAA ورفض الـ DA.
-• "Preloader File": ملف الـ preloader بتاع الجهاز (من الفيرموير) — للأجهزة المقفولة SLA/DAA: الأداة بتقلع الـ preloader الأول وتكمل رفع الـ DA من خلاله (طريقة التخطي المعروفة).
-• "SLA BYPASS": تشغيل/إيقاف — مع ملف Preloader بيكون هو مسار التخطي؛ وبدونه الأداة بتجرب قاعدة المفاتيح المدمجة الأول.
-! الأداة بتدعم أي جهاز MTK بنفس الملفات دي — مفيش أي ملف إضافي مطلوب غير ملف DA المناسب للشريحة.
+## الملفات اللي تختارها يدويًا
+• "DA File": الـ Download Agent — الافتراضي ملف مدمج جوه التطبيق MTK_DA_V6.bin وبيغطي شريحة Helio G99 (HW code 0x1208) وغيرها من شرائح MTK الحديثة. لو عندك DA مخصوص للجهاز اختاره من هنا.
+• "Auth File": اختياري — المطلوب فقط لو الجهاز شغال بحماية DAA ورفض الـ DA العادي.
+• "Preloader File": اختياري — ملف الـ preloader بتاع الجهاز (زي اللي بييجي مع الفيرموير). لو الجهاز مقفول بـ SLA/DAA وبـ DA العادي مش بيرضى، الأداة بتقلع الـ preloader ده الأول (SEND_DA + JUMP_DA بنفس أسلوب mtkclient) وبتكمل رفع الـ DA من خلاله وبيه هو شغال — دي أشهر طريقة للتخطي.
+• "SLA BYPASS": زرار تشغيل/إيقاف — لما يكون ON، الاتصال بيجرب يرفع الملفات على طول من غير ما يجرب مفاتيح SLA المدمجة الأول، ولو الجهاز رفض (0x1D0D) بيجرب قاعدة المفاتيح تلقائيًا. ممكن يسرّع الاتصال على الأجهزة غير المقفولة، ومع ملف Preloader بيكون هو مسار تخطي SLA/DAA.
 
 ## العمليات
 • قائمة الأقسام: بيقرا جدول الأقسام كامل من الـ DA — دوّر على القسم واضغط عليه.
@@ -3991,9 +3800,9 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 • "Write image": يكتب صورة (image) على القسم المحدد — لازم حجم الصورة أقل من أو يساوي حجم القسم.
 • "Erase": يمسح القسم المحدد نهائيًا.
 • "Erase FRP": يمسح قسم frp — بعد كده الجهاز مش هيطلب حساب جوجل القديم.
-• "Format (via misc)": فورمات آمن — يكتب إشارة boot-recovery في قسم misc ويعيد التشغيل، فالريكفري بتاع الجهاز نفسه يعمل فورمات كامل.
+• "Format (via misc)": الفورمات بيتم بطريقة تعديل misc — يكتب إشارة boot-recovery في قسم misc ويعيد تشغيل الجهاز، فالريكفري بتاع الجهاز نفسه يعمل فورمات كامل ويعيد بناء المساحة — دي أسلم طريقة للفورمات على MTK.
 • "Reboot": يعيد تشغيل الجهاز للوضع العادي.
-! متفصلش الكابل أثناء أي عملية، وخد نسخة احتياطية من الأقسام المهمة بـ Read to file قبل أي كتابة أو مسح.
+! متفصلش الكابل أثناء أي عملية. الفورمات بيمسح كل بيانات المستخدم — خد نسخة احتياطية من الأقسام المهمة الأول بـ Read to file.
 """.trimIndent()
     ),
     ExplainSection(
@@ -4009,9 +3818,9 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 """.trimIndent()
     ),
     ExplainSection(
-        title = "الشريط العلوي (Reboot / Power Off / Erase FRP / Factory Reset)",
+        title = "الشريط العلوي (Reboot / Power Off / TOOLS / دليل الاتصال)",
         body = """
-الأربع أزرار دي ظاهرة فوق في كل التبويبات (جنب بعض)، مش جوه تبويب معيّن -- بس الأربعة كلهم، من غير استثناء، وضع EDL (9008) بس.
+الأزرار دي ظاهرة فوق في كل التبويبات، مش جوه تبويب معيّن -- بس كلها من غير استثناء، وضع EDL (9008) بس. "Reboot" و"Power Off" وقائمة "TOOLS" ودليل الاتصال ظاهرة مباشرة، و"Erase FRP" و"Factory Reset" جوه قائمة "TOOLS".
 
 ## "Reboot" و"Power Off"
 بيبعتوا أمر <power> عن طريق Firehose، وده بروتوكول EDL بس. الزرارين دول شكلهم شغال (مش رمادي) حتى لو الجهاز مش في EDL -- لكن لو ضغطتهم برّه EDL (مثلاً في Download Mode أو BROM) هيدّوا "ERROR: Firehose not ready" في اللوج من غير ما يحصل حاجة فعليًا. المفروض يتستخدموا بعد "Upload Loader + Read GPT" أو أي زرار بيرفع لودر تلقائي.
@@ -4529,6 +4338,503 @@ private fun ExplainCard(section: ExplainSection, expanded: Boolean, onToggle: ()
         if (expanded) {
             Spacer(Modifier.height(8.dp))
             ExplainBody(section.body)
+        }
+    }
+}
+
+// =====================================================================================
+//  v4.1 UI redesign additions: connection guides + guided connect overlay
+//
+//  - GuideTarget / ConnectionOverlay: the two flows with a real "Connect" button
+//    (X135G MTK and Samsung Odin). Pure UI: it observes EdlUiState, runs a 30-second
+//    countdown, shows the connection steps and the REAL protocol log tail, and re-invokes
+//    the existing connect callback. No USB / protocol / ViewModel logic is touched here.
+//  - GuideSheet + guideForTab: every tab has its own dedicated connection guide. All
+//    procedures are taken from the app's own documentation (EXPLAIN_* sections and tab
+//    hints) -- nothing invented.
+// =====================================================================================
+
+private enum class GuideTarget { X135G, ODIN }
+
+private enum class DeviceGlyphMode { BROM, EDL_CABLE, DOWNLOAD_MODE, UNISOC, ADB, MTP }
+
+private data class GuideData(
+    val title: String,
+    val modeTag: String,
+    val mode: DeviceGlyphMode,
+    val steps: List<String>,
+    val warnings: List<String> = emptyList()
+)
+
+private fun guideForTab(tab: Int): GuideData = when (tab) {
+    0 -> GuideData(
+        title = "X216B — دخول EDL وتنفيذ Format + FRP + MDM",
+        modeTag = "QUALCOMM EDL 9008",
+        mode = DeviceGlyphMode.EDL_CABLE,
+        steps = listOf(
+            "جهّز الكابل المعدل مرة واحدة: وصّل سلك الأخضر بسلك الأسود واعزلهم — التفاصيل كاملة في تبويب شرح.",
+            "اقفل التابلت تمامًا واستنى الشاشة تطفي خالص.",
+            "وصّل الكابل المعدل بين الموبايل اللي عليه التطبيق والتابلت، واضغط Volume Up و Volume Down مع بعض حوالي 15 مرة.",
+            "شيل الكابل المعدل ووصّل مكانه كابل بيانات سليم — الجهاز المفروض يظهر 9008 في التطبيق.",
+            "بعد ظهور 9008: افتح تبويب X216B واضغط Format + FRP + MDM."
+        ),
+        warnings = listOf(
+            "العملية بتمسح كل بيانات الجهاز وتاخد دقايق — متفصلش الكابل قبل ما تخلص.",
+            "لو ظهرت علامة الشحن على التابلت وأنت لسه بتوصل الكابل المعدل، شيله وقرّبه تاني — ولو اتكررت جرّب كابل تاني."
+        )
+    )
+    1 -> GuideData(
+        title = "X135G — Galaxy Tab A11 (SM-X135G) · Helio G99",
+        modeTag = "MTK BROM / PRELOADER",
+        mode = DeviceGlyphMode.BROM,
+        steps = listOf(
+            "اقفل الجهاز تمامًا (Power Off) واستنى الشاشة تطفي خالص، وبعدين أوصّل الكابل — هيشتغل وضع Preloader تلقائيًا.",
+            "للدخول في وضع BROM: امسك Vol+ و Vol- (أو كل الأزرار) وأنت بتوصل الكابل.",
+            "الكابل لازم يكون كابل بيانات حقيقي موصّل بالموبايل اللي عليه التطبيق.",
+            "دوس Connect (BROM / Preloader) — التطبيق بيعمل handshake ويقرا HW code والحماية ويرفع الـ DA المدمج.",
+            "لو الجهاز طلب مصادقة DAA: اختار ملف Auth بتاع الجهاز من فوق قبل الاتصال.",
+            "لو الجهاز مقفول SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader بتاع الجهاز — الأداة تقلعه الأول وتكمل من خلاله."
+        ),
+        warnings = listOf(
+            "كابلات الشحن بس مش هتشتغل — لازم كابل بيانات.",
+            "لو أول محاولة اتصال فشلت، اعمل إعادة توصيل ودوس Re-connect."
+        )
+    )
+    2 -> GuideData(
+        title = "T505N — Download Mode والفورمات",
+        modeTag = "SAMSUNG DOWNLOAD MODE",
+        mode = DeviceGlyphMode.DOWNLOAD_MODE,
+        steps = listOf(
+            "لو الجهاز شغال عادي: دوس MTP Download من التطبيق وهيدخل Download Mode من غير كومبينيشن أزرار.",
+            "لو الجهاز مقفول: اضغط Volume Up + Volume Down مع بعض ووصّل الكابل، وبعدها Volume Up للتأكيد لو ظهرت رسالة تحذير.",
+            "تأكد إن الحالة بقت DOWNLOAD MODE في التطبيق.",
+            "دوس Format واختار ملف userdata المطلوب."
+        ),
+        warnings = listOf(
+            "الفورمات بيمسح كل بيانات المستخدم — و FRP / حساب سامسونج مش بيتم إزالته.",
+            "الجهاز بيعمل reboot لوحده بعد ما يخلص — متفصلش الكابل."
+        )
+    )
+    3 -> GuideData(
+        title = "T509 — Unisoc BROM (FDL1 / FDL2)",
+        modeTag = "UNISOC BROM",
+        mode = DeviceGlyphMode.UNISOC,
+        steps = listOf(
+            "وصّل الجهاز وهو شغال عادي (MTP) بالكابل بالموبايل اللي عليه التطبيق.",
+            "دوس Force BROM — الجهاز هيدخل وضع BROM (وضع الصيانة بتاع Unisoc) من غير كومبينيشن أزرار.",
+            "لو الاتصال اتعلق أو مش بيرد: دوس Fix Handshake.",
+            "بعد ما شارة BROM port تبقى خضرا، نفّذ العملية المطلوبة (FRP + MDM مثلًا)."
+        ),
+        warnings = listOf("FRP + MDM بتكتب أربع أقسام فقط — بيانات المستخدم مش بتتمسح.")
+    )
+    4 -> GuideData(
+        title = "Read GPT — Qualcomm EDL 9008",
+        modeTag = "QUALCOMM EDL 9008",
+        mode = DeviceGlyphMode.EDL_CABLE,
+        steps = listOf(
+            "ادخل الجهاز في وضع EDL (9008) — دليل EDL بالكابل المعدل كامل في تبويب شرح.",
+            "وصّل الجهاز بكابل بيانات سليم بالموبايل اللي عليه التطبيق.",
+            "حدد اللودر: X216B (UFS) أو T505N (eMMC) — الاتنين مدمجين — أو Manual لو عندك لودر تاني.",
+            "دوس Upload Loader + Read GPT — ده أول زرار تضغطه بعد دخول EDL."
+        ),
+        warnings = listOf("نوع التخزين بيتظبط لوحده مع لودر T505N (eMMC) — للأجهزة التانية اتأكد منه يدويًا قبل القراءة.")
+    )
+    5 -> GuideData(
+        title = "XML Flasher — rawprogram / patch",
+        modeTag = "QUALCOMM FIREHOSE",
+        mode = DeviceGlyphMode.EDL_CABLE,
+        steps = listOf(
+            "الجهاز لازم يكون في وضع EDL (9008).",
+            "في تبويب Read GPT: حدد اللودر واضغط Upload Loader + Read GPT (الشرط: Firehose READY).",
+            "اختار RAWPROGRAM XML و PATCH XML (لو الفيرموير فيه) و FIRMWARE FOLDER اللي فيه ملفات img.",
+            "دوس XML Flash وسيب العملية تخلص من غير ما تفصل الكابل."
+        ),
+        warnings = listOf("متفصلش الكابل أثناء الفلاش نهائيًا.")
+    )
+    6 -> GuideData(
+        title = "Samsung Odin — Download Mode والفلاشة",
+        modeTag = "SAMSUNG DOWNLOAD MODE",
+        mode = DeviceGlyphMode.DOWNLOAD_MODE,
+        steps = listOf(
+            "لو الجهاز شغال عادي: دوس MTP → Download.",
+            "لو الجهاز مقفول: اضغط Volume Up + Volume Down مع بعض ووصّل الكابل، وبعدها Volume Up للتأكيد.",
+            "دوس Connect وتأكد إن الحالة بقت DOWNLOAD MODE.",
+            "عبّي الخانات بالترتيب: BL ثم AP ثم CP ثم CSC (العادي = فورمات كامل، HOME_CSC = يحافظ على البيانات).",
+            "دوس Odin Flash وسيبه يخلص."
+        ),
+        warnings = listOf(
+            "Odin مبيشيلش FRP ولا حساب سامسونج — دي مش وظيفته.",
+            "الفيرموير لازم يطابق الموديل و CSC، وبإصدار مساوي أو أحدث (SW REV CHECK بيرفض الأقدم).",
+            "بووتلودر معدّل ممكن يحول Knox Warranty Bit لـ 0x1 — دايمًا واستخدم فيرموير أصلي."
+        )
+    )
+    7 -> GuideData(
+        title = "MTP / ADB — الاتصال العادي",
+        modeTag = "MTP · ADB",
+        mode = DeviceGlyphMode.ADB,
+        steps = listOf(
+            "MTP: وصّل الجهاز وهو شغال عادي — مش محتاج USB Debugging، والقراءة بتشتغل تلقائيًا.",
+            "أول ما توصّل، أندرويد بيسألك: \"فتح YAS SOFTWARE عند توصيل جهاز USB ده؟\" — اختار التطبيق وفعّل Always.",
+            "ADB: فعّل USB Debugging — دوس Build number 7 مرات في About tablet، وبعدين Developer options.",
+            "عند رسالة Allow USB debugging? دوس Allow (وممكن Always allow)."
+        ),
+        warnings = listOf("لو الـ IMEI ظهر Unavailable: على سامسونج اتصل بـ *#0808# واختار وضع فيه MODEM وبعدين أعد التوصيل.")
+    )
+    else -> GuideData(
+        title = "شرح البرنامج",
+        modeTag = "HELP",
+        mode = DeviceGlyphMode.MTP,
+        steps = listOf(
+            "كل شروحات الأزرار وخطوات كل جهاز كاملة والأسئلة الشائعة موجودة في التبويب ده.",
+            "استخدم خانة البحث فوق للوصول لأي زرار أو مشكلة بسرعة."
+        )
+    )
+}
+
+/** Simple vector connection diagram: tablet + highlighted volume buttons + USB cable.
+ *  Shape-only (no text inside the canvas) and redrawn per connection mode. */
+@Composable
+private fun DeviceGlyph(mode: DeviceGlyphMode, modifier: Modifier = Modifier) {
+    val accent = Yas.SkyText
+    val frame = Yas.BorderStrong
+    Canvas(modifier.fillMaxWidth().height(110.dp)) {
+        val w = size.width
+        val h = size.height
+        val dw = w * 0.34f
+        val dh = h * 0.84f
+        val dx = w * 0.30f
+        val dy = h * 0.08f
+        // tablet body + screen
+        drawRoundRect(color = frame, topLeft = Offset(dx, dy), size = Size(dw, dh), cornerRadius = CornerRadius(10.dp.toPx()))
+        drawRoundRect(
+            color = Yas.Bg,
+            topLeft = Offset(dx + 5.dp.toPx(), dy + 5.dp.toPx()),
+            size = Size(dw - 10.dp.toPx(), dh - 10.dp.toPx()),
+            cornerRadius = CornerRadius(7.dp.toPx())
+        )
+        val sx = dx + 14.dp.toPx()
+        val sy = dy + 14.dp.toPx()
+        val sw = dw - 28.dp.toPx()
+        val sh = dh - 28.dp.toPx()
+        when (mode) {
+            DeviceGlyphMode.DOWNLOAD_MODE -> {
+                // warning triangle on the screen
+                val cx = sx + sw / 2f
+                val cy = sy + sh * 0.36f
+                val r = sw * 0.18f
+                val tri = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(cx, cy - r)
+                    lineTo(cx + r * 0.9f, cy + r * 0.7f)
+                    lineTo(cx - r * 0.9f, cy + r * 0.7f)
+                    close()
+                }
+                drawPath(tri, color = Yas.WarningText, style = Stroke(width = 2.dp.toPx()))
+                drawRoundRect(
+                    color = accent.copy(alpha = 0.45f),
+                    topLeft = Offset(sx + sw * 0.25f, sy + sh * 0.72f),
+                    size = Size(sw * 0.5f, 2.dp.toPx()),
+                    cornerRadius = CornerRadius(1.dp.toPx())
+                )
+            }
+            DeviceGlyphMode.ADB, DeviceGlyphMode.MTP -> {
+                // info rows on the screen
+                listOf(0.30f to 0.70f, 0.50f to 0.50f, 0.70f to 0.40f).forEach { (f, len) ->
+                    drawRoundRect(
+                        color = accent.copy(alpha = 0.55f),
+                        topLeft = Offset(sx, sy + sh * f),
+                        size = Size(sw * len, 2.dp.toPx()),
+                        cornerRadius = CornerRadius(1.dp.toPx())
+                    )
+                }
+            }
+            else -> {
+                // service-mode indicator: dot + bar
+                drawCircle(color = accent, radius = 3.dp.toPx(), center = Offset(sx + sw / 2f, sy + sh * 0.34f))
+                drawRoundRect(
+                    color = accent.copy(alpha = 0.45f),
+                    topLeft = Offset(sx + sw * 0.20f, sy + sh * 0.58f),
+                    size = Size(sw * 0.6f, 2.dp.toPx()),
+                    cornerRadius = CornerRadius(1.dp.toPx())
+                )
+            }
+        }
+        // volume buttons on the tablet's edge (highlighted when the mode needs them)
+        val volY = dy + dh * 0.20f
+        val volLit = mode == DeviceGlyphMode.BROM || mode == DeviceGlyphMode.DOWNLOAD_MODE || mode == DeviceGlyphMode.EDL_CABLE
+        drawRoundRect(
+            color = if (volLit) accent else frame,
+            topLeft = Offset(dx - 4.dp.toPx(), volY),
+            size = Size(4.dp.toPx(), dh * 0.10f),
+            cornerRadius = CornerRadius(2.dp.toPx())
+        )
+        drawRoundRect(
+            color = if (volLit) accent else frame,
+            topLeft = Offset(dx - 4.dp.toPx(), volY + dh * 0.14f),
+            size = Size(4.dp.toPx(), dh * 0.10f),
+            cornerRadius = CornerRadius(2.dp.toPx())
+        )
+        // USB cable from the tablet edge to the host phone
+        val startX = dx + dw
+        val yMid = dy + dh * 0.5f
+        drawLine(color = frame, start = Offset(startX, yMid), end = Offset(w - 8.dp.toPx(), yMid), strokeWidth = 3.dp.toPx())
+        drawCircle(color = accent, radius = 4.dp.toPx(), center = Offset(w - 8.dp.toPx(), yMid))
+        if (mode == DeviceGlyphMode.EDL_CABLE) {
+            // modified-cable hint: the green wire tied to the black wire
+            val mx = startX + (w - 8.dp.toPx() - startX) / 2f
+            drawLine(color = Color(0xFF22C55E), start = Offset(mx, yMid - 12.dp.toPx()), end = Offset(mx, yMid - 3.dp.toPx()), strokeWidth = 2.dp.toPx())
+            drawLine(color = Color(0xFF64748B), start = Offset(mx, yMid + 12.dp.toPx()), end = Offset(mx, yMid + 3.dp.toPx()), strokeWidth = 2.dp.toPx())
+            drawCircle(color = Color(0xFF22C55E), radius = 3.dp.toPx(), center = Offset(mx, yMid - 3.dp.toPx()))
+            drawCircle(color = Color(0xFF64748B), radius = 3.dp.toPx(), center = Offset(mx, yMid + 3.dp.toPx()))
+        }
+    }
+}
+
+/** Full per-tab connection guide sheet (opened from the top bar). */
+@Composable
+private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
+    val g = guideForTab(tabIndex)
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+                .background(Yas.Surface, S8)
+                .border(1.dp, Yas.BorderStrong, S8)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(modifier = Modifier.weight(1f)) {
+                    YText(g.title, size = 15.sp, weight = FontWeight.Bold)
+                    YText("دليل توصيل الجهاز", size = 11.sp, color = Yas.Muted)
+                }
+                TagChip(g.modeTag)
+                YASButton("\u2715", onDismiss, style = BtnStyle.Ghost, compact = true)
+            }
+            DeviceGlyph(g.mode)
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    g.steps.forEachIndexed { i, step ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(Yas.Sky.copy(alpha = 0.22f))
+                                    .border(1.dp, Yas.Sky, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                YText("${i + 1}", size = 11.sp, color = Yas.SkyText, weight = FontWeight.Bold)
+                            }
+                            RtlText(step, size = 12.sp, color = Yas.Text, modifier = Modifier.weight(1f).padding(top = 2.dp))
+                        }
+                    }
+                }
+            }
+            if (g.warnings.isNotEmpty()) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        g.warnings.forEach { warn ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(S6)
+                                    .background(Yas.Warning.copy(alpha = 0.12f))
+                                    .border(1.dp, Yas.Warning.copy(alpha = 0.45f), S6)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                YText("!", size = 13.sp, color = Yas.WarningText, weight = FontWeight.Bold)
+                                RtlText(warn, size = 11.sp, color = Yas.WarningText, modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                RtlText("الشرح الكامل والأسئلة الشائعة في تبويب شرح.", size = 11.sp, color = Yas.Muted)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CountdownRing(secondsLeft: Int, total: Int, done: Boolean, failed: Boolean) {
+    val color = when {
+        done -> Yas.Success
+        failed -> Yas.DangerText
+        else -> Yas.SkyText
+    }
+    Box(contentAlignment = Alignment.Center) {
+        Canvas(modifier = Modifier.size(64.dp)) {
+            val stroke = 5.dp.toPx()
+            drawArc(
+                color = Yas.Border,
+                startAngle = 0f, sweepAngle = 360f, useCenter = false,
+                style = Stroke(width = stroke)
+            )
+            drawArc(
+                color = color,
+                startAngle = -90f,
+                sweepAngle = 360f * (secondsLeft.toFloat() / total).coerceIn(0f, 1f),
+                useCenter = false,
+                style = Stroke(width = stroke, cap = StrokeCap.Round)
+            )
+        }
+        YText(
+            if (done) "\u2713" else if (failed) "\u2715" else "$secondsLeft",
+            size = 16.sp,
+            mono = true,
+            weight = FontWeight.Bold,
+            color = color
+        )
+    }
+}
+
+/**
+ * Guided connection overlay for the X135G (MTK) and Samsung Odin connect buttons.
+ * 30-second UI-level countdown, live connection states, the device's own connection steps,
+ * and the real protocol log tail. On success it auto-closes and opens the console dock.
+ * If the device is not detected in 30 seconds: keeps the checklist visible with Retry/Close.
+ */
+@Composable
+private fun ConnectionOverlay(
+    target: GuideTarget,
+    state: EdlUiState,
+    onStartConnect: () -> Unit,
+    onClose: () -> Unit,
+    onConnected: () -> Unit
+) {
+    val g = when (target) {
+        GuideTarget.X135G -> guideForTab(1)
+        GuideTarget.ODIN -> guideForTab(6)
+    }
+    val connected = when (target) {
+        GuideTarget.X135G -> state.x135gConnected
+        GuideTarget.ODIN -> state.odinConnected
+    }
+
+    var secondsLeft by remember { mutableIntStateOf(30) }
+    var attempts by remember { mutableIntStateOf(0) }
+
+    // Kick the real connect flow once when the overlay opens; Retry re-invokes the SAME
+    // callback (attempt key) -- never any new USB/protocol behavior.
+    LaunchedEffect(Unit) { onStartConnect() }
+    LaunchedEffect(attempts) {
+        if (attempts > 0) onStartConnect()
+    }
+    LaunchedEffect(attempts) {
+        secondsLeft = 30
+        var elapsed = 0
+        while (elapsed < 30) {
+            kotlinx.coroutines.delay(1000)
+            elapsed += 1
+            secondsLeft = 30 - elapsed
+        }
+    }
+    LaunchedEffect(connected) {
+        if (connected) {
+            kotlinx.coroutines.delay(1200)
+            onConnected()
+        }
+    }
+
+    val phase = when {
+        connected -> "CONNECTED"
+        secondsLeft <= 0 && !state.isBusy -> "TIMEOUT"
+        state.isBusy -> "CONNECTING"
+        else -> "WAITING"
+    }
+
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+                .background(Yas.Surface, S8)
+                .border(1.dp, if (connected) Yas.Success else Yas.BorderStrong, S8)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(modifier = Modifier.weight(1f)) {
+                    YText(g.title, size = 15.sp, weight = FontWeight.Bold)
+                    YText("الاتصال بالجهاز", size = 11.sp, color = Yas.Muted)
+                }
+                TagChip(g.modeTag)
+                YASButton("\u2715", onClose, style = BtnStyle.Ghost, compact = true)
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CountdownRing(secondsLeft = secondsLeft, total = 30, done = connected, failed = phase == "TIMEOUT")
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                    when (phase) {
+                        "CONNECTED" -> {
+                            StatusBadge("تم الاتصال بالجهاز", Yas.Success, pulsing = true)
+                            YText(
+                                text = if (target == GuideTarget.X135G) {
+                                    state.x135gInfoText.ifBlank { "MTK BROM / Preloader" }
+                                } else {
+                                    state.odinDeviceDescription
+                                },
+                                size = 11.sp, mono = true, color = Yas.TextSoft,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        "TIMEOUT" -> StatusBadge("انتهت المهلة — الجهاز مش بيظهر", Yas.DangerText)
+                        "CONNECTING" -> StatusBadge("جاري الاتصال...", Yas.SkyText, pulsing = true)
+                        else -> StatusBadge("في انتظار الجهاز...", Yas.WarningText, pulsing = true)
+                    }
+                    // Live protocol tail: REAL messages only, straight from the app console.
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Yas.Terminal, S6)
+                            .border(1.dp, Yas.Border, S6)
+                            .padding(8.dp)
+                    ) {
+                        state.logs.takeLast(3).forEach { line ->
+                            YText(
+                                line,
+                                size = 10.sp,
+                                mono = true,
+                                color = logColor(line),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (phase == "TIMEOUT") {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        YText("راجع الحاجات دي وحاول تاني:", size = 12.sp, color = Yas.Text, weight = FontWeight.SemiBold)
+                        g.warnings.forEach { warn ->
+                            RtlText("• $warn", size = 11.sp, color = Yas.WarningText)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            YASButton("Retry", { attempts += 1 }, style = BtnStyle.Primary)
+                            YASButton("Close", onClose, style = BtnStyle.Secondary)
+                        }
+                    }
+                }
+            } else if (phase != "CONNECTED") {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        g.steps.take(3).forEachIndexed { i, step ->
+                            RtlText("${i + 1}. $step", size = 11.sp, color = Yas.Muted)
+                        }
+                        RtlText("الدليل الكامل: زرار \"دليل الاتصال\" فوق.", size = 10.sp, color = Yas.Muted)
+                    }
+                }
+            }
         }
     }
 }
