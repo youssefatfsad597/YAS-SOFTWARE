@@ -708,6 +708,17 @@ fun EdlMainScreen(
     onX135gEraseFrp: () -> Unit,
     onX135gFormatWipe: () -> Unit,
     onX135gReboot: () -> Unit,
+    // EMI preloader mode + DA gate + verified raw writer (BCB / MISC / PARA / RO) callbacks.
+    onX135gResolveDaDialog: (Boolean) -> Unit,
+    onX135gSetEmiMode: (String) -> Unit,
+    onX135gSaveEmiPreloader: () -> Unit,
+    onX135gShowCacheFolder: () -> Unit,
+    onX135gResolveEmiDialog: () -> Unit,
+    onX135gReadBcb: () -> Unit,
+    onX135gWriteBcb: (String, String) -> Unit,
+    onX135gBackupToCache: (String) -> Unit,
+    onX135gEraseRaw: (String) -> Unit,
+    onX135gPickRawImage: (String) -> Unit,
     onToggleEmbeddedFirmware: (Boolean) -> Unit,
     onForceBrom: () -> Unit,
     onFixHandshake: () -> Unit,
@@ -845,7 +856,17 @@ fun EdlMainScreen(
                 onErasePartition = onX135gErasePartition,
                 onEraseFrp = onX135gEraseFrp,
                 onFormatWipe = onX135gFormatWipe,
-                onReboot = onX135gReboot
+                onReboot = onX135gReboot,
+                onResolveDaDialog = onX135gResolveDaDialog,
+                onSetEmiMode = onX135gSetEmiMode,
+                onSaveEmiPreloader = onX135gSaveEmiPreloader,
+                onShowCacheFolder = onX135gShowCacheFolder,
+                onResolveEmiDialog = onX135gResolveEmiDialog,
+                onReadBcb = onX135gReadBcb,
+                onWriteBcb = onX135gWriteBcb,
+                onBackupToCache = onX135gBackupToCache,
+                onEraseRaw = onX135gEraseRaw,
+                onPickRawImage = onX135gPickRawImage
             )
             2 -> T505NTab(
                 state = state,
@@ -1792,12 +1813,62 @@ private fun X135GTab(
     onErasePartition: (String) -> Unit,
     onEraseFrp: () -> Unit,
     onFormatWipe: () -> Unit,
-    onReboot: () -> Unit
+    onReboot: () -> Unit,
+    onResolveDaDialog: (Boolean) -> Unit,
+    onSetEmiMode: (String) -> Unit,
+    onSaveEmiPreloader: () -> Unit,
+    onShowCacheFolder: () -> Unit,
+    onResolveEmiDialog: () -> Unit,
+    onReadBcb: () -> Unit,
+    onWriteBcb: (String, String) -> Unit,
+    onBackupToCache: (String) -> Unit,
+    onEraseRaw: (String) -> Unit,
+    onPickRawImage: (String) -> Unit
 ) {
     var confirmErase by remember { mutableStateOf<String?>(null) }
     var confirmFrp by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
+    var showRawParts by remember { mutableStateOf(false) }
     val selected = state.x135gSelectedPartition
+
+    // Gate 0 -- BROM-mode fallback: the device's own preloader is not running and no
+    // cached/external preloader exists; explain the two ways out.
+    state.x135gEmiDialog?.let { dlg ->
+        YASConfirmDialog(
+            title = "وضع BROM -- preloader الجهاز غير متاح",
+            message = dlg.message,
+            confirmText = "فهمت",
+            danger = !dlg.accepted,
+            onConfirm = onResolveEmiDialog,
+            onDismiss = onResolveEmiDialog
+        )
+    }
+
+    // DA v6 gate dialog: the tool accepts ONLY MTK All-In-One DA v6 (XML mode). Legacy
+    // agents would need the SEND_DA1 / SEND_DA2 flow, which is not implemented here.
+    state.x135gDaDialog?.let { dlg ->
+        YASConfirmDialog(
+            title = if (dlg.accepted) "ملف DA v6 — مقبول" else "ملف DA غير مدعوم",
+            message = dlg.message,
+            confirmText = "موافق",
+            danger = !dlg.accepted,
+            onConfirm = { onResolveDaDialog(dlg.accepted) },
+            onDismiss = { onResolveDaDialog(dlg.accepted) }
+        )
+    }
+
+    // Gate 4 -- BCB / RO / MISC / PARA verified raw writer.
+    if (showRawParts) {
+        X135gRawPartitionsDialog(
+            state = state,
+            onDismiss = { showRawParts = false },
+            onReadBcb = onReadBcb,
+            onWriteBcb = onWriteBcb,
+            onBackupToCache = onBackupToCache,
+            onEraseRaw = onEraseRaw,
+            onPickRawImage = onPickRawImage
+        )
+    }
 
     if (confirmErase != null) {
         val target = state.x135gPartitions.firstOrNull { it.name == confirmErase }
@@ -1910,6 +1981,34 @@ private fun X135GTab(
                 compact = true,
                 enabled = !state.isBusy
             )
+            // Gate 0 -- connection mode: the device's own (EMI) preloader vs an external file.
+            YASButton(
+                text = if (state.x135gEmiMode == "device") "EMI PRELOADER: FROM DEVICE (no file needed)" else "EMI PRELOADER: EXTERNAL FILE",
+                onClick = { onSetEmiMode(if (state.x135gEmiMode == "device") "file" else "device") },
+                modifier = Modifier.fillMaxWidth(),
+                style = BtnStyle.Ghost,
+                compact = true,
+                enabled = !state.isBusy
+            )
+            YASButton(
+                text = "Save EMI preloader from device",
+                onClick = onSaveEmiPreloader,
+                modifier = Modifier.fillMaxWidth(),
+                style = BtnStyle.Secondary,
+                compact = true,
+                enabled = state.x135gDaReady && !state.isBusy
+            )
+            if (state.x135gEmiInfoText.isNotBlank()) {
+                YText(state.x135gEmiInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
+            }
+            YASButton(
+                text = "Show cache folder",
+                onClick = onShowCacheFolder,
+                modifier = Modifier.fillMaxWidth(),
+                style = BtnStyle.Ghost,
+                compact = true,
+                enabled = !state.isBusy
+            )
             YASButton(
                 text = if (state.x135gConnected) "Re-connect" else "Connect (BROM / Preloader)",
                 onClick = onConnectWithGuide ?: onConnect,
@@ -1921,7 +2020,7 @@ private fun X135GTab(
             if (state.x135gInfoText.isNotBlank()) {
                 YText(state.x135gInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
             }
-            Hint("النتيجة: الاتصال بجهاز X135G في وضع BROM أو Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل (Preloader)، أو امسك Vol+ / Vol- وأوصل الكابل (BROM). لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق. للأجهزة المقفولة بـ SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader للجهاز (زي ملف preloader من الفيرموير) -- الأداة تقلع الـ preloader الأول (mtkclient-style) وتكمل رفع الـ DA من خلاله. ملفات الـ DA والـ Auth والـ Preloader كلها اختيارية يدويًا.")
+            Hint("النتيجة: الاتصال بجهاز X135G في وضع BROM أو Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل (Preloader)، أو امسك Vol+ / Vol- وأوصل الكابل (BROM). لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق. للأجهزة المقفولة بـ SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader للجهاز (زي ملف preloader من الفيرموير) -- الأداة تقلع الـ preloader الأول (mtkclient-style) وتكمل رفع الـ DA من خلاله. ملفات الـ DA والـ Auth والـ Preloader كلها اختيارية يدويًا.\n• EMI PRELOADER — وضع الاتصال: FROM DEVICE (الافتراضي) بيستخدم preloader الجهاز نفسه من غير أي ملف خارجي؛ لو اتصلت في وضع Preloader مش محتاج ملف خالص، ولو اتصلت في وضع BROM الأداة بتقلّع من النسخة المحفوظة أو تطلب ملف برسالة واضحة. EXTERNAL FILE هو المسار اليدوي القديم.\n• Save EMI preloader from device — بيقرا preloader الجهاز من boot0 (UFS LUN0) عن طريق الـ DA ويحفظه في ذاكرة الأداة، فأي اتصال BROM بعدين يشتغل من غير ملف.\n• Show cache folder — بيعرض مجلد التخزين الخاص بالأداة (الـ preloader المحفوظ + نسخ الباك أب).")
         }
 
         YASCard(
@@ -2013,8 +2112,178 @@ private fun X135GTab(
                 style = BtnStyle.Secondary,
                 enabled = state.x135gDaReady && !state.isBusy
             )
-            Hint("Erase FRP — النتيجة: مسح قسم FRP نهائيًا فلا يظهر طلب الحساب السابق. Format (via misc) — النتيجة: كتابة إشارة boot-recovery في قسم misc وإعادة تشغيل الجهاز، فمسح بيانات المستخدم يتم بواسطة الريكفري نفسه بأمان ثم reboot. Reboot — النتيجة: إعادة تشغيل عادية. الوضع المطلوب: جهاز متصل.")
+            // Gate 4 -- verified raw writer for BCB / MISC / PARA / RO.
+            YASButton(
+                "Write BCB / RO / MISC / PARA",
+                { showRawParts = true },
+                Modifier.fillMaxWidth(),
+                style = BtnStyle.Secondary,
+                enabled = !state.isBusy
+            )
+            Hint("Erase FRP — النتيجة: مسح قسم FRP نهائيًا فلا يظهر طلب الحساب السابق. Format (via misc) — النتيجة: كتابة إشارة boot-recovery في قسم misc وإعادة تشغيل الجهاز، فمسح بيانات المستخدم يتم بواسطة الريكفري نفسه بأمان ثم reboot. Reboot — النتيجة: إعادة تشغيل عادية. Write BCB / RO / MISC / PARA — النتيجة: حوار كتابة/مسح متخصص لكل قسم (BCB ببريستاتات جاهزة وأمر مخصص، MISC / PARA / RO كتابة صورة أو مسح) مع باك أب وقراءة راجعة كاملة قبل OK — تعديل الأقسام أو الكتابة أو الحذف كله متحقق عليه، ومش شرط جهاز متصل: أي زرار بيستنى المنفذ لحد 30 ثانية وبيقوم يقلع الجهاز تلقائيًا.")
         }
+    }
+}
+
+// =====================================================================================
+//  X135G Gate 4 dialog (verified raw BCB/RO/MISC/PARA writer). The old multi-step
+//  "Service Tasks" chain was removed -- Format is now a single verified button.
+// =====================================================================================
+
+/** Gate 4 -- one tab per target partition. A tab is only usable when that partition
+ *  exists in the device GPT (the RO tab disables itself with a label otherwise). Every
+ *  write/erase backs up the original head to the app cache and verifies by read-back. */
+@Composable
+private fun X135gRawPartitionsDialog(
+    state: EdlUiState,
+    onDismiss: () -> Unit,
+    onReadBcb: () -> Unit,
+    onWriteBcb: (String, String) -> Unit,
+    onBackupToCache: (String) -> Unit,
+    onEraseRaw: (String) -> Unit,
+    onPickRawImage: (String) -> Unit
+) {
+    var tab by remember { mutableIntStateOf(0) }
+    var confirmBcb by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var confirmWrite by remember { mutableStateOf<String?>(null) }
+    var confirmErase by remember { mutableStateOf<String?>(null) }
+    val targets = listOf("BCB", "MISC", "PARA", "RO")
+    val bcb = state.x135gBcbInfo
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Yas.Surface,
+        shape = S8,
+        title = { YText("Write BCB / RO / MISC / PARA", size = 15.sp, weight = FontWeight.Bold) },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    targets.forEachIndexed { i, t ->
+                        val exists = state.x135gPartitions.any { it.name.equals(t.lowercase(), true) }
+                        YASButton(
+                            if (t == "RO" && !exists) "RO (n/a)" else t,
+                            { tab = i },
+                            style = if (tab == i) BtnStyle.Primary else BtnStyle.Ghost,
+                            compact = true,
+                            // T7: a device without a `ro` partition disables the tab, no crash.
+                            enabled = t != "RO" || exists
+                        )
+                    }
+                }
+                when (tab) {
+                    0 -> {
+                        YASButton(
+                            "Read current BCB",
+                            onReadBcb,
+                            Modifier.fillMaxWidth(),
+                            style = BtnStyle.Secondary,
+                            compact = true,
+                            enabled = !state.isBusy
+                        )
+                        if (bcb == null) {
+                            YText("misc carries no parsed bootloader_message yet (all zeros = clean).", size = 11.sp, color = Yas.Muted)
+                        } else {
+                            YText(
+                                "[${bcb.variant}]\ncommand  = \"${bcb.command}\"\nstatus   = \"${bcb.status}\"\n" +
+                                    "recovery = ${bcb.recovery.replace("\n", " | ").ifBlank { "(empty)" }}\n" +
+                                    "stage    = \"${bcb.stage}\"",
+                                size = 11.sp, mono = true, color = Yas.TextSoft
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            YASButton("Factory reset", { confirmBcb = "boot-recovery" to "recovery\n--wipe_data\n" }, style = BtnStyle.DangerSoft, compact = true)
+                            YASButton("Fastboot", { confirmBcb = "boot-fastboot" to "recovery\n" }, style = BtnStyle.Secondary, compact = true)
+                            YASButton("Recovery", { confirmBcb = "boot-recovery" to "recovery\n" }, style = BtnStyle.Secondary, compact = true)
+                        }
+                        var customCmd by remember { mutableStateOf("") }
+                        YASTextField(
+                            customCmd,
+                            { customCmd = it },
+                            placeholder = "custom command (e.g. boot-xyz)",
+                            mono = true
+                        )
+                        YASButton(
+                            "Write custom",
+                            { if (customCmd.isNotBlank()) confirmBcb = customCmd to "recovery\n" },
+                            Modifier.fillMaxWidth(),
+                            style = BtnStyle.Primary,
+                            compact = true,
+                            enabled = customCmd.isNotBlank() && !state.isBusy
+                        )
+                    }
+                    else -> {
+                        val name = targets[tab].lowercase()
+                        val part = state.x135gPartitions.firstOrNull { it.name.equals(name, true) }
+                        if (part == null) {
+                            YText("Partition '$name' does not exist on this device's GPT.", size = 11.sp, color = Yas.Muted)
+                        } else {
+                            YText(
+                                "'$name' -- ${formatSize(part.sizeBytes)} at 0x${java.lang.Long.toHexString(part.startByte)}",
+                                size = 11.sp, mono = true, color = Yas.TextSoft
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            YASButton("Backup", { onBackupToCache(name) }, style = BtnStyle.Ghost, compact = true, enabled = part != null && !state.isBusy)
+                            YASButton("Write image", { if (part != null) confirmWrite = name }, style = BtnStyle.Primary, compact = true, enabled = part != null && !state.isBusy)
+                            YASButton("Erase", { if (part != null) confirmErase = name }, style = BtnStyle.DangerSoft, compact = true, enabled = part != null && !state.isBusy)
+                        }
+                        if (name == "para") {
+                            YText("تحذير: قسم para بيأثر على سلوك وضع البوت (boot-mode) على أجهزة MTK.", size = 11.sp, color = Yas.WarningText)
+                        }
+                    }
+                }
+                YText(
+                    "كل عملية كتابة أو مسح: باك أب لأول 64KB في ذاكرة الأداة + قراءة راجعة قبل OK.",
+                    size = 11.sp, color = Yas.Muted
+                )
+            }
+        },
+        confirmButton = { YASButton("Close", onDismiss, style = BtnStyle.Secondary) }
+    )
+    confirmBcb?.let { (cmd, rec) ->
+        YASConfirmDialog(
+            title = "Write BCB?",
+            message = "Writes command=\"$cmd\" (2 KB AOSP bootloader_message) into misc. Backup + read-back verify run automatically.",
+            confirmText = "Write BCB",
+            danger = true,
+            risk = "الأمر بيتكتب في قسم misc — لو الأمر boot-recovery --wipe_data الجهاز هيمسح بيانات المستخدم عند الإقلاع التالي.",
+            onConfirm = { onWriteBcb(cmd, rec); confirmBcb = null },
+            onDismiss = { confirmBcb = null }
+        )
+    }
+    confirmWrite?.let { name ->
+        YASConfirmDialog(
+            title = "Write image to '$name'?",
+            message = "Pick an image file (it must fit the partition). The original first 64 KB is backed up to the app cache and the write is verified by a full read-back.",
+            confirmText = "Pick image",
+            danger = true,
+            risk = "كتابة صورة على القسم بتغير محتواه نهائيًا — الباك أب التلقائي لأول 64KB بيسمح بالرجوع جزئيًا فقط.",
+            onConfirm = { onPickRawImage(name); confirmWrite = null },
+            onDismiss = { confirmWrite = null }
+        )
+    }
+    confirmErase?.let { name ->
+        val part = state.x135gPartitions.firstOrNull { it.name.equals(name, true) }
+        YASConfirmDialog(
+            title = "Erase '$name'?",
+            message = "Erases '${name}'" + (part?.let { " (${formatSize(it.sizeBytes)})" } ?: "") + ". The original first 64 KB is backed up first; erased samples are verified afterwards.",
+            confirmText = "Erase now",
+            danger = true,
+            risk = "مسح القسم نهائي — قسم para بيأثر على وضع البوت وقسم misc بيتحكم في أمر الريكفري الجاي.",
+            onConfirm = { onEraseRaw(name); confirmErase = null },
+            onDismiss = { confirmErase = null }
+        )
     }
 }
 
