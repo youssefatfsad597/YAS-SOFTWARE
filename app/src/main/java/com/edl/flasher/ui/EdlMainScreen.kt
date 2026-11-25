@@ -28,11 +28,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -631,7 +633,7 @@ private fun connMode(s: EdlUiState): ConnMode = when {
     s.t509BromConnected -> ConnMode("Unisoc BROM", Yas.Success, true)
     s.usbConnected -> ConnMode("9008 EDL", Yas.Success, true)
     s.odinConnected -> ConnMode("Samsung Odin", Color(0xFF60A5FA), true)
-    s.x135gConnected -> ConnMode("MTK BROM/Preloader", Color(0xFF34D399), true)
+    s.x135gConnected -> ConnMode("MTK Preloader", Color(0xFF34D399), true)
     // MTP-only, ADB-only and MTP+ADB are three distinct states and must never collapse into
     // one label: that's what made the old badge show "MTP + ADB" even when only MTP (no ADB
     // daemon) was actually connected.
@@ -766,6 +768,9 @@ fun EdlMainScreen(
     onAdbReboot: (String, String) -> Unit,
     onAdbShell: (String) -> Unit,
     onAdbScript: ((String, String) -> Unit)? = null,
+    // v4.2: same as onAdbScript but the ViewModel keeps retrying the ADB handshake for up
+    // to 30 seconds before giving up (used by the Remove-Knox QR sheet's "Enable ADB").
+    onAdbScriptWait: ((String, String) -> Unit)? = null,
     // MTP storage read + AT format ("restore original space"). Optional so older call sites compile.
     onMtpFormatAt: (() -> Unit)? = null,
     // One-button flows: no text field to fill in first. The task reads the device in the
@@ -796,6 +801,9 @@ fun EdlMainScreen(
     // v4.1 additions: per-tab connection guide sheet + connect overlay with a 30s countdown.
     var showGuide by remember { mutableStateOf(false) }
     var connectOverlay by remember { mutableStateOf<GuideTarget?>(null) }
+    // v4.2: Remove-Knox on T505N / T509 opens the YAS-Provisioning QR sheet first; pressing
+    // "Enable ADB" there closes the sheet and runs the script with a 30s device-connect wait.
+    var knoxQrTarget by remember { mutableStateOf<KnoxQrTarget?>(null) }
     // X135G (MTK BROM / Preloader) sits right after X216B -- both are the first-stop
     // "device family" tabs; every other tab keeps its previous relative order (indices shifted by one).
     val tabTitles = listOf("X216B", "X135G", "T505N", "T509", "Read GPT", "XML Flasher", "Samsung Odin", "MTP / ADB", "شرح")
@@ -833,6 +841,11 @@ fun EdlMainScreen(
     // Remove-Knox scripts run quietly (loading bar only, commands never shown).
     val knoxRunner: (String) -> Unit = { cmd ->
         if (onAdbScript != null) onAdbScript("Remove Knox", cmd) else onAdbShell(cmd)
+    }
+    // v4.2: the "Enable ADB" button of the QR sheet -- closes the sheet first (the state is
+    // cleared by the button handler itself), then starts the script with the 30-second wait.
+    val knoxQrRunner: (String) -> Unit = { cmd ->
+        if (onAdbScriptWait != null) onAdbScriptWait("Remove Knox", cmd) else knoxRunner(cmd)
     }
 
     val tabContent: @Composable () -> Unit = {
@@ -875,7 +888,8 @@ fun EdlMainScreen(
                 onRunT505NFormatFrp = onRunT505NFormatFrp,
                 onRunT505NEraseFrp = onRunT505NEraseFrp,
                 onMtpFormatAt = onMtpFormatAt,
-                onAdbShell = knoxRunner
+                onAdbShell = knoxRunner,
+                onKnoxQr = { knoxQrTarget = KnoxQrTarget.T505N }
             )
             3 -> T509Tab(
                 state = state,
@@ -883,7 +897,8 @@ fun EdlMainScreen(
                 onFixHandshake = onFixHandshake,
                 onExitBrom = onExitBrom,
                 onFormatFrp = onT509FormatFrp,
-                onAdbShell = knoxRunner
+                onAdbShell = knoxRunner,
+                onKnoxQr = { knoxQrTarget = KnoxQrTarget.T509 }
             )
             4 -> ReadGptTab(
                 state = state,
@@ -1073,6 +1088,19 @@ fun EdlMainScreen(
     // v4.1: per-tab connection guide sheet.
     if (showGuide) {
         GuideSheet(tabIndex = selectedTab, onDismiss = { showGuide = false })
+    }
+    // v4.2: Remove-Knox QR provisioning sheet (T505N / T509). "Enable ADB" clears the state
+    // (closing the sheet immediately) and runs the script with the 30-second connect wait.
+    knoxQrTarget?.let { target ->
+        ProvisioningSheet(
+            deviceTitle = "${target.device} — Remove Knox",
+            onDismiss = { knoxQrTarget = null },
+            onEnableAdb = {
+                val script = target.script
+                knoxQrTarget = null
+                knoxQrRunner(script)
+            }
+        )
     }
     // v4.1: connect overlay (countdown + live protocol tail). Pure UI -- it only observes
     // EdlUiState and re-invokes the same connect callbacks; USB/protocol logic untouched.
@@ -1447,7 +1475,7 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
                 InspectorRow("Last read", state.infoSavedAt, copy = false, mono = true)
             }
             if (state.x135gConnected) {
-                InspectorRow("MTK port", state.x135gInfoText.ifBlank { "MTK BROM / Preloader" }, copy = false, mono = false)
+                InspectorRow("MTK port", state.x135gInfoText.ifBlank { "MTK Preloader" }, copy = false, mono = false)
                 if (state.x135gPartitions.isNotEmpty()) {
                     InspectorRow("MTK partitions", "${state.x135gPartitions.size} partitions (from the XML DA)", copy = false, mono = false)
                 }
@@ -1696,6 +1724,14 @@ private val T505N_KNOX_ADB_COMMAND = """
 // It is not a "knox"-named package and pm can't selectively cripple it without producing that
 // same lock, so it stays untouched no matter how this list is widened.
 
+/** The devices whose Remove-Knox button opens the YAS-Provisioning QR sheet first:
+ *  the QR installs "YAS Enable ADB" on the tablet as Device Owner during first-time setup,
+ *  which is what makes the ADB-based Knox removal clean (setup wizard skipped, ADB enabled). */
+private enum class KnoxQrTarget(val device: String, val script: String) {
+    T505N("T505N", T505N_KNOX_ADB_COMMAND),
+    T509("T509", T509_ADB_COMMAND)
+}
+
 @Composable
 private fun Hint(text: String) {
     // Button hints are written in Arabic (the user's language). isolateLatin() keeps every
@@ -1835,7 +1871,7 @@ private fun X135GTab(
     // cached/external preloader exists; explain the two ways out.
     state.x135gEmiDialog?.let { dlg ->
         YASConfirmDialog(
-            title = "وضع BROM -- preloader الجهاز غير متاح",
+            title = "preloader الجهاز غير متاح",
             message = dlg.message,
             confirmText = "فهمت",
             danger = !dlg.accepted,
@@ -1926,7 +1962,7 @@ private fun X135GTab(
     ) {
         YASCard(
             title = "X135G Service",
-            subtitle = "SM-X135G  \u00B7  MediaTek Helio G99  \u00B7  BROM / Preloader",
+            subtitle = "SM-X135G  \u00B7  MediaTek Helio G99  \u00B7  Preloader",
             trailing = {
                 StatusBadge(
                     text = if (state.x135gConnected) "MTK READY" else "NOT CONNECTED",
@@ -2010,7 +2046,7 @@ private fun X135GTab(
                 enabled = !state.isBusy
             )
             YASButton(
-                text = if (state.x135gConnected) "Re-connect" else "Connect (BROM / Preloader)",
+                text = if (state.x135gConnected) "Re-connect" else "Connect (Preloader)",
                 onClick = onConnectWithGuide ?: onConnect,
                 modifier = Modifier.fillMaxWidth(),
                 style = BtnStyle.Primary,
@@ -2020,7 +2056,7 @@ private fun X135GTab(
             if (state.x135gInfoText.isNotBlank()) {
                 YText(state.x135gInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
             }
-            Hint("النتيجة: الاتصال بجهاز X135G في وضع BROM أو Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل (Preloader)، أو امسك Vol+ / Vol- وأوصل الكابل (BROM). لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق. للأجهزة المقفولة بـ SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader للجهاز (زي ملف preloader من الفيرموير) -- الأداة تقلع الـ preloader الأول (mtkclient-style) وتكمل رفع الـ DA من خلاله. ملفات الـ DA والـ Auth والـ Preloader كلها اختيارية يدويًا.\n• EMI PRELOADER — وضع الاتصال: FROM DEVICE (الافتراضي) بيستخدم preloader الجهاز نفسه من غير أي ملف خارجي؛ لو اتصلت في وضع Preloader مش محتاج ملف خالص، ولو اتصلت في وضع BROM الأداة بتقلّع من النسخة المحفوظة أو تطلب ملف برسالة واضحة. EXTERNAL FILE هو المسار اليدوي القديم.\n• Save EMI preloader from device — بيقرا preloader الجهاز من boot0 (UFS LUN0) عن طريق الـ DA ويحفظه في ذاكرة الأداة، فأي اتصال BROM بعدين يشتغل من غير ملف.\n• Show cache folder — بيعرض مجلد التخزين الخاص بالأداة (الـ preloader المحفوظ + نسخ الباك أب).")
+            Hint("النتيجة: الاتصال بجهاز X135G في وضع Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل — بيدخل Preloader لوحده من غير الضغط على أي زرار خالص. لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق. للأجهزة المقفولة بـ SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader للجهاز (زي ملف preloader من الفيرموير) -- الأداة تقلع الـ preloader الأول (mtkclient-style) وتكمل رفع الـ DA من خلاله. ملفات الـ DA والـ Auth والـ Preloader كلها اختيارية يدويًا.\n• EMI PRELOADER — وضع الاتصال: FROM DEVICE (الافتراضي) بيستخدم preloader الجهاز نفسه من غير أي ملف خارجي — ولأن الجهاز بيدخل Preloader لوحده، مش محتاج ملف خالص في الحالة العادية. EXTERNAL FILE هو المسار اليدوي القديم.\n• Save EMI preloader from device — بيقرا preloader الجهاز من boot0 (UFS LUN0) عن طريق الـ DA ويحفظه في ذاكرة الأداة كنسخة احتياطية.\n• Show cache folder — بيعرض مجلد التخزين الخاص بالأداة (الـ preloader المحفوظ + نسخ الباك أب).")
         }
 
         YASCard(
@@ -2345,7 +2381,10 @@ private fun T509Tab(
     onFixHandshake: () -> Unit,
     onExitBrom: () -> Unit,
     onFormatFrp: () -> Unit,
-    onAdbShell: (String) -> Unit
+    onAdbShell: (String) -> Unit,
+    // v4.2: when supplied, "T509 Remove Knox" opens the YAS-Provisioning QR sheet instead of
+    // the plain confirm dialog (the QR + tablet steps + "Enable ADB" button flow).
+    onKnoxQr: (() -> Unit)? = null
 ) {
     var showKnoxConfirm by remember { mutableStateOf(false) }
     var showFormatConfirm by remember { mutableStateOf(false) }
@@ -2463,13 +2502,13 @@ private fun T509Tab(
         ) {
             YASButton(
                 text = T509_ADB_BUTTON_LABEL,
-                onClick = { showKnoxConfirm = true },
+                onClick = onKnoxQr ?: { showKnoxConfirm = true },
                 modifier = Modifier.fillMaxWidth(),
                 style = BtnStyle.Primary,
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("النتيجة: تعطيل Knox و MDM بالكامل وتخطي شاشة الإعداد الأولي وإعادة تشغيل الجهاز. الوضع المطلوب: أندرويد عادي + USB Debugging مفعّل ومقبول.")
+            Hint("النتيجة: شاشة رمز الـ QR الرسمي (YAS Enable ADB) بخطوات التابلت كاملة: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة، تعمل scan للـ QR، توصل وايفاي وتكمل، وتفعل ADB — وبعدين زرار Enable ADB بيقفل الشاشة وينفّذ التعطيل ويستنى لحد 30 ثانية لحد ما الجهاز يتصل. الوضع المطلوب: أندرويد عادي + USB Debugging. التعطيل بيشمل Knox وMDM كامل وبيتخطى شاشة الإعداد وبيعمل reboot، ومن غير ما يلمس Device Services (Knox Guard) ولا أي باكدج مسؤول نشط عشان قفل الحماية (8133) مش هيبان.")
         }
     }
 }
@@ -3399,7 +3438,10 @@ private fun T505NTab(
     onRunT505NFormatFrp: () -> Unit,
     onRunT505NEraseFrp: () -> Unit,
     onMtpFormatAt: (() -> Unit)? = null,
-    onAdbShell: ((String) -> Unit)? = null
+    onAdbShell: ((String) -> Unit)? = null,
+    // v4.2: when supplied, "Remove Knox" opens the YAS-Provisioning QR sheet instead of the
+    // plain confirm dialog (the QR + tablet steps + "Enable ADB" button flow).
+    onKnoxQr: (() -> Unit)? = null
 ) {
     var showFormatConfirm by remember { mutableStateOf(false) }
     var showRestoreConfirm by remember { mutableStateOf(false) }
@@ -3540,13 +3582,13 @@ private fun T505NTab(
                 SectionLabel("4  \u00B7  KNOX")
                 YASButton(
                     text = "Remove Knox",
-                    onClick = { showKnoxConfirm = true },
+                    onClick = onKnoxQr ?: { showKnoxConfirm = true },
                     modifier = Modifier.fillMaxWidth(),
                     style = BtnStyle.Danger,
                     enabled = !state.isBusy,
                     large = true
                 )
-                Hint("النتيجة: تعطيل كل باكدجات Knox و MDM (حتى وكلاء خدمة الشركة/التأجير)، تخطي شاشة الإعداد، وإعادة تشغيل. الوضع المطلوب: أندرويد عادي + USB Debugging. تنبيه: على أجهزة مربوطة بخدمة شركة/تأجير ممكن القفل يشتغل تاني — فكّه يرجع للشركة/سامسونج.")
+                Hint("النتيجة: شاشة رمز الـ QR الرسمي (YAS Enable ADB) بخطوات التابلت كاملة: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة، تعمل scan للـ QR، توصل وايفاي وتكمل، وتفعل ADB — وبعدين زرار Enable ADB بيقفل الشاشة وينفّذ التعطيل ويستنى لحد 30 ثانية لحد ما الجهاز يتصل. الوضع المطلوب: أندرويد عادي + USB Debugging. التطبيق بيعطّل Knox وMDM كامل وبيتخطى شاشة الإعداد وبيعمل reboot، ومن غير ما يلمس Device Services (Knox Guard) ولا أي باكدج مسؤول نشط عشان قفل الحماية (8133) مش هيبان.")
             }
         }
 
@@ -4047,15 +4089,14 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 """.trimIndent()
     ),
     ExplainSection(
-        title = "تبويب X135G (MTK BROM / Preloader -- Galaxy Tab A11 / SM-X135G)",
+        title = "تبويب X135G (Preloader -- Galaxy Tab A11 / SM-X135G)",
         body = """
-التبويب ده مخصوص لأجهزة MTK (منها Samsung Galaxy Tab A11 / SM-X135G اللي شريحتها MediaTek Helio G99)، وبيشتغل في وضع Preloader أو وضع BROM بنفس بروتوكول mtkclient.
+التبويب ده مخصوص لأجهزة MTK (منها Samsung Galaxy Tab A11 / SM-X135G اللي شريحتها MediaTek Helio G99)، وبيشتغل في وضع Preloader بنفس بروتوكول mtkclient. الجهاز ده مالوش وضع BROM للأدوات -- بيشتغل Preloader بس.
 
 ## تجهيز الجهاز والاتصال
-1. اقفل الجهاز تمامًا (شاشة مطفية خالص) وأوصل الكابل: هيشتغل في وضع Preloader.
-2. لو عايز وضع BROM: امسك Vol+ و Vol- (أو كل الأزرار) وأنت واصّل الكابل.
-3. افتح تبويب X135G واضغط "Connect (BROM / Preloader)" — التطبيق بيعمل handshake وبيقري HW code وMEID وحالة الحماية، وبرفع الـ DA المدمج (MTK_DA_V6.bin وبيعمل setup للـ XML DA ويقرا جدول الأقسام كامل.
-4. لو الجهاز طلب مصادقة DAA: اختار ملف الـ Auth بتاع الجهاز من الزرار اللي فوق قبل الاتصال.
+1. اقفل الجهاز تمامًا (شاشة مطفية خالص) وأوصل الكابل: بيدخل في وضع Preloader لوحده من غير ما تضغط أي زرار.
+2. افتح تبويب X135G واضغط "Connect (Preloader)" — التطبيق بيعمل handshake وبيقري HW code وMEID وحالة الحماية، وبرفع الـ DA المدمج (MTK_DA_V6.bin وبيعمل setup للـ XML DA ويقرا جدول الأقسام كامل.
+3. لو الجهاز طلب مصادقة DAA: اختار ملف الـ Auth بتاع الجهاز من الزرار اللي فوق قبل الاتصال.
 
 ## الملفات اللي تختارها يدويًا
 • "DA File": الـ Download Agent — الافتراضي ملف مدمج جوه التطبيق MTK_DA_V6.bin وبيغطي شريحة Helio G99 (HW code 0x1208) وغيرها من شرائح MTK الحديثة. لو عندك DA مخصوص للجهاز اختاره من هنا.
@@ -4081,7 +4122,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: الجهاز بيترجع لإعدادات المصنع بالكامل، وبتتشال حماية حساب جوجل (FRP) وأي قفل إدارة أجهزة (MDM) كان شغال عليه. الجهاز لازم يكون في EDL (9008) قبل ما تضغطه، والعملية بتاخد شوية دقايق واللوج بيوضح تقدمها.
 
 ## "X216B Remove KNOX"
-النتيجة: شاشة الإعداد الأولي بتتخطى، وتنبيهات/قيود Knox بتختفي، وبعدها الجهاز بيعمل reboot لوحده. محتاج الجهاز يكون شغال أندرويد عادي و USB Debugging مفعّل.
+النتيجة: شاشة الإعداد الأولي بتتخطى، وتنبيهات/قيود Knox بتختفي، وبعدها الجهاز بيعمل reboot لوحده. محتاج الجهاز يكون شغال أندرويد عادي و USB Debugging مفعّل. حماية مدمجة: التطبيق عمره ما يعطّل Device Services (kgclient) ولا أي باكدج مسؤول نشط (بيتخطاهم تلقائيًا) عشان قفل الحماية (8133) مش هيشتغل.
 
 ملحوظة: زراري "Erase FRP" و"Factory Reset" مش هنا تاني -- اتنقلوا للشريط العلوي (جنب "Reboot" و"Power Off")، عشان يبقوا متاحين من أي تبويب. شوف قسم "الشريط العلوي" تحت.
 """.trimIndent()
@@ -4114,7 +4155,9 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: مساحة التخزين بترجع لحجمها الكامل الأصلي (لو كانت اتقللت من فورمات سريع)، وبعدها الجهاز بيعمل reboot لوحده. محتاج الجهاز يكون شغال عادي (مش في Download Mode).
 
 ## "Remove Knox"
-النتيجة: قائمة Knox/MDM الكاملة (22 باكدج + إضافات T505N) بتتعطّل: حاويات Knox وSecure Folder وKLMS وkpecore ووكلاء MDM/CloudMDM وOMA-DM (wssyncmldm) وattestation/analytics ووكلاء الفيرموير والتحديث (soagent وfotaagent وfirmwareupdate وsecuritylogagent)، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. محتاج ADB شغال (أندرويد عادي + USB Debugging). تنبيه: لو الجهاز مربوط بخدمة إدارة شركة/تأجير، تعطيل وكيل الخدمة ممكن يشغّل قفل "Device Services was uninstalled without authorisation" وفكّه يرجع للشركة/سامسونج.
+الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB): رمز QR بتسحبه بكاميرا التابلت أثناء الإعداد الجديد عشان يثبّت تطبيق YAS كمالك للجهاز (Device Owner) ويتخطى شاشة الإعداد ويفعّل ADB. الخطوات اللي بيعرضها: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة ورا بعض (حوالي 6 ضغطات) لحد ما تفتح شاشة المسح، تعمل scan للرمز، توصل وايفاي وتكمل، تفعل USB Debugging، وتوصل الجهاز بالكابل — وبعدين دوس "Enable ADB" في الشاشة دي: بتقفل على طول والعملية بتبدأ وتستنى لحد 30 ثانية لحد ما الجهاز يتصل.
+
+النتيجة: قائمة Knox/MDM الكاملة (22 باكدج + إضافات T505N) بتتعطّل: حاويات Knox وSecure Folder وKLMS وkpecore ووكلاء MDM/CloudMDM وOMA-DM (wssyncmldm) وattestation/analytics ووكلاء الفيرموير والتحديث (soagent وfotaagent وfirmwareupdate وsecuritylogagent)، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. حماية مدمجة من قفل 8133: التطبيق عمره ما يعطّل حزمة Device Services (com.samsung.android.kgclient -- عميل Knox Guard) ولا أي باكدج مسؤول نشط على الجهاز (بيكتشفهم بـ dumpsys device_policy ويتخطاهم) — لأن تعطيلهم هو اللي بيفتعل قفل الحماية "Tablet locked (8133)".
 
 ## "Format + FRP"  (EDL 9008 -- كارت "EDL 9008 Service")
 النتيجة: الجهاز بيتمسح بالكامل وبتتشال حماية حساب جوجل (FRP) مع بعض، وبعد ما يخلص بيعمل reboot لوحده. محتاج الجهاز في EDL (9008) بس -- مفيش داعي تفتح تبويب Read GPT، كل حاجة بتترفع تلقائي.
@@ -4139,7 +4182,9 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: الجهاز بيتمسح بالكامل وبتتشال حماية حساب جوجل (FRP) مع بعض، وبعد ما يخلص الجهاز بيعيد التشغيل لوحده. محتاج الجهاز يكون داخل BROM الأول (زرار "Force BROM").
 
 ## "T509 Remove Knox"
-النتيجة: نفس قائمة Knox/MDM الكاملة (22 باكدج زي تبويب T505N + إضافات T509) بتتعطّل عن طريق ADB: حاويات Knox وSecure Folder وKLMS ووكلاء MDM/CloudMDM وOMA-DM وattestation/analytics ووكلاء الفيرموير والتحديث، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. محتاج أندرويد عادي + USB Debugging. نفس التنبيه: على أجهزة مربوطة بخدمة إدارة شركة/تأجير ممكن يشغّل قفل حماية التلاعب وفكّه يرجع للشركة/سامسونج.
+الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB) زي تبويب T505N بالظبط: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة، تعمل scan للـ QR، توصل وايفاي وتكمل، وتفعل USB Debugging — وبعدين زرار "Enable ADB" بيقفل الشاشة وينفّذ التعطيل ويستنى لحد 30 ثانية لحد ما الجهاز يتصل.
+
+النتيجة: نفس قائمة Knox/MDM الكاملة (22 باكدج زي تبويب T505N + إضافات T509) بتتعطّل عن طريق ADB: حاويات Knox وSecure Folder وKLMS ووكلاء MDM/CloudMDM وOMA-DM وattestation/analytics ووكلاء الفيرموير والتحديث، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. نفس الحماية المدمجة: Device Services (kgclient) وأي باكدج مسؤول نشط مش بيتمس منهم التعطيل عشان قفل الحماية (8133) مش هيشتغل.
 """.trimIndent()
     ),
     ExplainSection(
@@ -4274,17 +4319,16 @@ private val EXPLAIN_WORKFLOWS: List<ExplainSection> = listOf(
 4. ارجع لتبويب T505N واضغط "Restore Storage".
 5. استنى لحد ما الجهاز يعمل reboot تاني لوحده.
 
-## المرحلة 3: تفعيل ADB بالـ QR (من غير إعداد الجهاز)
+## المرحلة 3: تفعيل ADB بالـ QR الرسمي (YAS Enable ADB)
 6. لما الجهاز يقلع، متكملش الإعداد الأولي.
-7. دوس كذه مرة ورا بعض على الشاشة في أي مكان فاضي، هتفتح الكاميرا.
-8. اعمل Scan لـ QR Code بتاع Alliance Shield (أو أي QR بيفعّل ADB).
-9. الجهاز هيتوصل بالواي-فاي ويفعّل ADB.
-10. لو ADB متفعلش، فعّله يدوي: Settings > About tablet > Software information، دوس على "Build number" 7 مرات، وبعدين Settings > Developer options وفعّل "USB debugging".
+7. في شاشة الترحيب دوس على أي حتة فاضية في الشاشة كذا مرة ورا بعض (حوالي 6 ضغطات)، هتفتح شاشة المسح (QR scanner).
+8. في التطبيق: افتح تبويب T505N واضغط "Remove Knox" — هتظهر شاشة رمز التفعيل الرسمي (YAS Enable ADB). امسح الرمز بكاميرا التابلت.
+9. الجهاز هيتوصل بالواي-فاي ويسحب تطبيق YAS Enable ADB ويثبته كمالك للجهاز (Device Owner) وتتخطى شاشة الإعداد.
+10. لو ADB متفعلش لوحده، فعّله يدوي: Settings > About tablet > Software information، دوس على "Build number" 7 مرات، وبعدين Settings > Developer options وفعّل "USB debugging".
 
 ## المرحلة 4: إزالة Knox
 11. وصّل الجهاز بالموبايل اللي عليه التطبيق، ووافق على رسالة "Allow USB debugging?".
-12. كمّل باقي الخطوات لحد ما توصل للشاشة الرئيسية لو لسه فيه إعداد.
-13. في تبويب T505N اضغط "Remove Knox".
+12. رجع لشاشة رمز الـ QR اللي ظهرت لما ضغطت "Remove Knox" واضغط "Enable ADB" — الشاشة هتقفل على طول والعملية هتبدأ وتستنى لحد 30 ثانية لحد ما الجهاز يتصل، وبعدها بتتعطل قائمة Knox وتتخطى شاشة الإعداد والجهاز يعمل reboot لوحده.
 """.trimIndent()
     ),
     ExplainSection(
@@ -4320,10 +4364,9 @@ private val EXPLAIN_QA: List<ExplainQA> = listOf(
     ExplainQA(
         "تبويب X135G: الجهاز مش بيتصل أو الـ handshake بيفشل؟",
         """
-1. اقفل الجهاز تمامًا (Power Off واستنى الشاشة تطفي خالص) وأوصل الكابل — هيظهر وضع Preloader تلقائيًا.
-2. لو عايز BROM: امسك Vol+ و Vol- مع بعض وأنت بتوصل الكابل.
-3. جرّب كابل بيانات حقيقي ومنفذ تاني، واضغط "Connect" تاني (المحاولة التانية بتشتغل غالبًا بعد إعادة التوصيل).
-4. لو الاتصال نجح والـ DA اترفض: الجهاز غالبًا شغال بحماية DAA — اختار ملف Auth بتاع الجهاز من الزرار اللي فوق واتصل من جديد.
+1. اقفل الجهاز تمامًا (Power Off واستنى الشاشة تطفي خالص) وأوصل الكابل — بيدخل وضع Preloader تلقائيًا من غير الضغط على أي زرار.
+2. جرّب كابل بيانات حقيقي ومنفذ تاني، واضغط "Connect (Preloader)" تاني (المحاولة التانية بتشتغل غالبًا بعد إعادة التوصيل).
+3. لو الاتصال نجح والـ DA اترفض: الجهاز غالبًا شغال بحماية DAA — اختار ملف Auth بتاع الجهاز من الزرار اللي فوق واتصل من جديد.
 """.trimIndent()
     ),
     ExplainQA(
@@ -4376,8 +4419,18 @@ private val EXPLAIN_QA: List<ExplainQA> = listOf(
 """.trimIndent()
     ),
     ExplainQA(
-        "عملت Remove Knox والجهاز اتقفل أو ظهرله تحذير أمان؟",
-        "على بعض الأجهزة اللي عليها MDM أو تأجير من شركة اتصالات (Carrier lease)، إلغاء باكدجات معينة ممكن يفعّل قفل الحماية بتاع الخدمة نفسها. القائمة اللي بيستخدمها التطبيق مختارة عشان تتجنب الباكدجات دي، لكن ممكن يحصل برضه على أجهزة بعينها.".trimIndent()
+        "عملت Remove Knox والجهاز اتقفل بـ \"Tablet locked (8133) -- Device Services was uninstalled without authorisation\"؟",
+        """
+القفل ده بيفتعل لما حزمة Device Services (com.samsung.android.kgclient -- عميل Knox Guard) تتشال أو تتتعطل من غير تصريح، وده اللي بيحصل لو استخدمت أداة تانية. التطبيق ده مبقفش منها أصلًا، وكمان بيتخطى تلقائيًا (بـ dumpsys device_policy) أي باكدج مالك/مسؤول نشط على الجهاز قبل التعطيل — فمش هيفتعل القفل ده من زرار التطبيق.
+
+لو القفل ظهر من أداة تانية، جرّب الحلول دي بالترتيب:
+1. لو USB Debugging لسه شغال: وصّل الجهاز ونفّذ من شاشة ADB Shell في تبويب MTP / ADB:
+   pm install-existing --user 0 com.samsung.android.kgclient
+   pm enable --user 0 com.samsung.android.kgclient
+   وبعدين أعِد تشغيل الجهاز — بعد الرستارت القفل بيتفك.
+2. لو ADB مش شغال: أعِد تفليش الفيرموير الأصلي الكامل بأداة Odin (الأقسام كلها: BL + AP + CP + CSC) — ده بيرجّع الحزمة ويصحح الحالة.
+3. لو الجهاز لسه مربوط بخدمة إدارة شركة/تأجير، فك القفل النهائي بيرجع للخدمة نفسها أو لسامسونج.
+""".trimIndent()
     ),
     ExplainQA(
         "Odin رفض الفلاش برسالة SECURE CHECK FAIL أو SW REV CHECK FAIL؟",
@@ -4625,14 +4678,19 @@ private fun ExplainCard(section: ExplainSection, expanded: Boolean, onToggle: ()
 
 private enum class GuideTarget { X135G, ODIN }
 
-private enum class DeviceGlyphMode { BROM, EDL_CABLE, DOWNLOAD_MODE, UNISOC, ADB, MTP }
+private enum class DeviceGlyphMode { PRELOADER, EDL_CABLE, DOWNLOAD_MODE, UNISOC, ADB, MTP }
 
 private data class GuideData(
     val title: String,
     val modeTag: String,
     val mode: DeviceGlyphMode,
     val steps: List<String>,
-    val warnings: List<String> = emptyList()
+    val warnings: List<String> = emptyList(),
+    // v4.2: the tablet-side setup steps that must be done AFTER a format (QR provisioning,
+    // Wi-Fi, USB debugging) before an ADB-based action like Remove Knox can run.
+    val tabletSteps: List<String> = emptyList(),
+    // v4.2: when true the guide shows the YAS-Provisioning QR sheet hint (Remove Knox flow).
+    val usesProvisioningQr: Boolean = false
 )
 
 private fun guideForTab(tab: Int): GuideData = when (tab) {
@@ -4654,13 +4712,12 @@ private fun guideForTab(tab: Int): GuideData = when (tab) {
     )
     1 -> GuideData(
         title = "X135G — Galaxy Tab A11 (SM-X135G) · Helio G99",
-        modeTag = "MTK BROM / PRELOADER",
-        mode = DeviceGlyphMode.BROM,
+        modeTag = "MTK PRELOADER",
+        mode = DeviceGlyphMode.PRELOADER,
         steps = listOf(
-            "اقفل الجهاز تمامًا (Power Off) واستنى الشاشة تطفي خالص، وبعدين أوصّل الكابل — هيشتغل وضع Preloader تلقائيًا.",
-            "للدخول في وضع BROM: امسك Vol+ و Vol- (أو كل الأزرار) وأنت بتوصل الكابل.",
+            "اقفل الجهاز تمامًا (Power Off) واستنى الشاشة تطفي خالص، وبعدين أوصّل الكابل — بيدخل وضع Preloader لوحده من غير الضغط على أي زرار.",
             "الكابل لازم يكون كابل بيانات حقيقي موصّل بالموبايل اللي عليه التطبيق.",
-            "دوس Connect (BROM / Preloader) — التطبيق بيعمل handshake ويقرا HW code والحماية ويرفع الـ DA المدمج.",
+            "دوس Connect (Preloader) — التطبيق بيعمل handshake ويقرا HW code والحماية ويرفع الـ DA المدمج.",
             "لو الجهاز طلب مصادقة DAA: اختار ملف Auth بتاع الجهاز من فوق قبل الاتصال.",
             "لو الجهاز مقفول SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader بتاع الجهاز — الأداة تقلعه الأول وتكمل من خلاله."
         ),
@@ -4682,7 +4739,9 @@ private fun guideForTab(tab: Int): GuideData = when (tab) {
         warnings = listOf(
             "الفورمات بيمسح كل بيانات المستخدم — و FRP / حساب سامسونج مش بيتم إزالته.",
             "الجهاز بيعمل reboot لوحده بعد ما يخلص — متفصلش الكابل."
-        )
+        ),
+        tabletSteps = TABLET_QR_STEPS,
+        usesProvisioningQr = true
     )
     3 -> GuideData(
         title = "T509 — Unisoc BROM (FDL1 / FDL2)",
@@ -4694,7 +4753,9 @@ private fun guideForTab(tab: Int): GuideData = when (tab) {
             "لو الاتصال اتعلق أو مش بيرد: دوس Fix Handshake.",
             "بعد ما شارة BROM port تبقى خضرا، نفّذ العملية المطلوبة (FRP + MDM مثلًا)."
         ),
-        warnings = listOf("FRP + MDM بتكتب أربع أقسام فقط — بيانات المستخدم مش بتتمسح.")
+        warnings = listOf("FRP + MDM بتكتب أربع أقسام فقط — بيانات المستخدم مش بتتمسح."),
+        tabletSteps = TABLET_QR_STEPS,
+        usesProvisioningQr = true
     )
     4 -> GuideData(
         title = "Read GPT — Qualcomm EDL 9008",
@@ -4760,101 +4821,201 @@ private fun guideForTab(tab: Int): GuideData = when (tab) {
     )
 }
 
-/** Simple vector connection diagram: tablet + highlighted volume buttons + USB cable.
- *  Shape-only (no text inside the canvas) and redrawn per connection mode. */
+/** The tablet-side setup steps shared by the T505N / T509 guides and the Remove-Knox QR sheet:
+ *  format -> welcome-screen taps -> scan the YAS provisioning QR -> Wi-Fi -> USB debugging. */
+private val TABLET_QR_STEPS = listOf(
+    "بعد ما الفورمات يخلص والجهاز يقلع: متكملش الإعداد — في شاشة الترحيب دوس على أي حتة فاضية في الشاشة كذا مرة ورا بعض (حوالي 6 ضغطات) لحد ما تفتح شاشة المسح (QR scanner).",
+    "امسح رمز الـ QR الرسمي بتاع YAS اللي بيعرضه زرار Remove Knox — بيثبّت تطبيق YAS Enable ADB كمالك للجهاز (Device Owner).",
+    "وصّل الواي-فاي لما يطلب وكمّل الخطوات — التطبيق هيتنصب وشاشة الإعداد هتتخطى لوحدها.",
+    "فعّل USB Debugging لو مش متفعل: Settings > About tablet > Software information، دوس على Build number 7 مرات، وبعدين Developer options > USB debugging.",
+    "وصّل التابلت بالكابل بالموبايل اللي عليه التطبيق ووافق على رسالة Allow USB debugging?، وبعدين دوس Enable ADB في شاشة الـ QR."
+)
+
+/**
+ * Animated connection diagram: tablet + USB cable + host phone. The buttons that must be
+ * pressed are highlighted with a PER-BUTTON press animation (each button lights up and
+ * "goes down" on its own phase), a data flow runs along the cable, and small label chips
+ * spell out WHICH buttons (if any) are involved for this connection mode.
+ */
 @Composable
-private fun DeviceGlyph(mode: DeviceGlyphMode, modifier: Modifier = Modifier) {
+private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) {
     val accent = Yas.SkyText
     val frame = Yas.BorderStrong
-    Canvas(modifier.fillMaxWidth().height(110.dp)) {
-        val w = size.width
-        val h = size.height
-        val dw = w * 0.34f
-        val dh = h * 0.84f
+    val needsButtons = mode == DeviceGlyphMode.EDL_CABLE || mode == DeviceGlyphMode.DOWNLOAD_MODE
+    val transition = rememberInfiniteTransition(label = "diagram")
+    val t by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing)),
+        label = "t"
+    )
+
+    BoxWithConstraints(modifier.fillMaxWidth().height(150.dp)) {
+        val w = maxWidth
+        val h = maxHeight
+        // The same proportions the canvas below uses, so the label chips sit on the shapes.
         val dx = w * 0.30f
         val dy = h * 0.08f
-        // tablet body + screen
-        drawRoundRect(color = frame, topLeft = Offset(dx, dy), size = Size(dw, dh), cornerRadius = CornerRadius(10.dp.toPx()))
-        drawRoundRect(
-            color = Yas.Bg,
-            topLeft = Offset(dx + 5.dp.toPx(), dy + 5.dp.toPx()),
-            size = Size(dw - 10.dp.toPx(), dh - 10.dp.toPx()),
-            cornerRadius = CornerRadius(7.dp.toPx())
-        )
-        val sx = dx + 14.dp.toPx()
-        val sy = dy + 14.dp.toPx()
-        val sw = dw - 28.dp.toPx()
-        val sh = dh - 28.dp.toPx()
-        when (mode) {
-            DeviceGlyphMode.DOWNLOAD_MODE -> {
-                // warning triangle on the screen
-                val cx = sx + sw / 2f
-                val cy = sy + sh * 0.36f
-                val r = sw * 0.18f
-                val tri = androidx.compose.ui.graphics.Path().apply {
-                    moveTo(cx, cy - r)
-                    lineTo(cx + r * 0.9f, cy + r * 0.7f)
-                    lineTo(cx - r * 0.9f, cy + r * 0.7f)
-                    close()
-                }
-                drawPath(tri, color = Yas.WarningText, style = Stroke(width = 2.dp.toPx()))
-                drawRoundRect(
-                    color = accent.copy(alpha = 0.45f),
-                    topLeft = Offset(sx + sw * 0.25f, sy + sh * 0.72f),
-                    size = Size(sw * 0.5f, 2.dp.toPx()),
-                    cornerRadius = CornerRadius(1.dp.toPx())
-                )
-            }
-            DeviceGlyphMode.ADB, DeviceGlyphMode.MTP -> {
-                // info rows on the screen
-                listOf(0.30f to 0.70f, 0.50f to 0.50f, 0.70f to 0.40f).forEach { (f, len) ->
+        val dh = h * 0.84f
+        val volY = dy + dh * 0.20f
+        val volY2 = dy + dh * 0.34f
+        fun pressedAt(phase: Float): Boolean = needsButtons && ((t + phase) % 1f) < 0.30f
+        val press0 = pressedAt(0f)
+        val press1 = pressedAt(0.45f)
+
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val wp = size.width
+            val hp = size.height
+            val dw = wp * 0.34f
+            val dyp = hp * 0.08f
+            val dhp = hp * 0.84f
+            val dxp = wp * 0.30f
+            // tablet body + screen
+            drawRoundRect(color = frame, topLeft = Offset(dxp, dyp), size = Size(dw, dhp), cornerRadius = CornerRadius(10.dp.toPx()))
+            drawRoundRect(
+                color = Yas.Bg,
+                topLeft = Offset(dxp + 5.dp.toPx(), dyp + 5.dp.toPx()),
+                size = Size(dw - 10.dp.toPx(), dhp - 10.dp.toPx()),
+                cornerRadius = CornerRadius(7.dp.toPx())
+            )
+            val sx = dxp + 14.dp.toPx()
+            val sy = dyp + 14.dp.toPx()
+            val sw = dw - 28.dp.toPx()
+            val sh = dhp - 28.dp.toPx()
+            when (mode) {
+                DeviceGlyphMode.DOWNLOAD_MODE -> {
+                    // warning triangle on the screen
+                    val cx = sx + sw / 2f
+                    val cy = sy + sh * 0.36f
+                    val r = sw * 0.18f
+                    val tri = androidx.compose.ui.graphics.Path().apply {
+                        moveTo(cx, cy - r)
+                        lineTo(cx + r * 0.9f, cy + r * 0.7f)
+                        lineTo(cx - r * 0.9f, cy + r * 0.7f)
+                        close()
+                    }
+                    drawPath(tri, color = Yas.WarningText, style = Stroke(width = 2.dp.toPx()))
                     drawRoundRect(
-                        color = accent.copy(alpha = 0.55f),
-                        topLeft = Offset(sx, sy + sh * f),
-                        size = Size(sw * len, 2.dp.toPx()),
+                        color = accent.copy(alpha = 0.45f),
+                        topLeft = Offset(sx + sw * 0.25f, sy + sh * 0.72f),
+                        size = Size(sw * 0.5f, 2.dp.toPx()),
+                        cornerRadius = CornerRadius(1.dp.toPx())
+                    )
+                }
+                DeviceGlyphMode.ADB, DeviceGlyphMode.MTP -> {
+                    // info rows on the screen
+                    listOf(0.30f to 0.70f, 0.50f to 0.50f, 0.70f to 0.40f).forEach { (f, len) ->
+                        drawRoundRect(
+                            color = accent.copy(alpha = 0.55f),
+                            topLeft = Offset(sx, sy + sh * f),
+                            size = Size(sw * len, 2.dp.toPx()),
+                            cornerRadius = CornerRadius(1.dp.toPx())
+                        )
+                    }
+                }
+                else -> {
+                    // service-mode indicator: dot + bar
+                    drawCircle(color = accent, radius = 3.dp.toPx(), center = Offset(sx + sw / 2f, sy + sh * 0.34f))
+                    drawRoundRect(
+                        color = accent.copy(alpha = 0.45f),
+                        topLeft = Offset(sx + sw * 0.20f, sy + sh * 0.58f),
+                        size = Size(sw * 0.6f, 2.dp.toPx()),
                         cornerRadius = CornerRadius(1.dp.toPx())
                     )
                 }
             }
-            else -> {
-                // service-mode indicator: dot + bar
-                drawCircle(color = accent, radius = 3.dp.toPx(), center = Offset(sx + sw / 2f, sy + sh * 0.34f))
+            // volume buttons on the tablet's edge. Modes that need them light up with a
+            // per-button press animation (phase-shifted so they go down one after another);
+            // other modes keep them dim to say "no buttons involved".
+            fun drawVolButton(top: Float, pressed: Boolean, lit: Boolean) {
+                val y = dyp + dhp * top
+                val xShift = if (pressed) 1.5.dp.toPx() else 0f
                 drawRoundRect(
-                    color = accent.copy(alpha = 0.45f),
-                    topLeft = Offset(sx + sw * 0.20f, sy + sh * 0.58f),
-                    size = Size(sw * 0.6f, 2.dp.toPx()),
-                    cornerRadius = CornerRadius(1.dp.toPx())
+                    color = when {
+                        pressed -> accent
+                        lit -> accent.copy(alpha = 0.55f)
+                        else -> frame
+                    },
+                    topLeft = Offset(dxp - 4.dp.toPx() + xShift, y),
+                    size = Size(4.dp.toPx(), dhp * 0.10f),
+                    cornerRadius = CornerRadius(2.dp.toPx())
                 )
+                if (pressed) {
+                    // glow ring around the button being pressed
+                    drawCircle(
+                        color = accent.copy(alpha = 0.30f),
+                        radius = 7.dp.toPx(),
+                        center = Offset(dxp - 3.dp.toPx(), y + dhp * 0.05f)
+                    )
+                }
+            }
+            drawVolButton(0.20f, press0, needsButtons)
+            drawVolButton(0.34f, press1, needsButtons)
+            // USB cable from the tablet edge to the host phone + flowing data dots
+            val startX = dxp + dw
+            val yMid = dyp + dhp * 0.5f
+            val endX = wp - 14.dp.toPx()
+            drawLine(color = frame, start = Offset(startX, yMid), end = Offset(endX, yMid), strokeWidth = 3.dp.toPx())
+            // host phone (the phone running YAS SOFTWARE)
+            val phoneW = 12.dp.toPx()
+            val phoneH = 22.dp.toPx()
+            drawRoundRect(
+                color = frame,
+                topLeft = Offset(endX + 1.dp.toPx(), yMid - phoneH / 2f),
+                size = Size(phoneW, phoneH),
+                cornerRadius = CornerRadius(3.dp.toPx())
+            )
+            drawCircle(color = accent, radius = 2.dp.toPx(), center = Offset(endX + 1.dp.toPx() + phoneW / 2f, yMid - phoneH * 0.28f))
+            if (mode == DeviceGlyphMode.EDL_CABLE) {
+                // modified-cable hint: the green wire tied to the black wire
+                val mx = startX + (endX - startX) / 2f
+                drawLine(color = Color(0xFF22C55E), start = Offset(mx, yMid - 12.dp.toPx()), end = Offset(mx, yMid - 3.dp.toPx()), strokeWidth = 2.dp.toPx())
+                drawLine(color = Color(0xFF64748B), start = Offset(mx, yMid + 12.dp.toPx()), end = Offset(mx, yMid + 3.dp.toPx()), strokeWidth = 2.dp.toPx())
+                drawCircle(color = Color(0xFF22C55E), radius = 3.dp.toPx(), center = Offset(mx, yMid - 3.dp.toPx()))
+                drawCircle(color = Color(0xFF64748B), radius = 3.dp.toPx(), center = Offset(mx, yMid + 3.dp.toPx()))
+            }
+            // data flow: three dots travelling from the host phone to the tablet
+            if (mode != DeviceGlyphMode.ADB && mode != DeviceGlyphMode.MTP) {
+                val f0 = (t * 1.2f) % 1f
+                for (k in 0..2) {
+                    val f = ((f0 - k * 0.07f) + 1f) % 1f
+                    val x = startX + (endX - startX) * f
+                    drawCircle(
+                        color = accent.copy(alpha = (0.85f - k * 0.30f).coerceAtLeast(0f)),
+                        radius = (2.6f - k * 0.7f).dp.toPx(),
+                        center = Offset(x, yMid)
+                    )
+                }
             }
         }
-        // volume buttons on the tablet's edge (highlighted when the mode needs them)
-        val volY = dy + dh * 0.20f
-        val volLit = mode == DeviceGlyphMode.BROM || mode == DeviceGlyphMode.DOWNLOAD_MODE || mode == DeviceGlyphMode.EDL_CABLE
-        drawRoundRect(
-            color = if (volLit) accent else frame,
-            topLeft = Offset(dx - 4.dp.toPx(), volY),
-            size = Size(4.dp.toPx(), dh * 0.10f),
-            cornerRadius = CornerRadius(2.dp.toPx())
-        )
-        drawRoundRect(
-            color = if (volLit) accent else frame,
-            topLeft = Offset(dx - 4.dp.toPx(), volY + dh * 0.14f),
-            size = Size(4.dp.toPx(), dh * 0.10f),
-            cornerRadius = CornerRadius(2.dp.toPx())
-        )
-        // USB cable from the tablet edge to the host phone
-        val startX = dx + dw
-        val yMid = dy + dh * 0.5f
-        drawLine(color = frame, start = Offset(startX, yMid), end = Offset(w - 8.dp.toPx(), yMid), strokeWidth = 3.dp.toPx())
-        drawCircle(color = accent, radius = 4.dp.toPx(), center = Offset(w - 8.dp.toPx(), yMid))
-        if (mode == DeviceGlyphMode.EDL_CABLE) {
-            // modified-cable hint: the green wire tied to the black wire
-            val mx = startX + (w - 8.dp.toPx() - startX) / 2f
-            drawLine(color = Color(0xFF22C55E), start = Offset(mx, yMid - 12.dp.toPx()), end = Offset(mx, yMid - 3.dp.toPx()), strokeWidth = 2.dp.toPx())
-            drawLine(color = Color(0xFF64748B), start = Offset(mx, yMid + 12.dp.toPx()), end = Offset(mx, yMid + 3.dp.toPx()), strokeWidth = 2.dp.toPx())
-            drawCircle(color = Color(0xFF22C55E), radius = 3.dp.toPx(), center = Offset(mx, yMid - 3.dp.toPx()))
-            drawCircle(color = Color(0xFF64748B), radius = 3.dp.toPx(), center = Offset(mx, yMid + 3.dp.toPx()))
+
+        // label chips: WHICH buttons are pressed (or that none are needed at all)
+        if (needsButtons) {
+            DiagramLabel("Vol+", x = dx - 52.dp, y = volY - 1.dp, color = accent, highlight = press0)
+            DiagramLabel("Vol-", x = dx - 52.dp, y = volY2 - 1.dp, color = accent, highlight = press1)
         }
+        when (mode) {
+            DeviceGlyphMode.PRELOADER ->
+                DiagramLabel("بدون أزرار — أوصّل الكابل على طول", x = 4.dp, y = volY + 14.dp, color = Yas.Success, highlight = true)
+            DeviceGlyphMode.UNISOC ->
+                DiagramLabel("من غير أزرار — Force BROM من التطبيق", x = 4.dp, y = volY + 14.dp, color = Yas.SkyText, highlight = true)
+            else -> {}
+        }
+    }
+}
+
+/** A tiny chip used on top of the connection diagram. */
+@Composable
+private fun DiagramLabel(text: String, x: Dp, y: Dp, color: Color, highlight: Boolean) {
+    Box(
+        modifier = Modifier
+            .offset(x = x, y = y)
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (highlight) color.copy(alpha = 0.22f) else Yas.Surface.copy(alpha = 0.75f))
+            .border(1.dp, if (highlight) color else Yas.Border, RoundedCornerShape(6.dp))
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+    ) {
+        YText(isolateLatin(text), size = 9.sp, color = if (highlight) color else Yas.Muted, weight = FontWeight.SemiBold)
     }
 }
 
@@ -4881,7 +5042,7 @@ private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
                 TagChip(g.modeTag)
                 YASButton("\u2715", onDismiss, style = BtnStyle.Ghost, compact = true)
             }
-            DeviceGlyph(g.mode)
+            DeviceDiagram(g.mode)
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     g.steps.forEachIndexed { i, step ->
@@ -4902,6 +5063,39 @@ private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
                             }
                             RtlText(step, size = 12.sp, color = Yas.Text, modifier = Modifier.weight(1f).padding(top = 2.dp))
                         }
+                    }
+                }
+            }
+            if (g.tabletSteps.isNotEmpty()) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        YText(
+                            "خطوات التابلت بعد الفورمات (تفعيل YAS كمالك للجهاز + ADB)",
+                            size = 12.sp, weight = FontWeight.Bold, color = Yas.Text
+                        )
+                        g.tabletSteps.forEachIndexed { i, step ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(Yas.Success.copy(alpha = 0.18f))
+                                        .border(1.dp, Yas.Success, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    YText("${i + 1}", size = 11.sp, color = Yas.Success, weight = FontWeight.Bold)
+                                }
+                                RtlText(step, size = 12.sp, color = Yas.Text, modifier = Modifier.weight(1f).padding(top = 2.dp))
+                            }
+                        }
+                        RtlText(
+                            "زرار Remove Knox بيعرض شاشة رمز الـ QR الرسمي (YAS Enable ADB) بالخطوات دي — بعد ما تفعل ADB على التابلت وتوصله بالكابل دوس Enable ADB في الشاشة دي وهتنفّذ العملية وتستنى لحد 30 ثانية لحد ما الجهاز يتصل.",
+                            size = 11.sp, color = Yas.Muted
+                        )
                     }
                 }
             }
@@ -4927,6 +5121,121 @@ private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
             }
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                 RtlText("الشرح الكامل والأسئلة الشائعة في تبويب شرح.", size = 11.sp, color = Yas.Muted)
+            }
+        }
+    }
+}
+
+/**
+ * The YAS-Provisioning QR sheet shown INSTEAD of the plain confirm dialog when the user
+ * presses Remove Knox on T505N / T509: the official provisioning QR (installs "YAS Enable
+ * ADB" on the tablet as Device Owner during first-time setup), the full tablet steps in
+ * order, and a big "Enable ADB" button. Pressing "Enable ADB" closes this sheet IMMEDIATELY
+ * and the caller starts the Remove Knox script, waiting up to 30 seconds for the tablet
+ * to connect over ADB.
+ */
+@Composable
+private fun ProvisioningSheet(
+    deviceTitle: String,
+    onDismiss: () -> Unit,
+    onEnableAdb: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+                .background(Yas.Surface, S8)
+                .border(1.dp, Yas.BorderStrong, S8)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(modifier = Modifier.weight(1f)) {
+                    YText("رمز التفعيل الرسمي — YAS Enable ADB", size = 15.sp, weight = FontWeight.Bold)
+                    YText("$deviceTitle · تثبيت التطبيق كمالك للجهاز (Device Owner) وتفعيل ADB", size = 11.sp, color = Yas.Muted)
+                }
+                YASButton("\u2715", onDismiss, style = BtnStyle.Ghost, compact = true)
+            }
+
+            // The official QR, on a clean white background so any scanner reads it.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(S8)
+                    .border(1.dp, Yas.Border, S8)
+                    .background(Color.White)
+                    .padding(10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.yas_provisioning_qr),
+                    contentDescription = "YAS Enable ADB provisioning QR",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(10f / 11f)
+                )
+            }
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                RtlText(
+                    "امسح الرمز ده بكاميرا التابلت نفسه أثناء إعداد الجهاز الجديد (من شاشة الـ QR اللي بتتفتح بالضغط على مكان فاضي)",
+                    size = 11.sp, color = Yas.Muted
+                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    YText("الخطوات بالترتيب", size = 13.sp, weight = FontWeight.Bold, color = Yas.Text)
+                    TABLET_QR_STEPS.forEachIndexed { i, step ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(Yas.Sky.copy(alpha = 0.22f))
+                                    .border(1.dp, Yas.Sky, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                YText("${i + 1}", size = 11.sp, color = Yas.SkyText, weight = FontWeight.Bold)
+                            }
+                            RtlText(step, size = 12.sp, color = Yas.Text, modifier = Modifier.weight(1f).padding(top = 2.dp))
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(S6)
+                        .background(Yas.Warning.copy(alpha = 0.12f))
+                        .border(1.dp, Yas.Warning.copy(alpha = 0.45f), S6)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    YText("!", size = 13.sp, color = Yas.WarningText, weight = FontWeight.Bold)
+                    RtlText(
+                        "قفل الحماية \"Tablet locked (8133) — Device Services\" بيفتعل لما حزمة Device Services (Knox Guard) تتشال — التطبيق عمره ما يعطّلها، وكمان بيتخطى تلقائيًا أي باكدج مسؤول نشط على الجهاز قبل التعطيل. لو القفل ظهر من أداة تانية: وصل الجهاز بـ ADB ونفّذ pm install-existing --user 0 com.samsung.android.kgclient وبعدها pm enable --user 0 com.samsung.android.kgclient وبعدين أعد التشغيل، أو أعد تفليش الفيرموير الأصلي.",
+                        size = 11.sp, color = Yas.WarningText, modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    YASButton(
+                        text = "Enable ADB — تنفيذ Remove Knox",
+                        onClick = onEnableAdb,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = BtnStyle.Primary,
+                        large = true
+                    )
+                    RtlText(
+                        "الشاشة دي هتقفل على طول والعملية هتبدأ وتستنى لحد 30 ثانية لحد ما التابلت يتصل (وصّله بالكابل ووافق على Allow USB debugging الأول).",
+                        size = 10.sp, color = Yas.Muted
+                    )
+                    YASButton("إغلاق", onDismiss, style = BtnStyle.Secondary, modifier = Modifier.fillMaxWidth(), compact = true)
+                }
             }
         }
     }
@@ -5047,7 +5356,7 @@ private fun ConnectionOverlay(
                             StatusBadge("تم الاتصال بالجهاز", Yas.Success, pulsing = true)
                             YText(
                                 text = if (target == GuideTarget.X135G) {
-                                    state.x135gInfoText.ifBlank { "MTK BROM / Preloader" }
+                                    state.x135gInfoText.ifBlank { "MTK Preloader" }
                                 } else {
                                     state.odinDeviceDescription
                                 },

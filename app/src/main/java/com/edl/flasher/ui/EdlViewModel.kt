@@ -4255,21 +4255,95 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Runs a multi-step ADB script (e.g. Remove Knox) quietly: the commands are never echoed to the
      *  console or the shell panel -- the person only sees a loading bar with a percentage. */
-    fun runAdbScript(title: String, script: String) {
+    fun runAdbScript(title: String, script: String) = runAdbScriptImpl(title, script, waitForDeviceSeconds = 0)
+
+    /** v4.2: same as [runAdbScript] but keeps retrying the ADB handshake for up to 30 seconds.
+     *  Used by the Remove-Knox QR sheet: the person presses "Enable ADB" right after enabling
+     *  USB debugging on the tablet, and the device may still be re-enumerating as an ADB one. */
+    fun runAdbScriptWait(title: String, script: String) = runAdbScriptImpl(title, script, waitForDeviceSeconds = 30)
+
+    /** Packages this tool must NEVER disable: Samsung's "Device Services" (the Knox Guard
+     *  client, com.samsung.android.kgclient) is the documented trigger of the anti-tamper lock
+     *  "Tablet locked (8133) -- Device Services was uninstalled without authorisation". It is
+     *  not on any of this tool's lists; the guard below makes that hold even if a list widens. */
+    private val PROTECTED_ANTI_TAMPER_PKGS = setOf("com.samsung.android.kgclient")
+
+    private val DISABLED_PKG_REGEX =
+        Regex("pm\\s+(?:disable-user|uninstall|hide|suspend)\\s+(?:--user\\s+\\d+\\s+)?([A-Za-z][A-Za-z0-9_.]+)")
+
+    /** Extracts the packages that are CURRENT device owners / active device admins from a
+     *  `dumpsys device_policy` dump. Disabling one of those is what trips the anti-tamper
+     *  lock, so runAdbScriptImpl skips any disable/uninstall targeting them. */
+    private fun parseProtectedAdminPkgs(dump: String): Set<String> {
+        val pkgs = LinkedHashSet<String>()
+        // "... Owner is: com.example.dpc/com.example.dpc.AdminReceiver" (device / profile owner)
+        Regex("Owner is:\\s*([A-Za-z][A-Za-z0-9_.]+)(?:/[A-Za-z0-9_.$]+)?").findAll(dump).forEach {
+            pkgs.add(it.groupValues[1])
+        }
+        // The "Active Admins:" section lists every enrolled admin as <pkg>/<component>.
+        val section = Regex("(?ism)^\\s*Active\\s+Admins?\\s*:(.*?)(?=^\\S)").find(dump)?.groupValues?.get(1)
+        if (section != null) {
+            Regex("([A-Za-z][A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+").findAll(section).forEach {
+                pkgs.add(it.groupValues[1])
+            }
+        }
+        pkgs.remove("android")
+        return pkgs
+    }
+
+    private fun runAdbScriptImpl(title: String, script: String, waitForDeviceSeconds: Int) {
         val steps = script.split(';').map { it.trim() }.filter { it.isNotEmpty() }
         if (steps.isEmpty()) return
         runTask(title) {
             appendLog("$title started. Please wait...")
-            if (!adbClient.connect()) {
+            var connected = adbClient.connect()
+            if (!connected && waitForDeviceSeconds > 0) {
+                appendLog("في انتظار اتصال الجهاز عبر USB debugging (حتى $waitForDeviceSeconds ثانية)...")
+                // Silence the per-attempt AdbClient logs during the retry window so the console
+                // does not fill with a "No USB-debugging capable device found" line every 2s.
+                val prevQuiet = quietInfoRead
+                quietInfoRead = true
+                val deadline = System.currentTimeMillis() + waitForDeviceSeconds * 1000L
+                try {
+                    while (!connected && System.currentTimeMillis() < deadline) {
+                        delay(2000)
+                        connected = adbClient.connect()
+                    }
+                } finally {
+                    quietInfoRead = prevQuiet
+                }
+            }
+            if (!connected) {
                 _uiState.update { it.copy(adbConnected = false) }
                 appendLog("ERROR: Could not connect over USB debugging. Enable USB Debugging and accept the prompt on the device.")
                 return@runTask
             }
             _uiState.update { it.copy(adbConnected = true) }
+
+            // v4.2 anti-tamper guard: never disable a package that is currently a device owner
+            // or an active device admin -- that is the exact trigger of Samsung's "Tablet
+            // locked (8133) -- Device Services was uninstalled without authorisation" lock.
+            val detectedAdmins = runCatching {
+                parseProtectedAdminPkgs(adbClient.shell("dumpsys device_policy", timeoutMs = 15000))
+            }.getOrDefault(emptySet())
+            val protectedPkgs = detectedAdmins + PROTECTED_ANTI_TAMPER_PKGS
+            val skippedBeforeStart = detectedAdmins.filterNot { it in PROTECTED_ANTI_TAMPER_PKGS }
+            if (skippedBeforeStart.isNotEmpty()) {
+                appendLog(
+                    "حماية من قفل الحماية (8133): الباكدجات دي مالك/مسؤول نشط على الجهاز ومش هتتعطل: " +
+                        skippedBeforeStart.joinToString()
+                )
+            }
+
             var failed = 0
             steps.forEachIndexed { i, step ->
-                val out = runCatching { adbClient.shell(step, timeoutMs = 20000) }.getOrDefault("")
-                if (!step.startsWith("reboot") && Regex("exception|unknown package|not found|error", RegexOption.IGNORE_CASE).containsMatchIn(out)) failed++
+                val pkg = DISABLED_PKG_REGEX.find(step)?.groupValues?.get(1)
+                if (pkg != null && pkg in protectedPkgs) {
+                    appendLog("تم تخطي تعطيل '$pkg' — باكدج مالك/مسؤول نشط (تعطيله بيفتعل قفل 8133).")
+                } else {
+                    val out = runCatching { adbClient.shell(step, timeoutMs = 20000) }.getOrDefault("")
+                    if (!step.startsWith("reboot") && Regex("exception|unknown package|not found|error", RegexOption.IGNORE_CASE).containsMatchIn(out)) failed++
+                }
                 setTaskProgress((i + 1).toFloat() / steps.size)
             }
             setTaskProgress(1f)
