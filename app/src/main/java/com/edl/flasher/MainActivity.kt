@@ -281,6 +281,7 @@ class MainActivity : ComponentActivity() {
                     onFlashFirmwareXml = viewModel::flashFullFirmwarePackage,
                     onResetDevice = viewModel::resetDevice,
                     onClearLogs = viewModel::clearLogs,
+                    onStopTask = viewModel::stopCurrentTask,
                     onConnectOdinDevice = viewModel::connectSamsungDownloadMode,
                     onReadOdinDeviceInfo = viewModel::readOdinDeviceInfo,
                     onPickBlTar = { blTarPicker.launch(arrayOf("*/*")) },
