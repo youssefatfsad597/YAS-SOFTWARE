@@ -178,7 +178,7 @@ data class EdlUiState(
     val currentTask: String = "Ready",
     val progress: Float = 0f,
     val transferSpeedMbps: Double = 0.0,
-    val logs: List<String> = listOf("YAS SOFTWARE v4.0")
+    val logs: List<String> = listOf("YAS SOFTWARE v4.4")
 )
 
 /**
@@ -1069,6 +1069,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 handleNewUsbDevice(dev)
                 publishUsbHeader(transport.listDevices())
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // v4.4: scanUsbNow is launched bare from scanUsb / connectUsb / onUsbDetached --
+            // an unexpected throw (USB stack hiccup) used to reach the default handler and
+            // kill the whole process. Log it instead.
+            appendLog("ERROR: USB scan failed: ${e.message ?: e.javaClass.simpleName}")
         } finally {
             scanMutex.unlock()
         }
@@ -1775,6 +1782,12 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                         (if (mismatched > 0) ", $mismatched size-mismatch]" else "]") else " [connect the device to verify PIT matches]"
                     appendLog("$slot package contains ${entries.size} component(s)$matchInfo: " + entries.joinToString(", ") { it.label })
                 }
+            } catch (e: CancellationException) {
+                // v4.4: launched bare -- an unexpected throw used to reach the default
+                // handler and kill the process. Cancel quietly, log anything else.
+                throw e
+            } catch (e: Exception) {
+                if (!stale()) appendLog("ERROR: Could not scan $fileName: ${e.message ?: e.javaClass.simpleName}")
             } finally {
                 // Only the scan that is still current clears the "scanning" flag -- a
                 // superseded one must not clear the flag the newer scan just set.
@@ -1932,35 +1945,43 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectSamsungDownloadMode() {
         viewModelScope.launch(Dispatchers.IO) {
-            val device = transport.findSamsungDownloadModeDevice()
-            if (device == null) {
-                _uiState.update {
-                    it.copy(
-                        odinConnected = false,
-                        odinSessionReady = false,
-                        odinDeviceDescription = "No Download-Mode Device Detected"
-                    )
+            try {
+                val device = transport.findSamsungDownloadModeDevice()
+                if (device == null) {
+                    _uiState.update {
+                        it.copy(
+                            odinConnected = false,
+                            odinSessionReady = false,
+                            odinDeviceDescription = "No Download-Mode Device Detected"
+                        )
+                    }
+                    appendLog("No Samsung Download-Mode device detected on OTG.")
+                    return@launch
                 }
-                appendLog("No Samsung Download-Mode device detected on OTG.")
-                return@launch
-            }
 
-            appendLog("Detected Samsung Download-Mode device (${device.deviceName})")
-            val opened = transport.requestPermissionAndOpen(device)
-            if (opened) {
-                _uiState.update {
-                    it.copy(
-                        odinConnected = true,
-                        odinSessionReady = false,
-                        odinDeviceDescription = "Samsung Download Mode (Odin Protocol)",
-                        usbConnected = false,
-                        firehoseReady = false
-                    )
+                appendLog("Detected Samsung Download-Mode device (${device.deviceName})")
+                val opened = transport.requestPermissionAndOpen(device)
+                if (opened) {
+                    _uiState.update {
+                        it.copy(
+                            odinConnected = true,
+                            odinSessionReady = false,
+                            odinDeviceDescription = "Samsung Download Mode (Odin Protocol)",
+                            usbConnected = false,
+                            firehoseReady = false
+                        )
+                    }
+                    appendLog("USB connected to Download-Mode device.")
+                    autoProbeOdinInfo()
+                } else {
+                    appendLog("ERROR: USB permission denied or interface busy.")
                 }
-                appendLog("USB connected to Download-Mode device.")
-                autoProbeOdinInfo()
-            } else {
-                appendLog("ERROR: USB permission denied or interface busy.")
+            } catch (e: CancellationException) {
+                // v4.4: launched bare -- an unexpected throw (USB stack error while probing)
+                // used to reach the default handler and kill the process. Log it instead.
+                throw e
+            } catch (e: Exception) {
+                appendLog("ERROR: Could not connect to the Download-Mode device: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
@@ -4267,8 +4288,9 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Runs a multi-step ADB script (e.g. Remove Knox) quietly: the commands are never echoed to the
-     *  console or the shell panel -- the person only sees a loading bar with a percentage. */
+    /** Runs a multi-step ADB script (e.g. Remove Knox) without echoing raw command output to
+     *  the shell panel: the person sees a loading bar with a percentage PLUS one clear log
+     *  line per package/command (v4.4: تم تعطيله / مش موجودة / تم تخطيه) instead of silence. */
     fun runAdbScript(title: String, script: String, expectedModel: String? = null) =
         runAdbScriptImpl(title, script, waitForDeviceSeconds = 0, expectedModel)
 
@@ -4279,14 +4301,24 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     fun runAdbScriptWait(title: String, script: String, expectedModel: String? = null) =
         runAdbScriptImpl(title, script, waitForDeviceSeconds = 60, expectedModel)
 
-    /** Packages this tool must NEVER disable: Samsung's "Device Services" (the Knox Guard
-     *  client, com.samsung.android.kgclient) is the documented trigger of the anti-tamper lock
-     *  "Tablet locked (8133) -- Device Services was uninstalled without authorisation". It is
-     *  not on any of this tool's lists; the guard below makes that hold even if a list widens. */
-    private val PROTECTED_ANTI_TAMPER_PKGS = setOf("com.samsung.android.kgclient")
+    /** v4.4 (operator field diagnosis): the Knox Guard client -- com.samsung.android.kgclient,
+     *  shown on the device as "Device Services" -- is what re-arms the Knox lock: it stayed
+     *  alive after the old Remove-Knox script, kept calling the KG server in the background,
+     *  and re-applied the lock the moment the tablet found Wi-Fi. The T505N/T509 scripts now
+     *  disable the two KG packages (kgclient + kgc) FIRST, so they are explicitly EXEMPT from
+     *  the owner/admin skip below. Every OTHER package that is a current device owner or an
+     *  active device admin (detected from dumpsys device_policy) is still skipped, because
+     *  disabling one of those is what trips the anti-tamper lock "Tablet locked (8133)". */
+    private val KG_PKGS = setOf("com.samsung.android.kgclient", "com.samsung.android.kgc")
 
     private val DISABLED_PKG_REGEX =
         Regex("pm\\s+(?:disable-user|uninstall|hide|suspend)\\s+(?:--user\\s+\\d+\\s+)?([A-Za-z][A-Za-z0-9_.]+)")
+
+    /** v4.4: failure signature of a script step's shell output. "failure" covers Android's
+     *  `pm` replies like "Failure [not installed for user 0]" that contain none of the
+     *  other words; matching is a plain contains-check, same semantics as before. */
+    private val SCRIPT_STEP_ERROR_REGEX =
+        Regex("exception|unknown package|not found|failure|error", RegexOption.IGNORE_CASE)
 
     /** Extracts the packages that are CURRENT device owners / active device admins from a
      *  `dumpsys device_policy` dump. Disabling one of those is what trips the anti-tamper
@@ -4310,32 +4342,37 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun runAdbScriptImpl(title: String, script: String, waitForDeviceSeconds: Int, expectedModel: String? = null) {
         val steps = script.split(';').map { it.trim() }.filter { it.isNotEmpty() }
-        if (steps.isEmpty()) return
+        if (steps.isEmpty()) {
+            appendLog("$title: the script has no commands — nothing to run.")
+            return
+        }
         runTask(title) {
             appendLog("$title started. Please wait...")
             // v4.3: patient, visible connect. The retry loop is quiet about its per-attempt
             // "no device" lines (quietDiscovery) but every real message -- ADB connected,
             // "tap Allow" guidance, the nudge while the prompt is up -- goes to the console.
+            // v4.4: the whole connect phase (including the FIRST attempt) is wrapped in
+            // try/finally -- previously a throw from the first connect() left the
+            // quietDiscovery flag permanently flipped for every later task.
             val wasQuietDiscovery = adbClient.quietDiscovery
-            adbClient.quietDiscovery = waitForDeviceSeconds > 0
-            if (waitForDeviceSeconds > 0) {
-                appendLog(
-                    "في انتظار التعرف على الجهاز عبر USB debugging — فعّل USB debugging على التابلت ووافق على رسالة Allow USB debugging لو ظهرت على شاشته " +
-                        "(الانتظار لحد $waitForDeviceSeconds ثانية) | Waiting for the device: enable USB debugging and tap Allow when the prompt shows on the tablet..."
-                )
-            }
-            var connected = adbClient.connect(authWaitSeconds = if (waitForDeviceSeconds > 0) 60 else 20)
-            if (!connected && waitForDeviceSeconds > 0) {
-                val deadline = System.currentTimeMillis() + waitForDeviceSeconds * 1000L
-                try {
+            var connected = false
+            try {
+                adbClient.quietDiscovery = waitForDeviceSeconds > 0
+                if (waitForDeviceSeconds > 0) {
+                    appendLog(
+                        "في انتظار التعرف على الجهاز عبر USB debugging — فعّل USB debugging على التابلت ووافق على رسالة Allow USB debugging لو ظهرت على شاشته " +
+                            "(الانتظار لحد $waitForDeviceSeconds ثانية) | Waiting for the device: enable USB debugging and tap Allow when the prompt shows on the tablet..."
+                    )
+                }
+                connected = adbClient.connect(authWaitSeconds = if (waitForDeviceSeconds > 0) 60 else 20)
+                if (!connected && waitForDeviceSeconds > 0) {
+                    val deadline = System.currentTimeMillis() + waitForDeviceSeconds * 1000L
                     while (!connected && System.currentTimeMillis() < deadline) {
                         delay(2000)
                         connected = adbClient.connect(authWaitSeconds = 60)
                     }
-                } finally {
-                    adbClient.quietDiscovery = wasQuietDiscovery
                 }
-            } else {
+            } finally {
                 adbClient.quietDiscovery = wasQuietDiscovery
             }
             if (!connected) {
@@ -4361,18 +4398,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // v4.2 anti-tamper guard: never disable a package that is currently a device owner
-            // or an active device admin -- that is the exact trigger of Samsung's "Tablet
-            // locked (8133) -- Device Services was uninstalled without authorisation" lock.
+            // v4.2 anti-tamper guard, v4.4 exemption: never disable a package that is currently
+            // a device owner or an active device admin -- EXCEPT the two Knox Guard packages,
+            // which the Remove-Knox scripts disable FIRST by design (see KG_PKGS above).
             val detectedAdmins = runCatching {
                 parseProtectedAdminPkgs(adbClient.shell("dumpsys device_policy", timeoutMs = 15000))
             }.getOrDefault(emptySet())
-            val protectedPkgs = detectedAdmins + PROTECTED_ANTI_TAMPER_PKGS
-            val skippedBeforeStart = detectedAdmins.filterNot { it in PROTECTED_ANTI_TAMPER_PKGS }
-            if (skippedBeforeStart.isNotEmpty()) {
+            // detectedAdmins already excludes the KG packages (they are disabled FIRST on
+            // purpose); everything else that is an owner/admin stays protected.
+            val protectedPkgs = detectedAdmins - KG_PKGS
+            if (protectedPkgs.isNotEmpty()) {
                 appendLog(
                     "حماية من قفل الحماية (8133): الباكدجات دي مالك/مسؤول نشط على الجهاز ومش هتتعطل: " +
-                        skippedBeforeStart.joinToString()
+                        protectedPkgs.joinToString()
                 )
             }
 
@@ -4380,15 +4418,53 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             steps.forEachIndexed { i, step ->
                 val pkg = DISABLED_PKG_REGEX.find(step)?.groupValues?.get(1)
                 if (pkg != null && pkg in protectedPkgs) {
-                    appendLog("تم تخطي تعطيل '$pkg' — باكدج مالك/مسؤول نشط (تعطيله بيفتعل قفل 8133).")
+                    appendLog("باكدج ${i + 1}/${steps.size}: تم تخطي تعطيل '$pkg' — باكدج مالك/مسؤول نشط (تعطيله بيفتعل قفل 8133).")
                 } else {
-                    val out = runCatching { adbClient.shell(step, timeoutMs = 20000) }.getOrDefault("")
-                    if (!step.startsWith("reboot") && Regex("exception|unknown package|not found|error", RegexOption.IGNORE_CASE).containsMatchIn(out)) failed++
+                    // v4.4: a throw (cable pulled / device rebooted mid-script) must NOT be
+                    // reported as success -- the fallback text starts with "error" so the
+                    // step is counted and logged as failed.
+                    val out = runCatching { adbClient.shell(step, timeoutMs = 20000) }
+                        .getOrElse { e -> "error: ${e.message ?: e.javaClass.simpleName}" }
+                    val hadError =
+                        !step.startsWith("reboot") && SCRIPT_STEP_ERROR_REGEX.containsMatchIn(out)
+                    if (hadError) failed++
+                    // v4.4: one clear log line per package/command (the operator asked for
+                    // a visible result per package instead of a silent progress bar).
+                    // NOTE: lines use a "باكدج i/n" prefix, NOT "[i/n]" -- LogSanitizer
+                    // drops "[i/n] ..." lines as internal protocol chatter, and these
+                    // must reach the console.
+                    if (pkg != null) {
+                        appendLog(
+                            if (hadError) "باكدج ${i + 1}/${steps.size}: $pkg — مش موجودة على الجهاز أو فشل التعطيل (تم التخطي)."
+                            else "باكدج ${i + 1}/${steps.size}: $pkg — تم تعطيله ✓"
+                        )
+                    } else {
+                        appendLog(
+                            if (hadError) "خطوة ${i + 1}/${steps.size}: ${step.take(72)} — فشلت ✗"
+                            else "خطوة ${i + 1}/${steps.size}: ${step.take(72)} ✓"
+                        )
+                    }
                 }
                 setTaskProgress((i + 1).toFloat() / steps.size)
             }
             setTaskProgress(1f)
-            appendLog(if (failed == 0) "$title completed successfully." else "$title completed. Some components are not present on this device and were skipped.")
+            appendLog(
+                when {
+                    failed == 0 -> "$title completed successfully."
+                    else -> "$title completed with failures. الخطوات اللي فشلت متعلّمة بـ ✗ فوق — راجع اللوج; الباكدجات اللي مش موجودة على الجهاز طبيعي تتخطى."
+                }
+            )
+            // v4.4: post-reboot verification, per the operator's checklist. If every package
+            // shows up disabled and the lock STILL comes back, this output is what narrows
+            // down the leftover client.
+            if (script.contains("kgclient")) {
+                appendLog(
+                    "بعد ما الجهاز يرجع من الـ reboot: تحقق من التعطيل بأمر " +
+                        "pm list packages -d | grep -iE \"knox|kg|mdm|smdms\" " +
+                        "(من تبويب MTP / ADB بعد إعادة تفعيل الـ USB debugging). " +
+                        "لو القفل رجع بعد شوية ومع كل الحزم ظاهرة في قائمة التعطيل، ابعت الناتج عشان تحديد الحزمة الفاضلة."
+                )
+            }
         }
     }
 

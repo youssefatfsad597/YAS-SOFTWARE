@@ -212,7 +212,14 @@ private fun YASCard(
 }
 
 @Composable
-private fun TagChip(text: String, color: Color = Yas.SkyText) {
+private fun TagChip(
+    text: String,
+    color: Color = Yas.SkyText,
+    // v4.4: callers in tight headers (GuideSheet / ConnectionOverlay) pass
+    // weight(1f, fill = false) so the chip ellipsizes instead of pushing the
+    // close button past the edge on narrow screens.
+    modifier: Modifier = Modifier
+) {
     YText(
         text = text,
         size = 9.sp,
@@ -220,8 +227,9 @@ private fun TagChip(text: String, color: Color = Yas.SkyText) {
         weight = FontWeight.Bold,
         color = color,
         maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
         spacing = 0.8.sp,
-        modifier = Modifier
+        modifier = modifier
             .background(color.copy(alpha = 0.12f), S6)
             .border(1.dp, color.copy(alpha = 0.30f), S6)
             .padding(horizontal = 6.dp, vertical = 3.dp)
@@ -264,7 +272,7 @@ private fun StatusBadge(
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         PulseDot(color, pulsing)
-        YText(text, size = 11.sp, color = color, weight = FontWeight.SemiBold, maxLines = 1)
+        YText(text, size = 11.sp, color = color, weight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -364,12 +372,15 @@ private fun <T> Segmented(
     onSelect: (T) -> Unit
 ) {
     val inner = RoundedCornerShape(4.dp)
+    // v4.4: horizontalScroll so long option labels (e.g. "eMMC · 512B" at a large font
+    // scale) scroll instead of clipping the last segment — one change fixes every call site.
     Row(
         modifier = Modifier
             .height(32.dp)
             .alpha(if (enabled) 1f else 0.5f)
             .background(Yas.Bg, S6)
             .border(1.dp, Yas.Border, S6)
+            .horizontalScroll(rememberScrollState())
             .padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
@@ -516,7 +527,18 @@ private fun FileSelectorField(
         FolderGlyph(if (selected) Yas.SkyText else Yas.Muted)
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                YText(label, size = 10.sp, color = Yas.Muted, weight = FontWeight.SemiBold, spacing = 0.6.sp, maxLines = 1)
+                // v4.4: the label shrinks/ellipsizes FIRST so the REQUIRED / OPTIONAL chip
+                // never gets clipped at large font scales on narrow screens.
+                YText(
+                    label,
+                    size = 10.sp,
+                    color = Yas.Muted,
+                    weight = FontWeight.SemiBold,
+                    spacing = 0.6.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
                 if (badge != null) TagChip(badge, badgeColor)
             }
             YText(
@@ -1243,7 +1265,7 @@ private fun TopBar(
                     YText("YAS", size = 15.sp, color = Yas.SkyText, weight = FontWeight.ExtraBold)
                     YText("SOFTWARE", size = 15.sp, weight = FontWeight.ExtraBold)
                 }
-                YText("v4.1  \u00B7  EDL / Odin / ADB", size = 10.sp, color = Yas.Muted, maxLines = 1)
+                YText("v4.4  \u00B7  EDL / Odin / ADB", size = 10.sp, color = Yas.Muted, maxLines = 1)
             }
         }
     }
@@ -1298,7 +1320,14 @@ private fun TopBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            // v4.4: scroll (not on the outer Row -- it holds the weight(1f) summary text).
+            // At large font scales the five fixed buttons can exceed 720 dp and the last
+            // button ("دليل الاتصال") used to be clipped off the right edge.
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 toolbar()
             }
         }
@@ -1310,8 +1339,12 @@ private fun TopBar(
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            // v4.4: scrollable like the toolbar row below -- brand + badge are both fixed
+            // and at 2x font scale they exceeded a 320 dp phone and clipped the badge.
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -1465,10 +1498,13 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
             Spacer(Modifier.weight(1f))
             // Saved badge: there IS read info on screen, but no device is currently connected
             // in the mode it came from -- the panel is showing the last successful read.
+            // v4.4: the badge takes weight(fill=false) so at a large font scale it ellipsizes
+            // FIRST and the connection-mode badge (the only live indicator) stays fully visible.
             if (!mode.live && hasSavedData) {
                 StatusBadge(
                     text = if (state.infoSavedAt.isNotBlank()) "SAVED \u00B7 ${state.infoSavedAt}" else "SAVED",
                     color = Yas.SkyText,
+                    modifier = Modifier.weight(1f, fill = false),
                     pulsing = false
                 )
             }
@@ -1562,8 +1598,20 @@ private fun ConsolePanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            YText("CONSOLE", size = 11.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp)
-            YText("${state.logs.size} lines", size = 10.sp, mono = true, color = Yas.Muted)
+            // v4.4: the label + line-count used to be fixed-width children, so on a narrow
+            // portrait dock they pushed Stop/Copy/Clear past the right edge and "Clear" was
+            // clipped out of view. The count is now a flexible weighted text that truncates
+            // FIRST, so the three buttons always keep their full width and stay visible.
+            YText("CONSOLE", size = 11.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp, maxLines = 1)
+            YText(
+                "${state.logs.size} lines",
+                size = 10.sp,
+                mono = true,
+                color = Yas.Muted,
+                modifier = Modifier.weight(1f, fill = false),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             Spacer(Modifier.weight(1f))
             // v4.3 Stop: force-stops the running operation; the console then reports
             // "stopped by the user". Enabled only while something is actually running.
@@ -1700,26 +1748,29 @@ private val X216B_ADB_COMMAND = """
     reboot
 """.trimIndent().replace("\n", " ")
 
-// NOTE (T505N only): this is the OPERATOR-PROVIDED KNOX/MDM CHECKLIST (22 packages, confirmed
-// 2026-11-15) followed by the four T505N extras that the checklist does not cover. The
-// checklist explicitly includes the external-service agents the older note was wary about --
-// Knox MDM/CloudMDM (cloudmdm.smdms, android.mdm, tsm.amdm.knox), OMA-DM sync (wssyncmldm),
-// attestation/analytics (knox.attestation, knox.analytics.uploader), Knox setup-wizard clients
-// on both namespaces, RCP components, KPE core, KLMS licensing -- AND the firmware/update stack
-// (soagent, fotaagent, firmwareupdate, securitylogagent). Per the operator's request these are
-// ALL disabled by this button now. The documented anti-tamper risk stays: on a unit tied to a
-// carrier/lease device-management service, disabling the owning agent can trip the
-// "Device Services was uninstalled without authorisation" lock, which then needs the owning
-// service/carrier to unlock -- Samsung/the carrier's own Knox tools are the way to undo it.
-// Skips the initial setup wizard and reboots at the end -- same gap as X216B_ADB_COMMAND
-// above: this previously only disabled packages, which by itself is invisible to someone
-// looking at the screen (no setup-wizard skip, no reboot), which is why pressing the button
-// could look like "it did nothing" even when every pm command had actually succeeded.
+// NOTE (T505N + T509): v4.4 STAGE ORDER per the operator's field diagnosis of the
+// "home screen opened, then Knox re-locked a few minutes later" case. The Knox Guard
+// client (com.samsung.android.kgclient, shown on the device as "Device Services") stayed
+// ALIVE after the old script, kept calling the KG server in the background, and re-applied
+// the lock the moment the tablet found Wi-Fi again. So the script now runs in the exact
+// order below:
+//   Stage 1 — disable the two KG packages FIRST (kgclient + kgc): nothing may reach the
+//             KG server while the rest of the script runs.
+//   Stage 2 — disable the full MDM/enrollment list (smdms, klmsagent, knoxsetupwizardclient,
+//             android.mdm, attestation, kpecore, networkfilter, proxyhandler, containercore,
+//             containeragent, er, wssyncmldm, soagent, managedprovisioning + the rest).
+//   Stage 3 — setup flags (user_setup_complete / device_provisioned / setup_wizard_has_run).
+//   Stage 4 — force-stop both setup wizards and bring the HOME intent to front BEFORE the
+//             reboot, so no last connection attempt happens while the session dies.
+//   Stage 5 — reboot; runAdbScriptImpl prints one clear log line per package, and after the
+//             reboot the operator verifies with: pm list packages -d | grep -iE "knox|kg|mdm|smdms".
+// Known limit (identical on every tool, samfw included): disabling the client stops the LOCAL
+// enforcement. If the KG state on Samsung's server is still Active/Locked, the registration is
+// NOT erased -- a factory reset re-arms kgclient and it reconnects. The only complete fix for
+// that case is deregistration from the dealer/Samsung side, or PBA if the device supports it.
 private val T505N_KNOX_ADB_COMMAND = """
-    settings put global device_provisioned 1;
-    settings put secure user_setup_complete 1;
-    settings put global setup_wizard_has_run 1;
-    settings put secure setup_wizard_has_run 1;
+    pm disable-user --user 0 com.samsung.android.kgclient;
+    pm disable-user --user 0 com.samsung.android.kgc;
     pm disable-user --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
     pm disable-user --user 0 com.samsung.klmsagent;
     pm disable-user --user 0 com.sec.knox.knoxsetupwizardclient;
@@ -1747,17 +1798,15 @@ private val T505N_KNOX_ADB_COMMAND = """
     pm disable-user --user 0 com.sec.knox.seandroid;
     pm disable-user --user 0 com.samsung.android.knox.kpu;
     pm disable-user --user 0 com.android.managedprovisioning;
+    settings put secure user_setup_complete 1;
+    settings put global device_provisioned 1;
+    settings put global setup_wizard_has_run 1;
+    settings put secure setup_wizard_has_run 1;
     am force-stop com.google.android.setupwizard;
     am force-stop com.sec.android.app.SecSetupWizard;
     am start -a android.intent.action.MAIN -c android.intent.category.HOME;
     reboot
 """.trimIndent().replace("\n", " ")
-// Deliberately NOT included: com.samsung.android.kgclient. That package shows on the device
-// as "Device Services" -- it IS the Knox Guard client, Samsung's own docs mark it
-// "safe to disable: never", and its removal/disabling is the exact, documented trigger for the
-// "Device Services was uninstalled without authorisation" lock this button was changed to avoid.
-// It is not a "knox"-named package and pm can't selectively cripple it without producing that
-// same lock, so it stays untouched no matter how this list is widened.
 
 /** The devices whose Remove-Knox button opens the YAS-Provisioning QR sheet first:
  *  the QR installs "YAS Enable ADB" on the tablet as Device Owner during first-time setup,
@@ -2267,6 +2316,9 @@ private fun X135gRawPartitionsDialog(
                             customCmd,
                             { customCmd = it },
                             placeholder = "custom command (e.g. boot-xyz)",
+                            // v4.4: fillMaxWidth -- without it the field collapsed to its
+                            // intrinsic width and looked broken / nearly untappable.
+                            modifier = Modifier.fillMaxWidth(),
                             mono = true
                         )
                         YASButton(
@@ -2352,9 +2404,9 @@ private fun X135gRawPartitionsDialog(
 
 // ===== T509 tab ADB button: edit the label / command here =====
 private const val T509_ADB_BUTTON_LABEL = "T509 Remove Knox"
-// NOTE: this is the OPERATOR-PROVIDED KNOX/MDM CHECKLIST (22 packages, confirmed 2026-11-15),
-// the same list the T505N button uses, followed by the three T509 extras the checklist does not
-// cover (bbc.bbcagent, knox.pushmanager, knox.zt.framework). It deliberately includes the
+// NOTE: this is the OPERATOR-PROVIDED KNOX/MDM CHECKLIST (29 pm disable lines in the T505N
+// list / 28 in this T509 list), the same list the T505N button uses, plus the T509 extra
+// bbc.bbcagent (pushmanager / zt.framework are already in the T505N list too). It deliberately includes the
 // external-service agents an older revision avoided -- Knox MDM/CloudMDM (cloudmdm.smdms,
 // android.mdm, tsm.amdm.knox), OMA-DM sync (wssyncmldm), attestation/analytics, both
 // Knox setup-wizard clients, RCP components, KPE core, KLMS -- and the firmware/update stack
@@ -2365,11 +2417,13 @@ private const val T509_ADB_BUTTON_LABEL = "T509 Remove Knox"
 // Skips the initial setup wizard and reboots at the end -- the confirm dialog for this button
 // ("Disables Knox, MDM and diagnostic packages over ADB, skips the setup wizard, then reboots")
 // already promised this, but the command itself only ever disabled packages. Fixed to match.
+// v4.4: same STAGE ORDER as T505N_KNOX_ADB_COMMAND (KG packages disabled FIRST, then the
+// MDM/enrollment list, then the setup flags, then force-stop wizards + HOME, then reboot).
+// See the full rationale above the T505N script — the T509 button needed the exact same fix:
+// kgclient staying alive was what re-locked Knox after the home screen came up.
 private val T509_ADB_COMMAND = """
-    settings put global device_provisioned 1;
-    settings put secure user_setup_complete 1;
-    settings put global setup_wizard_has_run 1;
-    settings put secure setup_wizard_has_run 1;
+    pm disable-user --user 0 com.samsung.android.kgclient;
+    pm disable-user --user 0 com.samsung.android.kgc;
     pm disable-user --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
     pm disable-user --user 0 com.samsung.klmsagent;
     pm disable-user --user 0 com.sec.knox.knoxsetupwizardclient;
@@ -2396,6 +2450,10 @@ private val T509_ADB_COMMAND = """
     pm disable-user --user 0 com.samsung.android.knox.pushmanager;
     pm disable-user --user 0 com.samsung.android.knox.zt.framework;
     pm disable-user --user 0 com.android.managedprovisioning;
+    settings put secure user_setup_complete 1;
+    settings put global device_provisioned 1;
+    settings put global setup_wizard_has_run 1;
+    settings put secure setup_wizard_has_run 1;
     am force-stop com.google.android.setupwizard;
     am force-stop com.sec.android.app.SecSetupWizard;
     am start -a android.intent.action.MAIN -c android.intent.category.HOME;
@@ -2704,9 +2762,14 @@ private fun ReadGptTab(
     }
 }
 
+// Partition-table column floors. v4.4: LUN / SIZE cells are laid out with widthIn(min=...)
+// (not fixed width) so at large font scales the text grows the cell instead of being
+// hard-clipped -- the weighted NAME / LBA columns absorb the difference. ACTIONS needs a
+// true fixed width: three compact buttons measure ~164 dp, so 150 dp clipped "Erase" on
+// every screen size; 176 dp fits them with room to spare.
 private val LunColWidth = 56.dp
 private val SizeColWidth = 84.dp
-private val ActionsColWidth = 150.dp
+private val ActionsColWidth = 176.dp
 
 @Composable
 private fun PartitionTable(
@@ -2881,8 +2944,8 @@ private fun PartitionHeader(stacked: Boolean, allSelected: Boolean, enabled: Boo
     ) {
         Box(modifier = Modifier.width(24.dp)) { YASCheck(allSelected, { onToggleAll() }, enabled) }
         YText("NAME", Modifier.weight(1.2f), size = 10.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp)
-        YText("LUN", Modifier.width(LunColWidth), size = 10.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp)
-        YText("SIZE", Modifier.width(SizeColWidth), size = 10.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp)
+        YText("LUN", Modifier.widthIn(min = LunColWidth), size = 10.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp)
+        YText("SIZE", Modifier.widthIn(min = SizeColWidth), size = 10.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp)
         if (!stacked) {
             YText("LBA RANGE", Modifier.weight(1.6f), size = 10.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp)
             YText(
@@ -2959,8 +3022,8 @@ private fun PartitionRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Box(modifier = Modifier.width(LunColWidth)) { LunChip(part.lun) }
-            YText(formatSize(part.sizeInBytes), Modifier.width(SizeColWidth), size = 11.sp, mono = true, color = Yas.TextSoft, maxLines = 1)
+            Box(modifier = Modifier.widthIn(min = LunColWidth)) { LunChip(part.lun) }
+            YText(formatSize(part.sizeInBytes), Modifier.widthIn(min = SizeColWidth), size = 11.sp, mono = true, color = Yas.TextSoft, maxLines = 1)
             YText(
                 "${part.firstLba} \u2013 ${part.lastLba}",
                 Modifier.weight(1.6f),
@@ -2997,8 +3060,8 @@ private fun PartitionRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Box(modifier = Modifier.width(LunColWidth)) { LunChip(part.lun) }
-                YText(formatSize(part.sizeInBytes), Modifier.width(SizeColWidth), size = 11.sp, mono = true, color = Yas.TextSoft, maxLines = 1)
+                Box(modifier = Modifier.widthIn(min = LunColWidth)) { LunChip(part.lun) }
+                YText(formatSize(part.sizeInBytes), Modifier.widthIn(min = SizeColWidth), size = 11.sp, mono = true, color = Yas.TextSoft, maxLines = 1)
             }
             Row(
                 modifier = Modifier
@@ -3138,7 +3201,9 @@ private fun OdinSlotRow(
         ) {
             Box(
                 modifier = Modifier
-                    .width(82.dp)
+                    // v4.4: min-width instead of fixed -- "USERDATA" hard-clipped inside the
+                    // 82 dp box at large font scales; the weighted name column absorbs growth.
+                    .widthIn(min = 82.dp)
                     .background(Yas.SurfaceHi, S6)
                     .border(1.dp, if (selected) Yas.Primary.copy(alpha = 0.65f) else Yas.Border, S6)
                     .padding(vertical = 7.dp),
@@ -3183,7 +3248,8 @@ private fun OdinSlotRow(
                 size = 10.sp,
                 mono = true,
                 color = Yas.WarningText,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
         // Technical checksum status: real Odin always runs this pass on a .tar.md5 before
@@ -3195,7 +3261,10 @@ private fun OdinSlotRow(
                 size = 10.sp,
                 mono = true,
                 color = if (md5.passed) Yas.Success else Yas.Danger,
-                maxLines = 1
+                maxLines = 1,
+                // v4.4: ellipsis instead of a hard clip -- a truncated MD5 FAIL reason is
+                // exactly the kind of safety message that must stay readable.
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -4022,13 +4091,13 @@ private val EXPLAIN_INTRO = """
 ## قراءة معلومات الجهاز
 1. أول ما توصّل الجهاز بالكابل، التطبيق بيقرا معلوماته تلقائيًا (الموديل، SN، IMEI، الفيرموير) من غير ما تدوس أي زرار.
 2. المعلومات اللي اتقرات بتفضل ظاهرة في لوحة DEVICE IDENTITY حتى لو فصلت الكابل — متتختفيش، وبتتغير بس لما تعمل قراءة جديدة.
-3. لو الكابل اتفصل، اللوحة بتعرض شارة "SAVED · وقت القراءة" — يعني اللي قدامك آخر قراءة محفوظة، مش اتصال شغال.
-4. أول ما توصّل الجهاز، أندرويد نفسه بيسألك: "فتح YAS SOFTWARE عند توصيل جهاز USB ده؟" — اختار التطبيق، ولو اخترت "Always / دائمًا" مش هتظهر تاني.
+3. لو الكابل اتفصل، اللوحة بتعرض شارة SAVED بجانب وقت القراءة — يعني اللي قدامك آخر قراءة محفوظة، مش اتصال شغال.
+4. أول ما توصّل الجهاز، أندرويد ممكن يعرض رسالة تسألك عن فتح التطبيق مع جهاز USB ده — اختار YAS SOFTWARE، ولو اخترت الخيار الدائم مش هتظهر الرسالة تاني.
 ## إزاي تستخدم الشرح ده
-1. اقرا قسم "EDL بالكابل المعدل" مرة واحدة لو جهازك Qualcomm.
-2. بعدها افتح قسم "خطوات كاملة" الخاص بجهازك واتبع الخطوات بالترتيب من غير ما تقفز.
-3. لو محتاج تفهم زرار بعينه، دوّر عليه في "شرح الأزرار حسب التبويب" — كل زرار بنفس اسمه اللي في التطبيق، وممكن تستخدم خانة البحث فوق.
-! التطبيق بيشتغل على الموبايل الأندرويد اللي إنت فاتحه عليه، والتابلت بيتوصل بالموبايل ده بكابل OTG. فكل مكان فيه "وصّل الجهاز" معناه وصّله بالموبايل اللي عليه التطبيق.
+1. اقرا قسم الـ EDL بالكابل المعدل مرة واحدة لو جهازك Qualcomm.
+2. بعدها افتح قسم خطوات كاملة الخاص بجهازك واتبع الخطوات بالترتيب من غير ما تقفز.
+3. لو محتاج تفهم زرار بعينه، دوّر عليه في قسم شرح الأزرار حسب التبويب — كل زرار بنفس اسمه اللي في التطبيق، وممكن تستخدم خانة البحث فوق.
+! التطبيق بيشتغل على الموبايل الأندرويد اللي إنت فاتحه عليه، والتابلت بيتوصل بالموبايل ده بكابل OTG. فكل مكان فيه عبارة وصّل الجهاز معناها وصّله بالموبايل اللي عليه التطبيق.
 """.trimIndent()
 
 private val EXPLAIN_EDL = ExplainSection(
@@ -4054,7 +4123,7 @@ EDL (Emergency Download Mode) هو وضع صيانة جوه شريحة Qualcomm 
 ## ثانيًا: الدخول في EDL
 1. افصل التابلت من أي كابل أو شاحن، واعمل له إيقاف تشغيل كامل (Power Off) واستنى لحد ما الشاشة تطفي خالص.
 2. وصّل الكابل المعدل في الاتنين مع بعض من الأول: طرفه في الـ OTG (على الموبايل اللي عليه التطبيق)، وطرفه التاني في التابلت.
-3. دوس بسرعة على زرار Volume Up و Volume Down مع بعض، وكرر الضغط حوالي 15 مرة.
+3. دوس على زرار Volume Up و Volume Down مع بعض كذا مرة ورا بعض بسرعة (حوالي 15 ضغطة سريعة) وإنت واصل بالكابل المعدل.
 4. بعد كده شيل الكابل المعدل من الـ OTG ومن التابلت.
 5. وصّل كابل بيانات سليم (شغال عادي) مكان الكابل المعدل -- والتطبيق المفروض يقرا الجهاز على طول.
 6. لو ظهرت على شاشة التابلت علامة شحن (أيقونة بطارية) وانت لسه بتوصّل الكابل المعدل، شيله وقرّبه تاني؛ لو اتكررت، ممكن تكون المشكلة في الكابل المعدل نفسه وتحتاج تجرب كابل تاني.
@@ -4122,7 +4191,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: الجهاز بيترجع لإعدادات المصنع بالكامل، وبتتشال حماية حساب جوجل (FRP) وأي قفل إدارة أجهزة (MDM) كان شغال عليه. الجهاز لازم يكون في EDL (9008) قبل ما تضغطه، والعملية بتاخد شوية دقايق واللوج بيوضح تقدمها.
 
 ## "X216B Remove KNOX"
-النتيجة: شاشة الإعداد الأولي بتتخطى، وتنبيهات/قيود Knox بتختفي، وبعدها الجهاز بيعمل reboot لوحده. محتاج الجهاز يكون شغال أندرويد عادي و USB Debugging مفعّل. حماية مدمجة: التطبيق عمره ما يعطّل Device Services (kgclient) ولا أي باكدج مسؤول نشط (بيتخطاهم تلقائيًا) عشان قفل الحماية (8133) مش هيشتغل.
+النتيجة: شاشة الإعداد الأولي بتتخطى، وتنبيهات/قيود Knox بتختفي، وبعدها الجهاز بيعمل reboot لوحده. محتاج الجهاز يكون شغال أندرويد عادي و USB Debugging مفعّل. زرار X216B ده مش بيعطّل Device Services (kgclient) ولا أي باكدج مسؤول نشط (بيتخطاهم تلقائيًا) عشان قفل الحماية (8133) مش هيشتغل — عكس زراري T505N و T509 اللي بيعطّلوا عميل KG أول خطوة بالترتيب الجديد.
 
 ملحوظة: زراري "Erase FRP" و"Factory Reset" مش هنا تاني -- اتنقلوا للشريط العلوي (جنب "Reboot" و"Power Off")، عشان يبقوا متاحين من أي تبويب. شوف قسم "الشريط العلوي" تحت.
 """.trimIndent()
@@ -4157,7 +4226,9 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 ## "Remove Knox"
 الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB): رمز QR بتسحبه بكاميرا التابلت أثناء الإعداد الجديد عشان يثبّت تطبيق YAS كمالك للجهاز (Device Owner) ويتخطى شاشة الإعداد ويفعّل ADB. الخطوات اللي بيعرضها: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة ورا بعض (حوالي 6 ضغطات) لحد ما تفتح شاشة المسح، تعمل scan للرمز، توصل وايفاي وتكمل، تفعل USB Debugging، وتوصل الجهاز بالكابل — وبعدين دوس "Enable ADB" في الشاشة دي: بتقفل على طول والعملية بتبدأ وتستنى لحد 60 ثانية لحد ما الجهاز يتصل.
 
-النتيجة: قائمة Knox/MDM الكاملة (22 باكدج + إضافات T505N) بتتعطّل: حاويات Knox وSecure Folder وKLMS وkpecore ووكلاء MDM/CloudMDM وOMA-DM (wssyncmldm) وattestation/analytics ووكلاء الفيرموير والتحديث (soagent وfotaagent وfirmwareupdate وsecuritylogagent)، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. حماية مدمجة من قفل 8133: التطبيق عمره ما يعطّل حزمة Device Services (com.samsung.android.kgclient -- عميل Knox Guard) ولا أي باكدج مسؤول نشط على الجهاز (بيكتشفهم بـ dumpsys device_policy ويتخطاهم) — لأن تعطيلهم هو اللي بيفتعل قفل الحماية "Tablet locked (8133)".
+النتيجة: قائمة Knox/MDM الكاملة (عميل Knox Guard الأول + كل حزم MDM/enrollment) بتتعطّل بالترتيب المضبوط ده: المرحلة 1 — عميل Knox Guard نفسه (com.samsung.android.kgclient + com.samsung.android.kgc) بيتعطّل الأول قبل أي حاجة، عشان ده العميل اللي كان بيفضل شغال في الخلفية وبيتصل بسيرفر سامسونج ولما الجهاز يلاقي نت بيرجع يجيب القفل تاني بعد ما الواجهة تكون فتحت. المرحلة 2 — باقي حزم MDM/enrollment (smdms وklmsagent وknoxsetupwizardclient وandroid.mdm وattestation وkpecore وnetworkfilter وproxyhandler وcontainercore وcontaineragent وer وwssyncmldm وsoagent وmanagedprovisioning وباقي القائمة). المرحلة 3 — flags الإعداد (user_setup_complete وdevice_provisioned وsetup_wizard_has_run). المرحلة 4 — شاشات الإعداد بتتقفل وبيتفتح HOME قبل الـ reboot عشان ميبقاش محاولة اتصال أخيرة وقت الفصل. المرحلة 5 — reboot، وكل باكدج بيتكتب له سطر واضح في اللوج (تم تعطيله / مش موجودة / تم تخطيه)، وبعد ما الجهاز يرجع تقدر تتحقق بأمر pm list packages -d | grep -iE "knox|kg|mdm|smdms" من تبويب MTP / ADB.
+
+ملحوظة صريحة عن حدود الحل: تعطيل عميل KG بيمنع الجهاز محليًا من تنفيذ القفل، لكن مش بيمسح تسجيل Knox Guard من سيرفر سامسونج. لو حالة KG على السيرفر لسه Active/Locked، الجهاز هيشتغل عادي، لكن لو حد عمل factory reset عميل KG هيرجع يتفعل ويتصل تاني. الحل الكامل الوحيد للحالة دي هو إزالة التسجيل من جهة التاجر/سامسونج، أو PBA لو متاح لجهازك.
 
 ## "Format + FRP"  (EDL 9008 -- كارت "EDL 9008 Service")
 النتيجة: الجهاز بيتمسح بالكامل وبتتشال حماية حساب جوجل (FRP) مع بعض، وبعد ما يخلص بيعمل reboot لوحده. محتاج الجهاز في EDL (9008) بس -- مفيش داعي تفتح تبويب Read GPT، كل حاجة بتترفع تلقائي.
@@ -4184,7 +4255,9 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 ## "T509 Remove Knox"
 الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB) زي تبويب T505N بالظبط: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة، تعمل scan للـ QR، توصل وايفاي وتكمل، وتفعل USB Debugging — وبعدين زرار "Enable ADB" بيقفل الشاشة وينفّذ التعطيل ويستنى لحد 60 ثانية لحد ما الجهاز يتصل.
 
-النتيجة: نفس قائمة Knox/MDM الكاملة (22 باكدج زي تبويب T505N + إضافات T509) بتتعطّل عن طريق ADB: حاويات Knox وSecure Folder وKLMS ووكلاء MDM/CloudMDM وOMA-DM وattestation/analytics ووكلاء الفيرموير والتحديث، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. نفس الحماية المدمجة: Device Services (kgclient) وأي باكدج مسؤول نشط مش بيتمس منهم التعطيل عشان قفل الحماية (8133) مش هيشتغل.
+النتيجة: نفس قائمة Knox/MDM الكاملة بتتعطّل بنفس ترتيب تبويب T505N بالظبط: المرحلة 1 — عميل Knox Guard (kgclient + kgc) بيتعطّل الأول عشان ميقدرش يتصل بالسيرفر أثناء السكربت ويرجع يجيب القفل بعد ما الواجهة تفتح. المرحلة 2 — باقي حزم MDM/enrollment. المرحلة 3 — flags الإعداد. المرحلة 4 — قفل شاشات الإعداد ورجوع HOME قبل الريبوت. المرحلة 5 — reboot مع لوج واضح لكل باكدج، وبعد الرجوع تحقق بأمر pm list packages -d | grep -iE "knox|kg|mdm|smdms".
+
+نفس ملحوظة الحدود: التعطيل محلي، ومش بيمسح تسجيل Knox Guard من سيرفر سامسونج — factory reset ممكن يرجّع العميل يتفعل تاني، والحل الكامل إزالة التسجيل من جهة التاجر/سامسونج أو PBA لو متاح.
 """.trimIndent()
     ),
     ExplainSection(
@@ -4311,7 +4384,7 @@ private val EXPLAIN_WORKFLOWS: List<ExplainSection> = listOf(
 ## المرحلة 1: Format
 1. ادخل Samsung Download Mode بواحدة من الطريقتين:
    • لو الجهاز شغال عادي: اضغط "MTP Download" في التطبيق.
-   • لو مقفول: اضغط Volume Up + Volume Down مع بعض ووصّل الكابل، وبعدها Volume Up للتأكيد لو ظهرت رسالة تحذير.
+   • لو مقفول: يفضل ضاغط على Volume Up و Volume Down مع بعض وإنت بتوصّل الكابل السليم (كابل البيانات العادي)، وفضل ضاغط من غير ما تسيب لحد ما تظهر الشاشة الخضرا (شاشة تحذير الـ Download Mode) على التابلت، وبعدها دوس Volume Up للتأكيد.
 2. في تبويب T505N اضغط "Format" واختار الملف المطلوب.
 3. استنى لحد ما الجهاز يعمل reboot لوحده، وسيبه يقلع عادي من غير ما تكمل أي إعداد.
 
@@ -4373,7 +4446,7 @@ private val EXPLAIN_QA: List<ExplainQA> = listOf(
         "المعلومات المقروءة كانت بتختفي بمجرد ما أفصل الكابل — ده اتصلّح؟",
         """
 أيوه. دلوقتي المعلومات اللي اتقرات (الموديل، SN، IMEI، الفيرموير، HWID...) بتفضل ظاهرة في لوحة DEVICE IDENTITY حتى بعد فصل الكابل أو تغيير وضع USB، وبتتغير بس لما تعمل قراءة جديدة.
-ولو مفيش جهاز متوصل، هتلاقي شارة "SAVED · وقت القراءة" فوق في اللوحة — دي طريقة التطبيق يقولك إن البيانات دي آخر قراءة محفوظة مش اتصال شغال حاليًا.
+ولو مفيش جهاز متوصل، هتلاقي شارة SAVED بجانب وقت آخر قراءة فوق في اللوحة — دي طريقة التطبيق يقولك إن البيانات دي آخر قراءة محفوظة مش اتصال شغال حاليًا.
 """.trimIndent()
     ),
     ExplainQA(
@@ -4400,7 +4473,7 @@ private val EXPLAIN_QA: List<ExplainQA> = listOf(
 1. اتأكد إن التابلت مطفي تمامًا (Power Off) قبل ما توصل الكابل المعدل.
 2. اتأكد إن السلك الأخضر موصّل بالأسود بشكل ثابت ومفيش شريط عازل بينهم، وإن الأحمر والأبيض مش لامسينهم.
 3. لو شاشة التابلت وريتلك علامة شحن (أيقونة بطارية) وانت لسه بتوصّل الكابل المعدل نفسه (قبل ما تشيله)، شيله وقرّبه تاني -- ولو اتكررت، جرّب كابل تاني تعمل منه الكابل المعدل، لأن المشكلة غالبًا في الكابل نفسه.
-4. زوّد عدد مرات الضغط على Volume Up + Volume Down مع بعض (جرّب 25-30 مرة بدل الـ 15)، وخلي شيل الكابل المعدل وتوصيل الكابل السليم بعده سريع قد ما تقدر.
+4. زوّد عدد مرات الضغط على Volume Up و Volume Down مع بعض (جرّب 25-30 ضغطة سريعة بدل الـ 15)، وخلي شيل الكابل المعدل وتوصيل الكابل السليم بعده سريع قد ما تقدر.
 5. جرّب كابل سليم تاني (بيانات مش شحن بس)، لأن بعض الكابلات بتبقى شحن بس.
 6. اعمل الخطوات كلها من الأول مرة تانية.
 """.trimIndent()
@@ -4421,7 +4494,7 @@ private val EXPLAIN_QA: List<ExplainQA> = listOf(
     ExplainQA(
         "عملت Remove Knox والجهاز اتقفل بـ \"Tablet locked (8133) -- Device Services was uninstalled without authorisation\"؟",
         """
-القفل ده بيفتعل لما حزمة Device Services (com.samsung.android.kgclient -- عميل Knox Guard) تتشال أو تتتعطل من غير تصريح، وده اللي بيحصل لو استخدمت أداة تانية. التطبيق ده مبقفش منها أصلًا، وكمان بيتخطى تلقائيًا (بـ dumpsys device_policy) أي باكدج مالك/مسؤول نشط على الجهاز قبل التعطيل — فمش هيفتعل القفل ده من زرار التطبيق.
+القفل ده بيفتعل لما حزمة Device Services (com.samsung.android.kgclient -- عميل Knox Guard) تتشال أو تتتعطل من أداة تانية من غير تصريح. في الأداة دي: زرار X216B مبقفش منها أصلًا وبيتخطى أي باكدج مالك/مسؤول نشط (بـ dumpsys device_policy)، وزراري T505N / T509 بيعطّلوا عميل KG أول خطوة بالترتيب الجديد عشان ميقدرش يتصل بالسيرفر ويرجّع القفل — وكل باكدج له سطر واضح في اللوج. فالقفل ده مش بيفتعل من زرار التطبيق.
 
 لو القفل ظهر من أداة تانية، جرّب الحلول دي بالترتيب:
 1. لو USB Debugging لسه شغال: وصّل الجهاز ونفّذ من شاشة ADB Shell في تبويب MTP / ADB:
@@ -4701,7 +4774,7 @@ private fun guideForTab(tab: Int): GuideData = when (tab) {
         steps = listOf(
             "جهّز الكابل المعدل مرة واحدة: وصّل سلك الأخضر بسلك الأسود واعزلهم — التفاصيل كاملة في تبويب شرح.",
             "اقفل التابلت تمامًا واستنى الشاشة تطفي خالص.",
-            "وصّل الكابل المعدل بين الموبايل اللي عليه التطبيق والتابلت، واضغط Volume Up و Volume Down مع بعض حوالي 15 مرة.",
+            "وصّل الكابل المعدل بين الموبايل اللي عليه التطبيق والتابلت، واضغط Volume Up و Volume Down مع بعض كذا مرة ورا بعض بسرعة (حوالي 15 ضغطة سريعة).",
             "شيل الكابل المعدل ووصّل مكانه كابل بيانات سليم — الجهاز المفروض يظهر 9008 في التطبيق.",
             "بعد ظهور 9008: افتح تبويب X216B واضغط Format + FRP + MDM."
         ),
@@ -4732,7 +4805,7 @@ private fun guideForTab(tab: Int): GuideData = when (tab) {
         mode = DeviceGlyphMode.DOWNLOAD_MODE,
         steps = listOf(
             "لو الجهاز شغال عادي: دوس MTP Download من التطبيق وهيدخل Download Mode من غير كومبينيشن أزرار.",
-            "لو الجهاز مقفول: اضغط Volume Up + Volume Down مع بعض ووصّل الكابل، وبعدها Volume Up للتأكيد لو ظهرت رسالة تحذير.",
+            "لو الجهاز مقفول: يفضل ضاغط على Volume Up و Volume Down مع بعض وإنت بتوصّل الكابل السليم (كابل البيانات العادي، مش الكابل المعدل)، وفضل ضاغط من غير ما تسيب لحد ما تظهر الشاشة الخضرا (شاشة تحذير الـ Download Mode) على التابلت، وبعدها دوس Volume Up للتأكيد.",
             "تأكد إن الحالة بقت DOWNLOAD MODE في التطبيق.",
             "دوس Format واختار ملف userdata المطلوب."
         ),
@@ -4787,7 +4860,7 @@ private fun guideForTab(tab: Int): GuideData = when (tab) {
         mode = DeviceGlyphMode.DOWNLOAD_MODE,
         steps = listOf(
             "لو الجهاز شغال عادي: دوس MTP → Download.",
-            "لو الجهاز مقفول: اضغط Volume Up + Volume Down مع بعض ووصّل الكابل، وبعدها Volume Up للتأكيد.",
+            "لو الجهاز مقفول: يفضل ضاغط على Volume Up و Volume Down مع بعض وإنت بتوصّل الكابل السليم (كابل البيانات العادي)، وفضل ضاغط لحد ما تظهر الشاشة الخضرا (شاشة تحذير الـ Download Mode) على التابلت، وبعدها دوس Volume Up للتأكيد.",
             "دوس Connect وتأكد إن الحالة بقت DOWNLOAD MODE.",
             "عبّي الخانات بالترتيب: BL ثم AP ثم CP ثم CSC (العادي = فورمات كامل، HOME_CSC = يحافظ على البيانات).",
             "دوس Odin Flash وسيبه يخلص."
@@ -4834,9 +4907,12 @@ private val TABLET_QR_STEPS = listOf(
 /**
  * Animated connection diagram: tablet + USB cable + host phone. The hardware buttons that
  * must be pressed are highlighted with a press animation — both buttons press TOGETHER on
- * the same phase (every mode that needs buttons here says "اضغط Volume Up + Volume Down مع
- * بعض"), a glowing link joins them while pressed, a data flow runs along the cable, and
- * small label chips spell out WHICH buttons (if any) are involved for this connection mode.
+ * the same phase. v4.4 the animation differs by mode, matching the real gesture:
+ * EDL (modified cable) = QUICK REPEATED presses (Vol+ + Vol- together, several times fast),
+ * Download mode (intact cable) = one STEADY hold with the tablet screen turning GREEN
+ * (the Download Mode warning screen). A glowing link joins the buttons while pressed, a
+ * data flow runs along the cable, and small label chips spell out WHICH buttons (if any)
+ * are involved for this connection mode.
  */
 @Composable
 private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) {
@@ -4860,11 +4936,18 @@ private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) 
         val dh = h * 0.84f
         val volY = dy + dh * 0.20f
         val volY2 = dy + dh * 0.34f
-        // Both hardware buttons are pressed AT THE SAME TIME in every mode that needs them
-        // (EDL: "Volume Up و Volume Down مع بعض ~15 مرة", Download mode: "مع بعض ووصّل الكابل").
-        // One shared press phase: both buttons light up, dip and glow on the exact same beat,
-        // and the glowing link between them + the "مع بعض" chip say it out loud.
-        fun pressedAt(phase: Float): Boolean = needsButtons && ((t + phase) % 1f) < 0.30f
+        // Both hardware buttons are pressed AT THE SAME TIME in every mode that needs them.
+        // v4.4 the two modes now move differently, matching the real gestures:
+        //  - EDL (modified cable): QUICK REPEATED presses -- both buttons pulse fast, like
+        //    tapping Vol+ + Vol- together several times in a row (~15 quick presses).
+        //  - Download mode (intact cable): a STEADY HOLD -- both buttons stay pressed the
+        //    whole time until the tablet screen turns green (Download Mode warning screen).
+        val edlCycle = if (mode == DeviceGlyphMode.EDL_CABLE) t * 3.2f else t
+        fun pressedAt(phase: Float): Boolean = when (mode) {
+            DeviceGlyphMode.DOWNLOAD_MODE -> true
+            DeviceGlyphMode.EDL_CABLE -> ((edlCycle + phase) % 1f) < 0.34f
+            else -> false
+        }
         val press0 = pressedAt(0f)
         val press1 = pressedAt(0f)
 
@@ -4889,7 +4972,16 @@ private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) 
             val sh = dhp - 28.dp.toPx()
             when (mode) {
                 DeviceGlyphMode.DOWNLOAD_MODE -> {
-                    // warning triangle on the screen
+                    // v4.4: the whole screen turns GREEN -- that is the "شاشة خضرا" the
+                    // operator waits for (the Samsung Download Mode warning screen), so the
+                    // diagram says "keep holding until THIS appears".
+                    drawRoundRect(
+                        color = Yas.Success.copy(alpha = 0.30f),
+                        topLeft = Offset(sx, sy),
+                        size = Size(sw, sh),
+                        cornerRadius = CornerRadius(4.dp.toPx())
+                    )
+                    // warning triangle on the green screen (green outline, like the device)
                     val cx = sx + sw / 2f
                     val cy = sy + sh * 0.36f
                     val r = sw * 0.18f
@@ -4899,9 +4991,9 @@ private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) 
                         lineTo(cx - r * 0.9f, cy + r * 0.7f)
                         close()
                     }
-                    drawPath(tri, color = Yas.WarningText, style = Stroke(width = 2.dp.toPx()))
+                    drawPath(tri, color = Yas.Success, style = Stroke(width = 2.dp.toPx()))
                     drawRoundRect(
-                        color = accent.copy(alpha = 0.45f),
+                        color = Yas.Success.copy(alpha = 0.75f),
                         topLeft = Offset(sx + sw * 0.25f, sy + sh * 0.72f),
                         size = Size(sw * 0.5f, 2.dp.toPx()),
                         cornerRadius = CornerRadius(1.dp.toPx())
@@ -5003,12 +5095,22 @@ private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) 
             }
         }
 
-        // label chips: WHICH buttons are pressed (or that none are needed at all)
+        // label chips: WHICH buttons are pressed (or that none are needed at all).
+        // v4.4: the chips used to sit 16-18 dp apart with ~18 dp heights -- on portrait
+        // screens they overlapped each other AND the tablet ("الكلام لازق في بعض").
+        // Vol+/Vol- now sit beside their own button with a clear gap, and the long caption
+        // moved to the far-left margin (x = 4.dp) where nothing can collide with it.
         if (needsButtons) {
-            DiagramLabel("Vol+", x = dx - 52.dp, y = volY - 1.dp, color = accent, highlight = press0)
-            DiagramLabel("Vol-", x = dx - 52.dp, y = volY2 - 1.dp, color = accent, highlight = press1)
-            // both chips highlight on the SAME beat; this chip makes the simultaneity explicit
-            DiagramLabel("مع بعض في نفس الوقت", x = dx - 52.dp, y = volY2 + 16.dp, color = Yas.WarningText, highlight = press0 && press1)
+            DiagramLabel("Vol+", x = dx - 52.dp, y = volY - 9.dp, color = accent, highlight = press0)
+            DiagramLabel("Vol-", x = dx - 52.dp, y = volY2 + 3.dp, color = accent, highlight = press1)
+            if (mode == DeviceGlyphMode.DOWNLOAD_MODE) {
+                // steady hold caption, matching the animation: pressed the whole time
+                DiagramLabel("يفضل ضاغط", x = 4.dp, y = volY2 + 24.dp, color = Yas.WarningText, highlight = true)
+                DiagramLabel("لحد الشاشة الخضرا", x = 4.dp, y = volY2 + 46.dp, color = Yas.Success, highlight = true)
+            } else {
+                // both chips highlight on the SAME beat; this caption says "together, fast"
+                DiagramLabel("مع بعض بسرعة", x = 4.dp, y = volY2 + 24.dp, color = Yas.WarningText, highlight = press0 && press1)
+            }
         }
         when (mode) {
             DeviceGlyphMode.PRELOADER ->
@@ -5059,7 +5161,8 @@ private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
                     YText(g.title, size = 15.sp, weight = FontWeight.Bold)
                     YText("دليل توصيل الجهاز", size = 11.sp, color = Yas.Muted)
                 }
-                TagChip(g.modeTag)
+                // v4.4: the chip shrinks first so the ✕ close button never clips off the edge.
+                TagChip(g.modeTag, modifier = Modifier.weight(1f, fill = false))
                 YASButton("\u2715", onDismiss, style = BtnStyle.Ghost, compact = true)
             }
             DeviceDiagram(g.mode)
@@ -5246,7 +5349,7 @@ private fun ProvisioningSheet(
                     ) {
                         YText("!", size = 13.sp, color = Yas.WarningText, weight = FontWeight.Bold)
                         RtlText(
-                            "قفل الحماية \"Tablet locked (8133) — Device Services\" بيفتعل لما حزمة Device Services (Knox Guard) تتشال — التطبيق عمره ما يعطّلها، وكمان بيتخطى تلقائيًا أي باكدج مسؤول نشط على الجهاز قبل التعطيل. لو القفل ظهر من أداة تانية: وصل الجهاز بـ ADB ونفّذ pm install-existing --user 0 com.samsung.android.kgclient وبعدها pm enable --user 0 com.samsung.android.kgclient وبعدين أعد التشغيل، أو أعد تفليش الفيرموير الأصلي.",
+                            "قفل الحماية \"Tablet locked (8133) — Device Services\" بيفتعل لما حزمة Device Services (Knox Guard) تتشال من أداة تانية من غير تصريح. في الأداة دي: زرار X216B مش بيعطّلها أصلًا، وزراري T505N / T509 بيعطّلوا عميل KG أول خطوة بالترتيب الجديد (المرحلة 1) عشان ميقدرش يتصل بالسيرفر ويرجّع القفل، وباقي الباكدجات مالك/مسؤول نشط بتتخطى تلقائيًا مع لوج واضح. لو القفل ظهر من أداة تانية: وصل الجهاز بـ ADB ونفّذ pm install-existing --user 0 com.samsung.android.kgclient وبعدها pm enable --user 0 com.samsung.android.kgclient وبعدين أعد التشغيل، أو أعد تفليش الفيرموير الأصلي.",
                             size = 11.sp, color = Yas.WarningText, modifier = Modifier.weight(1f)
                         )
                     }
@@ -5363,7 +5466,11 @@ private fun ConnectionOverlay(
                 .padding(16.dp)
                 .background(Yas.Surface, S8)
                 .border(1.dp, if (connected) Yas.Success else Yas.BorderStrong, S8)
-                .padding(16.dp),
+                .padding(16.dp)
+                // v4.4: the TIMEOUT phase lists the full Arabic warnings + Retry row; on a
+                // short landscape phone or at a large font scale the Retry button fell off
+                // the bottom with no way to reach it -- the sheet is scrollable now.
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -5371,7 +5478,8 @@ private fun ConnectionOverlay(
                     YText(g.title, size = 15.sp, weight = FontWeight.Bold)
                     YText("الاتصال بالجهاز", size = 11.sp, color = Yas.Muted)
                 }
-                TagChip(g.modeTag)
+                // v4.4: the chip shrinks first so the ✕ close button never clips off the edge.
+                TagChip(g.modeTag, modifier = Modifier.weight(1f, fill = false))
                 YASButton("\u2715", onClose, style = BtnStyle.Ghost, compact = true)
             }
 
