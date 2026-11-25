@@ -9,7 +9,9 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import com.edl.flasher.usb.AdbUsbTransport
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 
 /**
@@ -31,10 +33,27 @@ class AdbClient(private val context: Context, private val log: (String) -> Unit)
     var banner: String = ""
         private set
 
-    suspend fun connect(): Boolean {
+    /** When true, the per-attempt "No USB-debugging capable device found" line is suppressed
+     *  -- retry loops (Remove Knox waits up to a minute) would otherwise print it every 2
+     *  seconds. Every other message (the "tap Allow" guidance included) always goes through. */
+    var quietDiscovery: Boolean = false
+
+    /**
+     * [authWaitSeconds]: how long to keep waiting for the user to tap "Allow USB debugging"
+     * on the target's screen once our public key has been delivered (that delivery is what
+     * makes the prompt appear). The old code gave the user a single 10-second read window and
+     * returned -- the prompt was on the tablet, the tool had already quit, and a second
+     * attempt (e.g. Read Info) was needed before the connection worked. Now the window is
+     * long, the key is re-sent periodically (re-triggers the prompt if it was missed or
+     * dismissed) and the transport is closed on every failure path so the next attempt
+     * starts from a clean USB session.
+     */
+    suspend fun connect(authWaitSeconds: Int = 60): Boolean {
         val dev = transport.findAdbCapableDevices().firstOrNull()
         if (dev == null) {
-            log("No USB-debugging capable device found. Enable Developer Options -> USB debugging on the target and keep it plugged in.")
+            if (!quietDiscovery) {
+                log("No USB-debugging capable device found. Enable Developer Options -> USB debugging on the target and keep it plugged in.")
+            }
             return false
         }
         if (!transport.hasPermission(dev) && !requestPermission(dev)) {
@@ -57,31 +76,70 @@ class AdbClient(private val context: Context, private val log: (String) -> Unit)
         )
 
         var authAttempts = 0
-        while (authAttempts < 4) {
-            val msg = readMessage() ?: return false
-            when (msg.command) {
-                AdbProtocolConst.A_CNXN -> {
-                    banner = String(msg.payload).trimEnd('\u0000')
-                    log("ADB connected: $banner")
-                    return true
-                }
-                AdbProtocolConst.A_AUTH -> {
-                    if (msg.arg0 != AdbProtocolConst.AUTH_TOKEN) continue
-                    authAttempts++
-                    if (authAttempts == 1) {
-                        val signature = AdbCrypto.sign(keyPair, msg.payload)
-                        sendMessage(AdbMessage(AdbProtocolConst.A_AUTH, AdbProtocolConst.AUTH_SIGNATURE, 0, signature))
-                    } else {
-                        log("Check the target device's screen and tap 'Allow' for USB debugging.")
+        // True once the RSA public key has been delivered -- from that moment the tablet
+        // shows (or is about to show) its "Allow USB debugging?" dialog and adbd stays
+        // silent until the user answers, so reads must poll instead of failing the call.
+        var pubkeySent = false
+        var connected = false
+        val authDeadline = System.currentTimeMillis() + authWaitSeconds * 1000L
+        var lastNudgeAt = 0L
+        try {
+            while (true) {
+                // Cooperative cancellation: after the console Stop button closes the
+                // transport, bulk reads fail instantly and this loop would otherwise spin
+                // until the deadline -- ensureActive() ends it the moment the task is cancelled.
+                coroutineContext.ensureActive()
+                val msg = readMessage(
+                    timeoutMs = if (pubkeySent) 3000 else 10000,
+                    logErrors = !pubkeySent
+                )
+                if (msg == null) {
+                    if (!pubkeySent) return false
+                    if (System.currentTimeMillis() >= authDeadline) break
+                    val now = System.currentTimeMillis()
+                    if (now - lastNudgeAt >= 5000) {
+                        lastNudgeAt = now
+                        log("في انتظار موافقتك على التابلت: دوس Allow في رسالة Allow USB debugging على شاشة التابلت -- Waiting for you to tap 'Allow' for USB debugging on the tablet screen...")
+                        // Re-send the public key: this re-triggers the prompt if it was
+                        // missed, behind another window, or dismissed by accident.
                         val pubKey = (AdbCrypto.publicKeyToAdbFormat(keyPair) + "\u0000").toByteArray()
-                        sendMessage(AdbMessage(AdbProtocolConst.A_AUTH, AdbProtocolConst.AUTH_RSAPUBLICKEY, 0, pubKey))
+                        runCatching {
+                            sendMessage(AdbMessage(AdbProtocolConst.A_AUTH, AdbProtocolConst.AUTH_RSAPUBLICKEY, 0, pubKey))
+                        }
                     }
+                    continue
                 }
-                else -> { /* ignore stray packets before the handshake completes */ }
+                when (msg.command) {
+                    AdbProtocolConst.A_CNXN -> {
+                        banner = String(msg.payload).trimEnd('\u0000')
+                        log("ADB connected: $banner")
+                        connected = true
+                        return true
+                    }
+                    AdbProtocolConst.A_AUTH -> {
+                        if (msg.arg0 != AdbProtocolConst.AUTH_TOKEN) continue
+                        authAttempts++
+                        if (authAttempts == 1) {
+                            val signature = AdbCrypto.sign(keyPair, msg.payload)
+                            sendMessage(AdbMessage(AdbProtocolConst.A_AUTH, AdbProtocolConst.AUTH_SIGNATURE, 0, signature))
+                        } else {
+                            log("اتفرج على شاشة التابلت ووافق على رسالة Allow USB debugging -- Check the target device's screen and tap 'Allow' for USB debugging.")
+                            val pubKey = (AdbCrypto.publicKeyToAdbFormat(keyPair) + "\u0000").toByteArray()
+                            sendMessage(AdbMessage(AdbProtocolConst.A_AUTH, AdbProtocolConst.AUTH_RSAPUBLICKEY, 0, pubKey))
+                            pubkeySent = true
+                            lastNudgeAt = System.currentTimeMillis()
+                        }
+                    }
+                    else -> { /* ignore stray packets before the handshake completes */ }
+                }
             }
+            log("ADB authorization timed out: no 'Allow' within $authWaitSeconds seconds. افتح Developer options -> USB debugging على التابلت وحاول تاني.")
+            return false
+        } finally {
+            // Success keeps the session open for the shell()/reboot() calls that follow;
+            // every failure path releases the USB interface so the next attempt is clean.
+            if (!connected) transport.close()
         }
-        log("ADB handshake timed out waiting for device authorization.")
-        return false
     }
 
     suspend fun shell(command: String, timeoutMs: Long = 15000): String {
@@ -91,6 +149,7 @@ class AdbClient(private val context: Context, private val log: (String) -> Unit)
         val output = StringBuilder()
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            coroutineContext.ensureActive()
             val msg = readMessage() ?: break
             when (msg.command) {
                 AdbProtocolConst.A_WRTE -> {
@@ -164,15 +223,16 @@ class AdbClient(private val context: Context, private val log: (String) -> Unit)
         if (msg.payload.isNotEmpty()) transport.write(msg.payload)
     }
 
-    private fun readMessage(): AdbMessage? {
+    /** [logErrors] = false keeps poll-timeouts (waiting for the user to tap "Allow") silent. */
+    private fun readMessage(timeoutMs: Int = 10000, logErrors: Boolean = true): AdbMessage? {
         return try {
-            val header = transport.readExact(24)
+            val header = transport.readExact(24, timeoutMs)
             val fields = AdbMessage.decodeHeader(header)
             val dataLen = fields[3]
-            val payload = if (dataLen > 0) transport.readExact(dataLen) else ByteArray(0)
+            val payload = if (dataLen > 0) transport.readExact(dataLen, timeoutMs) else ByteArray(0)
             AdbMessage(fields[0], fields[1], fields[2], payload)
         } catch (e: Exception) {
-            log("ADB read error: ${e.message}")
+            if (logErrors) log("ADB read error: ${e.message}")
             null
         }
     }
