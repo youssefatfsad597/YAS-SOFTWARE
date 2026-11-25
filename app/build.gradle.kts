@@ -17,8 +17,8 @@ android {
         applicationId = "com.yas.flashedl"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "4.2-YAS-QR-Provisioning"
+        versionCode = 14
+        versionName = "4.3-YAS-Knox-ADB-Fix"
 
         externalNativeBuild {
             cmake {
