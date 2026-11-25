@@ -64,6 +64,38 @@ Format via misc، Knox (X216B/T505N/T509)، FRP+MDM (T509)،
 T505N (Format + FRP / Erase FRP / Restore Storage / Format Download Mode)،
 Format MTP، Change Serial، Change CSC. كل النوافذ التانية شغالة زي ما هي.
 
+## 7) مراجعة التصميم: دمج ميزات X135G الجديدة (EMI + BCB) — إصلاح بناء الـ CI
+
+نسخة التصميم الأولى كانت مبنية على لقطة أقدم من الريبو، فدفعة X135G الأخيرة
+(وضع EMI Preloader + كاتب BCB/MISC/PARA/RO المتحقق عليه) طلعت من الريبو **بعد**
+اللحطة دي — فلما اتطبق ملف `EdlMainScreen.kt` المعدل فوق الريبو الحالي، الـ CI
+فشل بـ 10 أخطاء `Cannot find a parameter with this name: onX135g…` في
+`MainActivity.kt` (سطور 240–249). المراجعة دي دمجت كل الميزات دي داخل التصميم:
+
+- الباراميترات العشرة رجعت لتوقيع `EdlMainScreen` و `X135GTab` **بنفس الأنواع
+  الحرفية** من نسخة الريبو الحالية: `onX135gResolveDaDialog: (Boolean) -> Unit`,
+  `onX135gSetEmiMode: (String) -> Unit`, `onX135gSaveEmiPreloader: () -> Unit`,
+  `onX135gShowCacheFolder: () -> Unit`, `onX135gResolveEmiDialog: () -> Unit`,
+  `onX135gReadBcb: () -> Unit`, `onX135gWriteBcb: (String, String) -> Unit`,
+  `onX135gBackupToCache: (String) -> Unit`, `onX135gEraseRaw: (String) -> Unit`,
+  `onX135gPickRawImage: (String) -> Unit`.
+- زراير EMI جوه كارت "X135G Service" بنفس ستايل التصميم: تبديل
+  **EMI PRELOADER (FROM DEVICE / EXTERNAL FILE)**، **Save EMI preloader from
+  device**، عرض `x135gEmiInfoText` بنص مونو، و **Show cache folder** — بنفس
+  شروط التفعيل (DA ready / not busy) بتاعة الريبو.
+- نافذتي البوابات اترجعت بنفس المنطق: حوار **وضع BROM (preloader غير متاح)**
+  (`x135gEmiDialog`) وحوار **بوابة DA v6** (`x135gDaDialog`) — العناوين والرسائل
+  والخطر (`danger = !dlg.accepted`) حرفيًا زي الريبو.
+- حوار **Write BCB / RO / MISC / PARA** (`X135gRawPartitionsDialog`) اترجع كامل:
+  4 تابات (BCB / MISC / PARA / RO — تاب RO بيتعطل لو القسم مش في الـ GPT)،
+  بريستاتات BCB (Factory reset / Fastboot / Recovery) + أمر مخصص،
+  Backup / Write image / Erase لكل قسم، وتحذير قسم para — وكل نوافذ التأكيد
+  الخطيرة فيها اتضاف ليها سطر `risk` العربي (اتساقًا مع نظام v4.1).
+- زرار **Write BCB / RO / MISC / PARA** اتضاف في كارت Service (تحت Reboot)،
+  والشرح العربي (Hint) اتحدث في الكارتين ليغطي الزراير الجديدة.
+- **مفيش أي تغيير في المنطق**: كل الدوال دي callbacks بتتوصل بـ ViewModel
+  الريبو زي ما هي (`viewModel::x135gSetEmiMode` إلخ) — الشغل ده UI فقط.
+
 ## اللي ماتلمسش خالص
 
 - `EdlViewModel.kt` وكل ملفات `protocol/` و `usb/` — البروتوكولات والـ USB ومنطق
@@ -73,6 +105,12 @@ Format MTP، Change Serial، Change CSC. كل النوافذ التانية شغ
 
 ## التحقق
 
-- البناء اتعمل محليًا: `:app:compileOnlineDebugKotlin` + `:app:compileOfflineDebugKotlin`
-  بنفس Gradle 8.7 و AGP 8.5.2 و Kotlin 1.9.24 المستخدمين في CI.
+- البناء اتعمل محليًا على **شجرة مطابقة لحالة الريبو الحالية** (كل ملفات
+  الميزات الجديدة: `MainActivity.kt` بكل مواضع النداء الـ 21، `EdlViewModel.kt`،
+  `MtkServiceGates.kt`، `MtkDaXml.kt`، `MtkBromProtocol.kt`، `MtkSlaKeys.kt`):
+  `:app:compileOnlineReleaseKotlin` — نفس المهمة اللي فشلت في الـ CI —
+  **BUILD SUCCESSFUL** بنفس Gradle 8.7 و AGP 8.5.2 و Kotlin المستخدمين في CI.
+- التطابق اتأكد سطر بسطر: أرقام سطور أخطاء الـ CI (240–249) مطابقة لملف
+  `MainActivity.kt` المُبنى عليه، وكل أسماء/أنواع الباراميترات منسوخة حرفيًا
+  من نسخة الريبو.
 - للتأكد الكامل: شغّل workflow "Build YAS SOFTWARE APK" زي العادة.
