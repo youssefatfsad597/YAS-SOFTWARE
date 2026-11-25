@@ -308,6 +308,7 @@ class MainActivity : ComponentActivity() {
                     onAdbReboot = viewModel::adbRebootTo,
                     onAdbShell = viewModel::runAdbShell,
                     onAdbScript = viewModel::runAdbScript,
+                    onAdbScriptWait = viewModel::runAdbScriptWait,
                     onMtpFormatAt = viewModel::atFormatDevice,
                     onChangeSerial = viewModel::runChangeSerial,
                     onChangeCsc = viewModel::runChangeCsc,
