@@ -22,7 +22,9 @@ import com.edl.flasher.usb.UsbAccessoryPopup
 import com.edl.flasher.usb.AtCommandTransport
 import com.edl.flasher.usb.EdlUsbTransport
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +37,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Read GPT tab: which Firehose loader to upload.
  *  X216B / T505N = bundled in the APK (no file picker needed); MANUAL = user-picked file. */
@@ -259,7 +262,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     /** Android build props captured at connect -- Gate 3 MDM profile lookup needs the model. */
     private var mtkLastProps: Map<String, String> = emptyMap()
     @Volatile private var quietInfoRead = false
+    // quietInfoRead keeps the ADB identity read silent (never logs "ADB connected: ...",
+    // etc.). Outside of info reads the messages -- the "tap Allow" guidance included --
+    // always reach the console; retry-loop spam is silenced at the source via
+    // adbClient.quietDiscovery instead of muting everything.
     private val adbClient = AdbClient(context) { msg -> if (!quietInfoRead) appendLog(msg) }
+    // v4.3 console Stop button: the Job of the currently running task + the flag its
+    // catch/finally consult to tell "stopped by the user" apart from a real failure.
+    private var currentTaskJob: Job? = null
+    private val stopRequested = AtomicBoolean(false)
     private val licenseService by lazy { LicenseService(context) }
 
     /** Asks the server to authorize ONE sensitive operation right before it runs (see
@@ -4145,7 +4156,10 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  read that runs when a device with USB debugging is connected. */
     private suspend fun readAdbInfoInternal() {
         quietInfoRead = true
-        if (!adbClient.connect()) {
+        // 20 s authorization window: enough for the operator to tap "Allow" when the auto
+        // read fires on a freshly connected tablet, short enough that a silent cable-scan
+        // never blocks the app for a full minute.
+        if (!adbClient.connect(authWaitSeconds = 20)) {
             // Keep the previously read info on screen (persistence policy); console explains.
             appendLog("ADB Read Info failed: could not connect. Enable USB Debugging and accept the prompt on the device.")
             _uiState.update { it.copy(adbConnected = false) }
@@ -4255,12 +4269,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Runs a multi-step ADB script (e.g. Remove Knox) quietly: the commands are never echoed to the
      *  console or the shell panel -- the person only sees a loading bar with a percentage. */
-    fun runAdbScript(title: String, script: String) = runAdbScriptImpl(title, script, waitForDeviceSeconds = 0)
+    fun runAdbScript(title: String, script: String, expectedModel: String? = null) =
+        runAdbScriptImpl(title, script, waitForDeviceSeconds = 0, expectedModel)
 
-    /** v4.2: same as [runAdbScript] but keeps retrying the ADB handshake for up to 30 seconds.
-     *  Used by the Remove-Knox QR sheet: the person presses "Enable ADB" right after enabling
-     *  USB debugging on the tablet, and the device may still be re-enumerating as an ADB one. */
-    fun runAdbScriptWait(title: String, script: String) = runAdbScriptImpl(title, script, waitForDeviceSeconds = 30)
+    /** v4.3: same as [runAdbScript] but keeps retrying the ADB handshake for up to 60 seconds
+     *  AND, once a device answers, holds the authorization window open for up to 60 more so
+     *  the operator has time to tap "Allow USB debugging" on the tablet (samfw-style).
+     *  Used by every Remove Knox path: the QR sheet's "Enable ADB" and the plain confirms. */
+    fun runAdbScriptWait(title: String, script: String, expectedModel: String? = null) =
+        runAdbScriptImpl(title, script, waitForDeviceSeconds = 60, expectedModel)
 
     /** Packages this tool must NEVER disable: Samsung's "Device Services" (the Knox Guard
      *  client, com.samsung.android.kgclient) is the documented trigger of the anti-tamper lock
@@ -4291,34 +4308,58 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         return pkgs
     }
 
-    private fun runAdbScriptImpl(title: String, script: String, waitForDeviceSeconds: Int) {
+    private fun runAdbScriptImpl(title: String, script: String, waitForDeviceSeconds: Int, expectedModel: String? = null) {
         val steps = script.split(';').map { it.trim() }.filter { it.isNotEmpty() }
         if (steps.isEmpty()) return
         runTask(title) {
             appendLog("$title started. Please wait...")
-            var connected = adbClient.connect()
+            // v4.3: patient, visible connect. The retry loop is quiet about its per-attempt
+            // "no device" lines (quietDiscovery) but every real message -- ADB connected,
+            // "tap Allow" guidance, the nudge while the prompt is up -- goes to the console.
+            val wasQuietDiscovery = adbClient.quietDiscovery
+            adbClient.quietDiscovery = waitForDeviceSeconds > 0
+            if (waitForDeviceSeconds > 0) {
+                appendLog(
+                    "في انتظار التعرف على الجهاز عبر USB debugging — فعّل USB debugging على التابلت ووافق على رسالة Allow USB debugging لو ظهرت على شاشته " +
+                        "(الانتظار لحد $waitForDeviceSeconds ثانية) | Waiting for the device: enable USB debugging and tap Allow when the prompt shows on the tablet..."
+                )
+            }
+            var connected = adbClient.connect(authWaitSeconds = if (waitForDeviceSeconds > 0) 60 else 20)
             if (!connected && waitForDeviceSeconds > 0) {
-                appendLog("في انتظار اتصال الجهاز عبر USB debugging (حتى $waitForDeviceSeconds ثانية)...")
-                // Silence the per-attempt AdbClient logs during the retry window so the console
-                // does not fill with a "No USB-debugging capable device found" line every 2s.
-                val prevQuiet = quietInfoRead
-                quietInfoRead = true
                 val deadline = System.currentTimeMillis() + waitForDeviceSeconds * 1000L
                 try {
                     while (!connected && System.currentTimeMillis() < deadline) {
                         delay(2000)
-                        connected = adbClient.connect()
+                        connected = adbClient.connect(authWaitSeconds = 60)
                     }
                 } finally {
-                    quietInfoRead = prevQuiet
+                    adbClient.quietDiscovery = wasQuietDiscovery
                 }
+            } else {
+                adbClient.quietDiscovery = wasQuietDiscovery
             }
             if (!connected) {
                 _uiState.update { it.copy(adbConnected = false) }
-                appendLog("ERROR: Could not connect over USB debugging. Enable USB Debugging and accept the prompt on the device.")
+                appendLog(
+                    "ERROR: مفيش اتصال ADB. فعّل USB debugging على التابلت ووافق على رسالة Allow USB debugging على شاشته وبعدين حاول تاني " +
+                        "-- Could not connect over USB debugging. Enable USB Debugging and accept the Allow prompt on the device, then try again."
+                )
                 return@runTask
             }
             _uiState.update { it.copy(adbConnected = true) }
+
+            // v4.3 preflight (samfw-style): log WHICH device the script is about to run on,
+            // and warn when it is not the model this script was written for. A warning, not
+            // an abort: model variants (SM-T505 vs SM-T505N...) must not strand the flow.
+            val deviceModel = runCatching {
+                adbClient.shell("getprop ro.product.model", timeoutMs = 10000).trim()
+            }.getOrDefault("")
+            if (deviceModel.isNotEmpty()) {
+                appendLog("Device model: $deviceModel")
+                if (expectedModel != null && !deviceModel.equals(expectedModel, ignoreCase = true)) {
+                    appendLog("WARNING: expected $expectedModel but found $deviceModel — السكربت ده معمول لموديل تاني، راجع قبل ما تكمل.")
+                }
+            }
 
             // v4.2 anti-tamper guard: never disable a package that is currently a device owner
             // or an active device admin -- that is the exact trigger of Samsung's "Tablet
@@ -4435,7 +4476,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         if (!claimed) return
-        viewModelScope.launch(Dispatchers.IO) {
+        currentTaskJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 // Every operation -- including a plain info read -- confirms the server
                 // connection first, in one place, with one message. No per-operation checks.
@@ -4451,8 +4492,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             } catch (t: Throwable) {
                 // Throwable (not Exception): OOM from a picked image or an Error thrown by
                 // the USB stack must end up as a log line, never as an app crash.
-                appendLog("ERROR [$taskTitle]: ${t.message ?: t.javaClass.simpleName}")
+                // v4.3: a cancellation after the console Stop button is NOT a failure -- the
+                // console must say the operation was stopped by the user.
+                if (stopRequested.get() || t is CancellationException) {
+                    appendLog("⛔ [$taskTitle] العملية اتوقفت بواسطة المستخدم -- Operation stopped by the user.")
+                } else {
+                    appendLog("ERROR [$taskTitle]: ${t.message ?: t.javaClass.simpleName}")
+                }
             } finally {
+                stopRequested.set(false)
                 quietInfoRead = false
                 _uiState.update {
                     it.copy(isBusy = false, currentTask = "Ready")
@@ -4462,6 +4510,24 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { scanUsb() }
             }
         }
+    }
+
+    /** v4.3: the console's Stop button. Force-stops whatever task is running: the coroutine
+     *  is cancelled AND every USB transport is closed, which unblocks a bulkTransfer stuck
+     *  in a read/write (cancellation alone cannot interrupt a blocking USB call). The
+     *  interrupted task ends in runTask's catch and logs "stopped by the user". */
+    fun stopCurrentTask() {
+        if (!_uiState.value.isBusy) return
+        stopRequested.set(true)
+        appendLog("⏹ جاري إيقاف العملية بواسطة المستخدم -- Stopping the operation (requested by the user)...")
+        // A task suspended on a mid-task prompt (Change Serial / Change CSC) is waiting on
+        // this deferred -- cancelling it ends the task the same way.
+        runCatching { pendingPromptDeferred?.cancel() }
+        // Closing the transports is what actually breaks a blocking USB read/write.
+        runCatching { adbClient.close() }
+        runCatching { transport.close() }
+        runCatching { mtkTransport.close() }
+        currentTaskJob?.cancel()
     }
 
     override fun onCleared() {

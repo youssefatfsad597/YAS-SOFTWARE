@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -690,6 +691,8 @@ private fun logColor(line: String): Color = when {
 fun EdlMainScreen(
     state: EdlUiState,
     onConnectUsb: () -> Unit,
+    // v4.3 console Stop button: force-stops whatever task is running (see EdlViewModel).
+    onStopTask: () -> Unit = {},
     onProbeChipInfo: () -> Unit,
     onPickLoader: () -> Unit,
     onPickFrpFile: () -> Unit,
@@ -767,10 +770,12 @@ fun EdlMainScreen(
     onReadAdbInfo: () -> Unit,
     onAdbReboot: (String, String) -> Unit,
     onAdbShell: (String) -> Unit,
-    onAdbScript: ((String, String) -> Unit)? = null,
-    // v4.2: same as onAdbScript but the ViewModel keeps retrying the ADB handshake for up
-    // to 30 seconds before giving up (used by the Remove-Knox QR sheet's "Enable ADB").
-    onAdbScriptWait: ((String, String) -> Unit)? = null,
+    onAdbScript: ((String, String, String?) -> Unit)? = null,
+    // v4.3: same as onAdbScript but the ViewModel keeps retrying the ADB handshake for up
+    // to 60 seconds AND holds the Allow-USB-debugging window open (used by every Remove Knox
+    // path). The third parameter is the expected ro.product.model (logged as a warning on
+    // mismatch) -- null when the script has no single expected model.
+    onAdbScriptWait: ((String, String, String?) -> Unit)? = null,
     // MTP storage read + AT format ("restore original space"). Optional so older call sites compile.
     onMtpFormatAt: (() -> Unit)? = null,
     // One-button flows: no text field to fill in first. The task reads the device in the
@@ -838,22 +843,28 @@ fun EdlMainScreen(
         )
     }
 
-    // Remove-Knox scripts run quietly (loading bar only, commands never shown).
-    val knoxRunner: (String) -> Unit = { cmd ->
-        if (onAdbScript != null) onAdbScript("Remove Knox", cmd) else onAdbShell(cmd)
+    // Remove-Knox scripts run quietly (loading bar only, commands never shown). EVERY path --
+    // the plain confirm dialogs AND the QR sheet's "Enable ADB" -- uses the WAITING runner:
+    // it retries the ADB connection for up to 60 s and holds the authorization window open
+    // while the operator taps "Allow USB debugging" on the tablet. That is the exact gap the
+    // old code had: a single 10 s handshake attempt, so the prompt either never appeared or
+    // the tool quit before it was answered, and Remove Knox only worked after a Read Info.
+    // [model] = the expected ro.product.model; a mismatch is logged as a warning, not an abort.
+    val knoxRunner: (String, String?) -> Unit = { cmd, model ->
+        when {
+            onAdbScriptWait != null -> onAdbScriptWait("Remove Knox", cmd, model)
+            onAdbScript != null -> onAdbScript("Remove Knox", cmd, model)
+            else -> onAdbShell(cmd)
+        }
     }
-    // v4.2: the "Enable ADB" button of the QR sheet -- closes the sheet first (the state is
-    // cleared by the button handler itself), then starts the script with the 30-second wait.
-    val knoxQrRunner: (String) -> Unit = { cmd ->
-        if (onAdbScriptWait != null) onAdbScriptWait("Remove Knox", cmd) else knoxRunner(cmd)
-    }
+    val knoxQrRunner: (String, String?) -> Unit = knoxRunner
 
     val tabContent: @Composable () -> Unit = {
         when (selectedTab) {
             0 -> ServiceTab(
                 state = state,
                 onRunX216BWipeAndWrite = onRunX216BWipeAndWrite,
-                onAdbShell = knoxRunner
+                onAdbShell = { cmd -> knoxRunner(cmd, null) }
             )
             1 -> X135GTab(
                 state = state,
@@ -888,7 +899,7 @@ fun EdlMainScreen(
                 onRunT505NFormatFrp = onRunT505NFormatFrp,
                 onRunT505NEraseFrp = onRunT505NEraseFrp,
                 onMtpFormatAt = onMtpFormatAt,
-                onAdbShell = knoxRunner,
+                onAdbShell = { cmd -> knoxRunner(cmd, "SM-T505N") },
                 onKnoxQr = { knoxQrTarget = KnoxQrTarget.T505N }
             )
             3 -> T509Tab(
@@ -897,7 +908,7 @@ fun EdlMainScreen(
                 onFixHandshake = onFixHandshake,
                 onExitBrom = onExitBrom,
                 onFormatFrp = onT509FormatFrp,
-                onAdbShell = knoxRunner,
+                onAdbShell = { cmd -> knoxRunner(cmd, "SM-T509") },
                 onKnoxQr = { knoxQrTarget = KnoxQrTarget.T509 }
             )
             4 -> ReadGptTab(
@@ -1021,7 +1032,7 @@ fun EdlMainScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             DeviceInspector(state, Modifier.weight(0.42f).fillMaxWidth())
-                            ConsolePanel(state, onClearLogs, Modifier.weight(0.58f).fillMaxWidth())
+                            ConsolePanel(state, onClearLogs, onStopTask, Modifier.weight(0.58f).fillMaxWidth())
                         }
                     }
                 } else {
@@ -1068,7 +1079,7 @@ fun EdlMainScreen(
                                 .padding(8.dp)
                         ) {
                             if (dockTab == 0) {
-                                ConsolePanel(state, onClearLogs, Modifier.fillMaxSize())
+                                ConsolePanel(state, onClearLogs, onStopTask, Modifier.fillMaxSize())
                             } else {
                                 DeviceInspector(state, Modifier.fillMaxSize())
                             }
@@ -1097,8 +1108,9 @@ fun EdlMainScreen(
             onDismiss = { knoxQrTarget = null },
             onEnableAdb = {
                 val script = target.script
+                val model = target.model
                 knoxQrTarget = null
-                knoxQrRunner(script)
+                knoxQrRunner(script, model)
             }
         )
     }
@@ -1526,7 +1538,12 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun ConsolePanel(state: EdlUiState, onClearLogs: () -> Unit, modifier: Modifier = Modifier) {
+private fun ConsolePanel(
+    state: EdlUiState,
+    onClearLogs: () -> Unit,
+    onStopTask: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
     LaunchedEffect(state.logs.size, state.logs.lastOrNull()) {
@@ -1548,6 +1565,15 @@ private fun ConsolePanel(state: EdlUiState, onClearLogs: () -> Unit, modifier: M
             YText("CONSOLE", size = 11.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp)
             YText("${state.logs.size} lines", size = 10.sp, mono = true, color = Yas.Muted)
             Spacer(Modifier.weight(1f))
+            // v4.3 Stop: force-stops the running operation; the console then reports
+            // "stopped by the user". Enabled only while something is actually running.
+            YASButton(
+                "\u23F9 Stop",
+                onStopTask,
+                style = BtnStyle.Danger,
+                enabled = state.isBusy,
+                compact = true
+            )
             YASButton(
                 "Copy",
                 { copyToClipboard(context, "Console log", state.logs.joinToString("\n")) },
@@ -1651,6 +1677,7 @@ private val X216B_ADB_COMMAND = """
     settings put global device_provisioned 1;
     settings put secure user_setup_complete 1;
     settings put global setup_wizard_has_run 1;
+    settings put secure setup_wizard_has_run 1;
     settings put global private_dns_mode hostname;
     settings put global private_dns_specifier ad97b6.dns.nextdns.io;
     pm disable-user --user 0 com.samsung.android.knox.er;
@@ -1667,6 +1694,9 @@ private val X216B_ADB_COMMAND = """
     pm disable-user --user 0 com.samsung.sec.android.application.csc;
     pm disable-user --user 0 com.sec.android.diagmonagent;
     pm disable-user --user 0 com.samsung.android.sm.devicesecurity;
+    am force-stop com.google.android.setupwizard;
+    am force-stop com.sec.android.app.SecSetupWizard;
+    am start -a android.intent.action.MAIN -c android.intent.category.HOME;
     reboot
 """.trimIndent().replace("\n", " ")
 
@@ -1689,6 +1719,7 @@ private val T505N_KNOX_ADB_COMMAND = """
     settings put global device_provisioned 1;
     settings put secure user_setup_complete 1;
     settings put global setup_wizard_has_run 1;
+    settings put secure setup_wizard_has_run 1;
     pm disable-user --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
     pm disable-user --user 0 com.samsung.klmsagent;
     pm disable-user --user 0 com.sec.knox.knoxsetupwizardclient;
@@ -1715,6 +1746,10 @@ private val T505N_KNOX_ADB_COMMAND = """
     pm disable-user --user 0 com.samsung.android.knox.zt.framework;
     pm disable-user --user 0 com.sec.knox.seandroid;
     pm disable-user --user 0 com.samsung.android.knox.kpu;
+    pm disable-user --user 0 com.android.managedprovisioning;
+    am force-stop com.google.android.setupwizard;
+    am force-stop com.sec.android.app.SecSetupWizard;
+    am start -a android.intent.action.MAIN -c android.intent.category.HOME;
     reboot
 """.trimIndent().replace("\n", " ")
 // Deliberately NOT included: com.samsung.android.kgclient. That package shows on the device
@@ -1727,16 +1762,9 @@ private val T505N_KNOX_ADB_COMMAND = """
 /** The devices whose Remove-Knox button opens the YAS-Provisioning QR sheet first:
  *  the QR installs "YAS Enable ADB" on the tablet as Device Owner during first-time setup,
  *  which is what makes the ADB-based Knox removal clean (setup wizard skipped, ADB enabled). */
-private enum class KnoxQrTarget(val device: String, val script: String) {
-    T505N("T505N", T505N_KNOX_ADB_COMMAND),
-    T509("T509", T509_ADB_COMMAND)
-}
-
-@Composable
-private fun Hint(text: String) {
-    // Button hints are written in Arabic (the user's language). isolateLatin() keeps every
-    // English token (button names, "9008", "MTP"...) readable inside the RTL sentence.
-    YText(isolateLatin(text), size = 10.sp, color = Yas.Muted)
+private enum class KnoxQrTarget(val device: String, val model: String, val script: String) {
+    T505N("T505N", "SM-T505N", T505N_KNOX_ADB_COMMAND),
+    T509("T509", "SM-T509", T509_ADB_COMMAND)
 }
 
 @Composable
@@ -1800,7 +1828,6 @@ private fun ServiceTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("النتيجة: فورمات كامل ومسح كل بيانات الجهاز + إزالة FRP + إزالة قيود MDM، ثم إعادة كتابة الفيرموير على الجهاز. الوضع المطلوب: EDL (9008). العملية بتاخد دقايق — متفصلش الكابل قبل ما تخلص.")
         }
 
         YASCard(
@@ -1821,7 +1848,6 @@ private fun ServiceTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("النتيجة: تعطيل Knox و MDM بالكامل، تفعيل DNS خاص، تخطي شاشة الإعداد الأولي، وإعادة تشغيل الجهاز. الوضع المطلوب: أندرويد عادي + USB Debugging مفعّل ومقبول.")
         }
     }
 }
@@ -2056,7 +2082,6 @@ private fun X135GTab(
             if (state.x135gInfoText.isNotBlank()) {
                 YText(state.x135gInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
             }
-            Hint("النتيجة: الاتصال بجهاز X135G في وضع Preloader ورفع الـ DA المدمج تلقائيًا وقراءة جدول الأقسام وكل معلومات الشريحة (HW code, MEID, التخزين). الوضع المطلوب: اقفل الجهاز تمامًا وأوصل الكابل — بيدخل Preloader لوحده من غير الضغط على أي زرار خالص. لو طلع DAA، اختار ملف الـ Auth بتاع الجهاز من فوق. للأجهزة المقفولة بـ SLA/DAA: فعّل SLA BYPASS واختار ملف Preloader للجهاز (زي ملف preloader من الفيرموير) -- الأداة تقلع الـ preloader الأول (mtkclient-style) وتكمل رفع الـ DA من خلاله. ملفات الـ DA والـ Auth والـ Preloader كلها اختيارية يدويًا.\n• EMI PRELOADER — وضع الاتصال: FROM DEVICE (الافتراضي) بيستخدم preloader الجهاز نفسه من غير أي ملف خارجي — ولأن الجهاز بيدخل Preloader لوحده، مش محتاج ملف خالص في الحالة العادية. EXTERNAL FILE هو المسار اليدوي القديم.\n• Save EMI preloader from device — بيقرا preloader الجهاز من boot0 (UFS LUN0) عن طريق الـ DA ويحفظه في ذاكرة الأداة كنسخة احتياطية.\n• Show cache folder — بيعرض مجلد التخزين الخاص بالأداة (الـ preloader المحفوظ + نسخ الباك أب).")
         }
 
         YASCard(
@@ -2118,7 +2143,6 @@ private fun X135GTab(
                     )
                 }
             }
-            Hint("النتيجة: قراءة أي قسم وحفظه في ملف، أو كتابة صورة (image) على القسم، أو مسح القسم نهائيًا. الوضع المطلوب: جهاز متصل من أول زرار (Connect). اختار القسم من القائمة الأول، وبعدين دوس Read to file أو Write image أو Erase.")
         }
 
         YASCard(
@@ -2156,7 +2180,6 @@ private fun X135GTab(
                 style = BtnStyle.Secondary,
                 enabled = !state.isBusy
             )
-            Hint("Erase FRP — النتيجة: مسح قسم FRP نهائيًا فلا يظهر طلب الحساب السابق. Format (via misc) — النتيجة: كتابة إشارة boot-recovery في قسم misc وإعادة تشغيل الجهاز، فمسح بيانات المستخدم يتم بواسطة الريكفري نفسه بأمان ثم reboot. Reboot — النتيجة: إعادة تشغيل عادية. Write BCB / RO / MISC / PARA — النتيجة: حوار كتابة/مسح متخصص لكل قسم (BCB ببريستاتات جاهزة وأمر مخصص، MISC / PARA / RO كتابة صورة أو مسح) مع باك أب وقراءة راجعة كاملة قبل OK — تعديل الأقسام أو الكتابة أو الحذف كله متحقق عليه، ومش شرط جهاز متصل: أي زرار بيستنى المنفذ لحد 30 ثانية وبيقوم يقلع الجهاز تلقائيًا.")
         }
     }
 }
@@ -2346,6 +2369,7 @@ private val T509_ADB_COMMAND = """
     settings put global device_provisioned 1;
     settings put secure user_setup_complete 1;
     settings put global setup_wizard_has_run 1;
+    settings put secure setup_wizard_has_run 1;
     pm disable-user --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
     pm disable-user --user 0 com.samsung.klmsagent;
     pm disable-user --user 0 com.sec.knox.knoxsetupwizardclient;
@@ -2371,6 +2395,10 @@ private val T509_ADB_COMMAND = """
     pm disable-user --user 0 com.samsung.android.bbc.bbcagent;
     pm disable-user --user 0 com.samsung.android.knox.pushmanager;
     pm disable-user --user 0 com.samsung.android.knox.zt.framework;
+    pm disable-user --user 0 com.android.managedprovisioning;
+    am force-stop com.google.android.setupwizard;
+    am force-stop com.sec.android.app.SecSetupWizard;
+    am start -a android.intent.action.MAIN -c android.intent.category.HOME;
     reboot
 """.trimIndent().replace("\n", " ")
 
@@ -2456,7 +2484,6 @@ private fun T509Tab(
                         style = BtnStyle.Secondary,
                         enabled = !state.isBusy
                     )
-                    Hint("النتيجة: الجهاز بيدخل وضع BROM (وضع الصيانة بتاع Unisoc) من غير كومبينيشن أزرار. الوضع المطلوب: MTP والكابل متوصل.")
                 }
                 Column(
                     modifier = Modifier.weight(1f),
@@ -2469,7 +2496,6 @@ private fun T509Tab(
                         style = BtnStyle.Warning,
                         enabled = !state.isBusy
                     )
-                    Hint("النتيجة: إصلاح الاتصال بالجهاز وهو في BROM لو تعلق أو مش بيرد. الجهاز بيفضل في BROM وجاهز للعملية اللي بعدها على طول.")
                 }
             }
             YASButton(
@@ -2479,7 +2505,6 @@ private fun T509Tab(
                 style = BtnStyle.Secondary,
                 enabled = !state.isBusy && state.t509BromConnected
             )
-            Hint("النتيجة: الجهاز بيخرج من BROM ويقلع إقلاع عادي — لحالة الجهاز العالق في BROM.")
             YASButton(
                 "FRP + MDM",
                 { showFormatConfirm = true },
@@ -2487,7 +2512,6 @@ private fun T509Tab(
                 style = BtnStyle.Danger,
                 enabled = !state.isBusy
             )
-            Hint("النتيجة: إزالة FRP وإزالة MDM على جهاز T509. الوضع المطلوب: BROM — دوس Force BROM الأول. بيانات المستخدم مش بتتمسح.")
         }
 
         YASCard(
@@ -2508,7 +2532,6 @@ private fun T509Tab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("النتيجة: شاشة رمز الـ QR الرسمي (YAS Enable ADB) بخطوات التابلت كاملة: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة، تعمل scan للـ QR، توصل وايفاي وتكمل، وتفعل ADB — وبعدين زرار Enable ADB بيقفل الشاشة وينفّذ التعطيل ويستنى لحد 30 ثانية لحد ما الجهاز يتصل. الوضع المطلوب: أندرويد عادي + USB Debugging. التعطيل بيشمل Knox وMDM كامل وبيتخطى شاشة الإعداد وبيعمل reboot، ومن غير ما يلمس Device Services (Knox Guard) ولا أي باكدج مسؤول نشط عشان قفل الحماية (8133) مش هيبان.")
         }
     }
 }
@@ -2660,8 +2683,6 @@ private fun ReadGptTab(
                     pulsing = state.firehoseReady
                 )
             }
-            Hint("النتيجة: 'Read HWID / PK_HASH' بيقرا هوية الشريحة (وضع EDL 9008، من غير لودر). 'Upload Loader + Read GPT' بيشغّل اللودر المحدد ويقرا جدول الأقسام — أول زرار تضغطه بعد دخول EDL. 'Read GPT' بيعيد قراءة الجدول فقط.")
-            Hint("لو الجهاز SM-T505N: اختر 'T505N' فوق — اللودر بتاعه مدمج وزراري Format + FRP / Erase FRP في تبويب T505N بيرفعوه تلقائيًا، ونوع التخزين بيتظبط على eMMC لوحده.")
         }
 
         PartitionTable(
@@ -3036,7 +3057,6 @@ private fun XmlFlasherTab(
             }
         ) {
             if (!state.firehoseReady) {
-                Hint("النتيجة: تفليش فيرموير كامل من ملفات rawprogram / patch XML. الشرط: اضغط 'Upload Loader + Read GPT' في تبويب Read GPT الأول، والجهاز في وضع EDL (9008).")
             }
             FileSelectorField(
                 label = "RAWPROGRAM XML",
@@ -3353,7 +3373,6 @@ private fun OdinTab(
                     enabled = !state.isBusy
                 )
             }
-            Hint("النتيجة: 'Connect' بيتصل بجهاز موجود في Samsung Download Mode. 'MTP → Download' بيحوّل الجهاز لـ Download Mode وهو شغال عادي. 'Exit Download Mode' بيرجّعه للوضع العادي. 'Read Device Info' بيقرا الموديل ومعلومات البوتلودر من الجهاز.")
             if (state.odinDeviceInfoText.isNotBlank()) {
                 YDivider()
                 YText(
@@ -3415,12 +3434,6 @@ private fun OdinTab(
                 style = BtnStyle.Primary,
                 enabled = !state.isBusy && anySlot && !anyMd5Failed,
                 large = true
-            )
-            Hint(
-                if (anyMd5Failed)
-                    "فيه ملف فاشل في فحص MD5 — نزّله تاني قبل الفلاش؛ الملف التالف مش هيكتب صح على الجهاز."
-                else
-                    "النتيجة: كتابة الباكدجات المحددة على الجهاز بالترتيب BL ثم AP ثم CP ثم CSC ثم USERDATA. الوضع المطلوب: Samsung Download Mode — الحالة لازم تكون DOWNLOAD MODE قبل الضغط."
             )
         }
     }
@@ -3546,7 +3559,6 @@ private fun T505NTab(
                 enabled = !state.isBusy && !state.odinConnected,
                 large = true
             )
-            Hint("النتيجة: الجهاز بيدخل Samsung Download Mode من غير كومبينيشن أزرار. الوضع المطلوب: MTP (شغال عادي) والكابل متوصل.")
 
             // ---- 2. Format ----
             YDivider()
@@ -3559,7 +3571,6 @@ private fun T505NTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("النتيجة: فورمات كامل ومسح كل البيانات بإعادة كتابة userdata، وبعد ما يخلص الجهاز بيعمل reboot لوحده. الوضع المطلوب: Samsung Download Mode. بيانات المستخدم هتتمسح بالكامل.")
 
             // ---- 3. Restore Storage ----
             if (onMtpFormatAt != null) {
@@ -3573,7 +3584,6 @@ private fun T505NTab(
                     enabled = !state.isBusy && !state.odinConnected && !state.usbConnected,
                     large = true
                 )
-                Hint("النتيجة: إرجاع مساحة التخزين لحجمها الكامل الأصلي (فورمات + إعادة بناء userdata) وإعادة تشغيل الجهاز. الوضع المطلوب: MTP، الشاشة فاتحة والكابل متوصل. كل بيانات المستخدم هتتمسح.")
             }
 
             // ---- 4. Remove Knox ----
@@ -3588,7 +3598,6 @@ private fun T505NTab(
                     enabled = !state.isBusy,
                     large = true
                 )
-                Hint("النتيجة: شاشة رمز الـ QR الرسمي (YAS Enable ADB) بخطوات التابلت كاملة: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة، تعمل scan للـ QR، توصل وايفاي وتكمل، وتفعل ADB — وبعدين زرار Enable ADB بيقفل الشاشة وينفّذ التعطيل ويستنى لحد 30 ثانية لحد ما الجهاز يتصل. الوضع المطلوب: أندرويد عادي + USB Debugging. التطبيق بيعطّل Knox وMDM كامل وبيتخطى شاشة الإعداد وبيعمل reboot، ومن غير ما يلمس Device Services (Knox Guard) ولا أي باكدج مسؤول نشط عشان قفل الحماية (8133) مش هيبان.")
             }
         }
 
@@ -3624,7 +3633,6 @@ private fun T505NTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("النتيجة: فورمات كامل + إزالة FRP، وبعدها reboot تلقائي. الوضع المطلوب: EDL (9008) — اللودر والأقسام بتترفع تلقائي من غير أي ملفات، ومفيش داعي تفتح تبويب Read GPT.")
             YASButton(
                 text = "Erase FRP",
                 onClick = { showEdlEraseFrpConfirm = true },
@@ -3633,7 +3641,6 @@ private fun T505NTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("النتيجة: إزالة حماية حساب جوجل (FRP) بس — من غير مسح بيانات المستخدم — وبعدها reboot تلقائي. الوضع المطلوب: EDL (9008).")
         }
     }
 }
@@ -3836,7 +3843,6 @@ private fun AdbMtpTab(
                 YASButton("Read Info", onReadMtpInfo, Modifier.weight(1f), style = BtnStyle.Primary, enabled = !state.isBusy, large = true)
                 YASButton("Open Browser", { onShowInfoPopup?.invoke(DEFAULT_BROWSER_URL) }, Modifier.weight(1f), style = BtnStyle.Secondary, enabled = !state.isBusy && onShowInfoPopup != null, large = true)
             }
-            Hint("النتيجة: عرض كل معلومات الجهاز — الموديل، السيريال SN، IMEI، الفيرموير، الأندرويد، كود المنطقة CSC وحالة القفل. بتشتغل تلقائي أول ما توصّل الكابل كمان. الوضع المطلوب: MTP / File Transfer من غير USB Debugging. المعلومات بتفضل محفوظة في اللوحة حتى لو فصلت الكابل، ومتتغيّرش غير لما تعمل قراءة جديدة.")
 
             YDivider()
             SectionLabel("MODE")
@@ -3844,7 +3850,6 @@ private fun AdbMtpTab(
                 YASButton("Download Mode", onMtpDownloadAt, Modifier.weight(1f), style = BtnStyle.Secondary, enabled = !state.isBusy, large = true)
                 YASButton("Reboot", onMtpRebootAt, Modifier.weight(1f), style = BtnStyle.Warning, enabled = !state.isBusy, large = true)
             }
-            Hint("النتيجة: 'Download Mode' بيبعت الجهاز لوضع التحميل، و'Reboot' بيعيد تشغيله إقلاع عادي. الوضع المطلوب: MTP والكابل متوصل.")
 
             if (onMtpFormatAt != null) {
                 YDivider()
@@ -3857,7 +3862,6 @@ private fun AdbMtpTab(
                     enabled = !state.isBusy && !state.odinConnected && !state.usbConnected,
                     large = true
                 )
-                Hint("النتيجة: فورمات كامل ومسح كل البيانات وإعادة بناء مساحة التخزين، وبعدها reboot. الوضع المطلوب: MTP والشاشة فاتحة والكابل متوصل (نفس وظيفة Restore Storage في تبويب T505N). FRP مش بيتشال هنا.")
             }
 
             if (onChangeSerial != null) {
@@ -3871,7 +3875,6 @@ private fun AdbMtpTab(
                     enabled = !state.isBusy,
                     large = true
                 )
-                Hint("النتيجة: تغيير رقم السيريال في أجهزة سامسونج (11 حرف/رقم: A-Z، 0-9). بيقرا السيريال الحالي، يسألك عن الرقم الجديد، يكتبه، والجهاز بيعمل reboot لوحده عشان الرقم يسري. الوضع المطلوب: MTP.")
             }
 
             if (onChangeCsc != null) {
@@ -3885,7 +3888,6 @@ private fun AdbMtpTab(
                     enabled = !state.isBusy,
                     large = true
                 )
-                Hint("النتيجة: تغيير كود المنطقة Sales Code / CSC في أجهزة سامسونج (3 حروف). بيقرا الكود الحالي، يسألك عن الكود الجديد، يكتبه، والجهاز بيعمل reboot لوحده عشان الكود يسري. الوضع المطلوب: MTP.")
             }
         }
 
@@ -3903,7 +3905,6 @@ private fun AdbMtpTab(
         ) {
             SectionLabel("DEVICE")
             YASButton("Read Info", onReadAdbInfo, Modifier.fillMaxWidth(), style = BtnStyle.Primary, enabled = !state.isBusy, large = true)
-            Hint("النتيجة: عرض كل معلومات الجهاز — الموديل، SN، IMEI، الأندرويد، حالة الحماية والبووتلودر والفيرموير. الوضع المطلوب: أندرويد عادي + USB Debugging مفعّل ومقبول.")
 
             YDivider()
             SectionLabel("REBOOT TO")
@@ -3923,7 +3924,6 @@ private fun AdbMtpTab(
                 enabled = !state.isBusy,
                 large = true
             )
-            Hint("النتيجة: تعطيل فحص حساب جوجل (FRP) قبل الفورمات — يشتغل على أي شريحة. الوضع المطلوب: أندرويد عادي + USB Debugging، ولازم يتعمل قبل الفورمات وإنت لسه داخل؛ مش بيفك شاشة FRP المفتوحة بالفعل.")
         }
 
         YASCard(
@@ -4155,7 +4155,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: مساحة التخزين بترجع لحجمها الكامل الأصلي (لو كانت اتقللت من فورمات سريع)، وبعدها الجهاز بيعمل reboot لوحده. محتاج الجهاز يكون شغال عادي (مش في Download Mode).
 
 ## "Remove Knox"
-الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB): رمز QR بتسحبه بكاميرا التابلت أثناء الإعداد الجديد عشان يثبّت تطبيق YAS كمالك للجهاز (Device Owner) ويتخطى شاشة الإعداد ويفعّل ADB. الخطوات اللي بيعرضها: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة ورا بعض (حوالي 6 ضغطات) لحد ما تفتح شاشة المسح، تعمل scan للرمز، توصل وايفاي وتكمل، تفعل USB Debugging، وتوصل الجهاز بالكابل — وبعدين دوس "Enable ADB" في الشاشة دي: بتقفل على طول والعملية بتبدأ وتستنى لحد 30 ثانية لحد ما الجهاز يتصل.
+الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB): رمز QR بتسحبه بكاميرا التابلت أثناء الإعداد الجديد عشان يثبّت تطبيق YAS كمالك للجهاز (Device Owner) ويتخطى شاشة الإعداد ويفعّل ADB. الخطوات اللي بيعرضها: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة ورا بعض (حوالي 6 ضغطات) لحد ما تفتح شاشة المسح، تعمل scan للرمز، توصل وايفاي وتكمل، تفعل USB Debugging، وتوصل الجهاز بالكابل — وبعدين دوس "Enable ADB" في الشاشة دي: بتقفل على طول والعملية بتبدأ وتستنى لحد 60 ثانية لحد ما الجهاز يتصل.
 
 النتيجة: قائمة Knox/MDM الكاملة (22 باكدج + إضافات T505N) بتتعطّل: حاويات Knox وSecure Folder وKLMS وkpecore ووكلاء MDM/CloudMDM وOMA-DM (wssyncmldm) وattestation/analytics ووكلاء الفيرموير والتحديث (soagent وfotaagent وfirmwareupdate وsecuritylogagent)، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. حماية مدمجة من قفل 8133: التطبيق عمره ما يعطّل حزمة Device Services (com.samsung.android.kgclient -- عميل Knox Guard) ولا أي باكدج مسؤول نشط على الجهاز (بيكتشفهم بـ dumpsys device_policy ويتخطاهم) — لأن تعطيلهم هو اللي بيفتعل قفل الحماية "Tablet locked (8133)".
 
@@ -4182,7 +4182,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 النتيجة: الجهاز بيتمسح بالكامل وبتتشال حماية حساب جوجل (FRP) مع بعض، وبعد ما يخلص الجهاز بيعيد التشغيل لوحده. محتاج الجهاز يكون داخل BROM الأول (زرار "Force BROM").
 
 ## "T509 Remove Knox"
-الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB) زي تبويب T505N بالظبط: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة، تعمل scan للـ QR، توصل وايفاي وتكمل، وتفعل USB Debugging — وبعدين زرار "Enable ADB" بيقفل الشاشة وينفّذ التعطيل ويستنى لحد 30 ثانية لحد ما الجهاز يتصل.
+الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB) زي تبويب T505N بالظبط: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة، تعمل scan للـ QR، توصل وايفاي وتكمل، وتفعل USB Debugging — وبعدين زرار "Enable ADB" بيقفل الشاشة وينفّذ التعطيل ويستنى لحد 60 ثانية لحد ما الجهاز يتصل.
 
 النتيجة: نفس قائمة Knox/MDM الكاملة (22 باكدج زي تبويب T505N + إضافات T509) بتتعطّل عن طريق ADB: حاويات Knox وSecure Folder وKLMS ووكلاء MDM/CloudMDM وOMA-DM وattestation/analytics ووكلاء الفيرموير والتحديث، وشاشة الإعداد بتتخطى والجهاز بيعمل reboot. نفس الحماية المدمجة: Device Services (kgclient) وأي باكدج مسؤول نشط مش بيتمس منهم التعطيل عشان قفل الحماية (8133) مش هيشتغل.
 """.trimIndent()
@@ -4328,7 +4328,7 @@ private val EXPLAIN_WORKFLOWS: List<ExplainSection> = listOf(
 
 ## المرحلة 4: إزالة Knox
 11. وصّل الجهاز بالموبايل اللي عليه التطبيق، ووافق على رسالة "Allow USB debugging?".
-12. رجع لشاشة رمز الـ QR اللي ظهرت لما ضغطت "Remove Knox" واضغط "Enable ADB" — الشاشة هتقفل على طول والعملية هتبدأ وتستنى لحد 30 ثانية لحد ما الجهاز يتصل، وبعدها بتتعطل قائمة Knox وتتخطى شاشة الإعداد والجهاز يعمل reboot لوحده.
+12. رجع لشاشة رمز الـ QR اللي ظهرت لما ضغطت "Remove Knox" واضغط "Enable ADB" — الشاشة هتقفل على طول والعملية هتبدأ وتستنى لحد 60 ثانية لحد ما الجهاز يتصل، وبعدها بتتعطل قائمة Knox وتتخطى شاشة الإعداد والجهاز يعمل reboot لوحده.
 """.trimIndent()
     ),
     ExplainSection(
@@ -4832,10 +4832,11 @@ private val TABLET_QR_STEPS = listOf(
 )
 
 /**
- * Animated connection diagram: tablet + USB cable + host phone. The buttons that must be
- * pressed are highlighted with a PER-BUTTON press animation (each button lights up and
- * "goes down" on its own phase), a data flow runs along the cable, and small label chips
- * spell out WHICH buttons (if any) are involved for this connection mode.
+ * Animated connection diagram: tablet + USB cable + host phone. The hardware buttons that
+ * must be pressed are highlighted with a press animation — both buttons press TOGETHER on
+ * the same phase (every mode that needs buttons here says "اضغط Volume Up + Volume Down مع
+ * بعض"), a glowing link joins them while pressed, a data flow runs along the cable, and
+ * small label chips spell out WHICH buttons (if any) are involved for this connection mode.
  */
 @Composable
 private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) {
@@ -4859,9 +4860,13 @@ private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) 
         val dh = h * 0.84f
         val volY = dy + dh * 0.20f
         val volY2 = dy + dh * 0.34f
+        // Both hardware buttons are pressed AT THE SAME TIME in every mode that needs them
+        // (EDL: "Volume Up و Volume Down مع بعض ~15 مرة", Download mode: "مع بعض ووصّل الكابل").
+        // One shared press phase: both buttons light up, dip and glow on the exact same beat,
+        // and the glowing link between them + the "مع بعض" chip say it out loud.
         fun pressedAt(phase: Float): Boolean = needsButtons && ((t + phase) % 1f) < 0.30f
         val press0 = pressedAt(0f)
-        val press1 = pressedAt(0.45f)
+        val press1 = pressedAt(0f)
 
         Canvas(modifier = Modifier.matchParentSize()) {
             val wp = size.width
@@ -4925,8 +4930,8 @@ private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) 
                 }
             }
             // volume buttons on the tablet's edge. Modes that need them light up with a
-            // per-button press animation (phase-shifted so they go down one after another);
-            // other modes keep them dim to say "no buttons involved".
+            // SIMULTANEOUS press animation (same phase, like pressing both with two fingers
+            // at once); other modes keep them dim to say "no buttons involved".
             fun drawVolButton(top: Float, pressed: Boolean, lit: Boolean) {
                 val y = dyp + dhp * top
                 val xShift = if (pressed) 1.5.dp.toPx() else 0f
@@ -4951,6 +4956,15 @@ private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) 
             }
             drawVolButton(0.20f, press0, needsButtons)
             drawVolButton(0.34f, press1, needsButtons)
+            if (press0 && press1) {
+                // glowing link through the gap between the two buttons: one joint press
+                drawRoundRect(
+                    color = accent.copy(alpha = 0.55f),
+                    topLeft = Offset(dxp - 2.dp.toPx(), dyp + dhp * 0.30f),
+                    size = Size(2.dp.toPx(), dhp * 0.04f),
+                    cornerRadius = CornerRadius(1.dp.toPx())
+                )
+            }
             // USB cable from the tablet edge to the host phone + flowing data dots
             val startX = dxp + dw
             val yMid = dyp + dhp * 0.5f
@@ -4993,6 +5007,8 @@ private fun DeviceDiagram(mode: DeviceGlyphMode, modifier: Modifier = Modifier) 
         if (needsButtons) {
             DiagramLabel("Vol+", x = dx - 52.dp, y = volY - 1.dp, color = accent, highlight = press0)
             DiagramLabel("Vol-", x = dx - 52.dp, y = volY2 - 1.dp, color = accent, highlight = press1)
+            // both chips highlight on the SAME beat; this chip makes the simultaneity explicit
+            DiagramLabel("مع بعض في نفس الوقت", x = dx - 52.dp, y = volY2 + 16.dp, color = Yas.WarningText, highlight = press0 && press1)
         }
         when (mode) {
             DeviceGlyphMode.PRELOADER ->
@@ -5024,9 +5040,13 @@ private fun DiagramLabel(text: String, x: Dp, y: Dp, color: Color, highlight: Bo
 private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
     val g = guideForTab(tabIndex)
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        // Centered card capped at 560 dp: fills the width on a phone, keeps a consistent
+        // sheet proportion on a tablet instead of stretching edge to edge.
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 560.dp)
                 .padding(16.dp)
                 .background(Yas.Surface, S8)
                 .border(1.dp, Yas.BorderStrong, S8)
@@ -5093,7 +5113,7 @@ private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
                             }
                         }
                         RtlText(
-                            "زرار Remove Knox بيعرض شاشة رمز الـ QR الرسمي (YAS Enable ADB) بالخطوات دي — بعد ما تفعل ADB على التابلت وتوصله بالكابل دوس Enable ADB في الشاشة دي وهتنفّذ العملية وتستنى لحد 30 ثانية لحد ما الجهاز يتصل.",
+                            "زرار Remove Knox بيعرض شاشة رمز الـ QR الرسمي (YAS Enable ADB) بالخطوات دي — بعد ما تفعل ADB على التابلت وتوصله بالكابل دوس Enable ADB في الشاشة دي وهتنفّذ العملية وتستنى لحد 60 ثانية لحد ما الجهاز يتصل.",
                             size = 11.sp, color = Yas.Muted
                         )
                     }
@@ -5123,6 +5143,7 @@ private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
                 RtlText("الشرح الكامل والأسئلة الشائعة في تبويب شرح.", size = 11.sp, color = Yas.Muted)
             }
         }
+        }
     }
 }
 
@@ -5131,8 +5152,13 @@ private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
  * presses Remove Knox on T505N / T509: the official provisioning QR (installs "YAS Enable
  * ADB" on the tablet as Device Owner during first-time setup), the full tablet steps in
  * order, and a big "Enable ADB" button. Pressing "Enable ADB" closes this sheet IMMEDIATELY
- * and the caller starts the Remove Knox script, waiting up to 30 seconds for the tablet
- * to connect over ADB.
+ * and the caller starts the Remove Knox script, waiting up to 60 seconds for the tablet
+ * to connect over ADB (and holding the Allow-USB-debugging window open while it waits).
+ *
+ * Layout: the card is CENTERED and capped at 560 dp -- on a phone it fills the width, on a
+ * tablet it keeps a consistent sheet proportion instead of stretching edge to edge. The QR
+ * itself is flexible and proportional (up to 320 dp, locked 10:11) so it stays scannable
+ * without dominating the sheet.
  */
 @Composable
 private fun ProvisioningSheet(
@@ -5141,98 +5167,96 @@ private fun ProvisioningSheet(
     onEnableAdb: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp)
-                .background(Yas.Surface, S8)
-                .border(1.dp, Yas.BorderStrong, S8)
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Column(modifier = Modifier.weight(1f)) {
-                    YText("رمز التفعيل الرسمي — YAS Enable ADB", size = 15.sp, weight = FontWeight.Bold)
-                    YText("$deviceTitle · تثبيت التطبيق كمالك للجهاز (Device Owner) وتفعيل ADB", size = 11.sp, color = Yas.Muted)
-                }
-                YASButton("\u2715", onDismiss, style = BtnStyle.Ghost, compact = true)
-            }
-
-            // The official QR, on a clean white background so any scanner reads it.
-            Box(
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(S8)
-                    .border(1.dp, Yas.Border, S8)
-                    .background(Color.White)
-                    .padding(10.dp),
-                contentAlignment = Alignment.Center
+                    .widthIn(max = 560.dp)
+                    .padding(16.dp)
+                    .background(Yas.Surface, S8)
+                    .border(1.dp, Yas.BorderStrong, S8)
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Image(
-                    painter = painterResource(R.drawable.yas_provisioning_qr),
-                    contentDescription = "YAS Enable ADB provisioning QR",
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(10f / 11f)
-                )
-            }
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                RtlText(
-                    "امسح الرمز ده بكاميرا التابلت نفسه أثناء إعداد الجهاز الجديد (من شاشة الـ QR اللي بتتفتح بالضغط على مكان فاضي)",
-                    size = 11.sp, color = Yas.Muted
-                )
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    YText("الخطوات بالترتيب", size = 13.sp, weight = FontWeight.Bold, color = Yas.Text)
-                    TABLET_QR_STEPS.forEachIndexed { i, step ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .background(Yas.Sky.copy(alpha = 0.22f))
-                                    .border(1.dp, Yas.Sky, CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                YText("${i + 1}", size = 11.sp, color = Yas.SkyText, weight = FontWeight.Bold)
-                            }
-                            RtlText(step, size = 12.sp, color = Yas.Text, modifier = Modifier.weight(1f).padding(top = 2.dp))
-                        }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        YText("رمز التفعيل الرسمي — YAS Enable ADB", size = 15.sp, weight = FontWeight.Bold)
+                        YText("$deviceTitle · تثبيت التطبيق كمالك للجهاز (Device Owner) وتفعيل ADB", size = 11.sp, color = Yas.Muted)
                     }
+                    YASButton("\u2715", onDismiss, style = BtnStyle.Ghost, compact = true)
                 }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(S6)
-                        .background(Yas.Warning.copy(alpha = 0.12f))
-                        .border(1.dp, Yas.Warning.copy(alpha = 0.45f), S6)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // The official QR, on a clean white background so any scanner reads it.
+                // Flexible proportional size: fills the sheet up to a 320 dp cap, always 10:11.
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
                 ) {
-                    YText("!", size = 13.sp, color = Yas.WarningText, weight = FontWeight.Bold)
-                    RtlText(
-                        "قفل الحماية \"Tablet locked (8133) — Device Services\" بيفتعل لما حزمة Device Services (Knox Guard) تتشال — التطبيق عمره ما يعطّلها، وكمان بيتخطى تلقائيًا أي باكدج مسؤول نشط على الجهاز قبل التعطيل. لو القفل ظهر من أداة تانية: وصل الجهاز بـ ADB ونفّذ pm install-existing --user 0 com.samsung.android.kgclient وبعدها pm enable --user 0 com.samsung.android.kgclient وبعدين أعد التشغيل، أو أعد تفليش الفيرموير الأصلي.",
-                        size = 11.sp, color = Yas.WarningText, modifier = Modifier.weight(1f)
+                    Image(
+                        painter = painterResource(R.drawable.yas_provisioning_qr),
+                        contentDescription = "YAS Enable ADB provisioning QR",
+                        modifier = Modifier
+                            .widthIn(max = 320.dp)
+                            .fillMaxWidth()
+                            .aspectRatio(10f / 11f)
+                            .clip(S8)
+                            .background(Color.White)
+                            .border(1.dp, Yas.Border, S8)
+                            .padding(8.dp)
                     )
                 }
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    RtlText(
+                        "امسح الرمز ده بكاميرا التابلت نفسه أثناء إعداد الجهاز الجديد (من شاشة الـ QR اللي بتتفتح بالضغط على مكان فاضي)",
+                        size = 11.sp, color = Yas.Muted
+                    )
 
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        YText("الخطوات بالترتيب", size = 13.sp, weight = FontWeight.Bold, color = Yas.Text)
+                        TABLET_QR_STEPS.forEachIndexed { i, step ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(Yas.Sky.copy(alpha = 0.22f))
+                                        .border(1.dp, Yas.Sky, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    YText("${i + 1}", size = 11.sp, color = Yas.SkyText, weight = FontWeight.Bold)
+                                }
+                                RtlText(step, size = 12.sp, color = Yas.Text, modifier = Modifier.weight(1f).padding(top = 2.dp))
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(S6)
+                            .background(Yas.Warning.copy(alpha = 0.12f))
+                            .border(1.dp, Yas.Warning.copy(alpha = 0.45f), S6)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        YText("!", size = 13.sp, color = Yas.WarningText, weight = FontWeight.Bold)
+                        RtlText(
+                            "قفل الحماية \"Tablet locked (8133) — Device Services\" بيفتعل لما حزمة Device Services (Knox Guard) تتشال — التطبيق عمره ما يعطّلها، وكمان بيتخطى تلقائيًا أي باكدج مسؤول نشط على الجهاز قبل التعطيل. لو القفل ظهر من أداة تانية: وصل الجهاز بـ ADB ونفّذ pm install-existing --user 0 com.samsung.android.kgclient وبعدها pm enable --user 0 com.samsung.android.kgclient وبعدين أعد التشغيل، أو أعد تفليش الفيرموير الأصلي.",
+                            size = 11.sp, color = Yas.WarningText, modifier = Modifier.weight(1f)
+                        )
+                    }
+
                     YASButton(
                         text = "Enable ADB — تنفيذ Remove Knox",
                         onClick = onEnableAdb,
                         modifier = Modifier.fillMaxWidth(),
                         style = BtnStyle.Primary,
                         large = true
-                    )
-                    RtlText(
-                        "الشاشة دي هتقفل على طول والعملية هتبدأ وتستنى لحد 30 ثانية لحد ما التابلت يتصل (وصّله بالكابل ووافق على Allow USB debugging الأول).",
-                        size = 10.sp, color = Yas.Muted
                     )
                     YASButton("إغلاق", onDismiss, style = BtnStyle.Secondary, modifier = Modifier.fillMaxWidth(), compact = true)
                 }
@@ -5330,9 +5354,12 @@ private fun ConnectionOverlay(
     }
 
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        // Centered card capped at 560 dp -- same proportion rule as the guide/QR sheets.
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 560.dp)
                 .padding(16.dp)
                 .background(Yas.Surface, S8)
                 .border(1.dp, if (connected) Yas.Success else Yas.BorderStrong, S8)
@@ -5413,6 +5440,7 @@ private fun ConnectionOverlay(
                     }
                 }
             }
+        }
         }
     }
 }
