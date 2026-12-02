@@ -99,7 +99,7 @@ class AdbClient(private val context: Context, private val log: (String) -> Unit)
                     val now = System.currentTimeMillis()
                     if (now - lastNudgeAt >= 5000) {
                         lastNudgeAt = now
-                        log("في انتظار موافقتك على التابلت: دوس Allow في رسالة Allow USB debugging على شاشة التابلت -- Waiting for you to tap 'Allow' for USB debugging on the tablet screen...")
+                        log("Waiting for you to tap 'Allow' for USB debugging on the tablet screen...")
                         // Re-send the public key: this re-triggers the prompt if it was
                         // missed, behind another window, or dismissed by accident.
                         val pubKey = (AdbCrypto.publicKeyToAdbFormat(keyPair) + "\u0000").toByteArray()
@@ -123,7 +123,7 @@ class AdbClient(private val context: Context, private val log: (String) -> Unit)
                             val signature = AdbCrypto.sign(keyPair, msg.payload)
                             sendMessage(AdbMessage(AdbProtocolConst.A_AUTH, AdbProtocolConst.AUTH_SIGNATURE, 0, signature))
                         } else {
-                            log("اتفرج على شاشة التابلت ووافق على رسالة Allow USB debugging -- Check the target device's screen and tap 'Allow' for USB debugging.")
+                            log("Check the target device's screen and tap 'Allow' for USB debugging.")
                             val pubKey = (AdbCrypto.publicKeyToAdbFormat(keyPair) + "\u0000").toByteArray()
                             sendMessage(AdbMessage(AdbProtocolConst.A_AUTH, AdbProtocolConst.AUTH_RSAPUBLICKEY, 0, pubKey))
                             pubkeySent = true
@@ -133,7 +133,7 @@ class AdbClient(private val context: Context, private val log: (String) -> Unit)
                     else -> { /* ignore stray packets before the handshake completes */ }
                 }
             }
-            log("ADB authorization timed out: no 'Allow' within $authWaitSeconds seconds. افتح Developer options -> USB debugging على التابلت وحاول تاني.")
+            log("ADB authorization timed out: no 'Allow' within $authWaitSeconds seconds. Open Developer options -> USB debugging on the tablet and try again.")
             return false
         } finally {
             // Success keeps the session open for the shell()/reboot() calls that follow;
