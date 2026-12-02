@@ -997,7 +997,9 @@ fun EdlMainScreen(
                 onSubmitPrompt = onSubmitPrompt,
                 onCancelPrompt = onCancelPrompt,
                 onShowInfoPopup = onShowInfoPopup,
-                onMtpFormatAt = onMtpFormatAt
+                onMtpFormatAt = onMtpFormatAt,
+                onRemoveKnoxDns = { knoxRunner(X216B_ADB_COMMAND, null) },
+                onKnoxQrT505n = { knoxQrTarget = KnoxQrTarget.T505N }
             )
             else -> ExplainTab()
         }
@@ -1752,23 +1754,45 @@ private val X216B_ADB_COMMAND = """
 // "home screen opened, then Knox re-locked a few minutes later" case. The Knox Guard
 // client (com.samsung.android.kgclient, shown on the device as "Device Services") stayed
 // ALIVE after the old script, kept calling the KG server in the background, and re-applied
-// the lock the moment the tablet found Wi-Fi again. So the script now runs in the exact
+// the lock the moment the tablet found Wi-Fi again. So the script runs in the exact
 // order below:
 //   Stage 1 — disable the two KG packages FIRST (kgclient + kgc): nothing may reach the
 //             KG server while the rest of the script runs.
 //   Stage 2 — disable the full MDM/enrollment list (smdms, klmsagent, knoxsetupwizardclient,
 //             android.mdm, attestation, kpecore, networkfilter, proxyhandler, containercore,
 //             containeragent, er, wssyncmldm, soagent, managedprovisioning + the rest).
-//   Stage 3 — setup flags (user_setup_complete / device_provisioned / setup_wizard_has_run).
-//   Stage 4 — force-stop both setup wizards and bring the HOME intent to front BEFORE the
+//   Stage 4 — setup flags (user_setup_complete / device_provisioned / setup_wizard_has_run).
+//   Stage 5 — force-stop both setup wizards and bring the HOME intent to front BEFORE the
 //             reboot, so no last connection attempt happens while the session dies.
-//   Stage 5 — reboot; runAdbScriptImpl prints one clear log line per package, and after the
+//   Stage 6 — reboot; runAdbScriptImpl prints one clear log line per package, and after the
 //             reboot the operator verifies with: pm list packages -d | grep -iE "knox|kg|mdm|smdms".
+// v4.5 (2026-12-02): the operator's NEW checklist merged on top of the same stage order:
+//   Stage 0 — device-info reads FIRST (getprop: ro.product.model / ro.build.version.release /
+//             ro.bootloader / gsm.version.baseband / ro.product.manufacturer); the runner logs
+//             every value in the console.
+//   Stage 3 — the operator's disable + UNINSTALL checklist, after the v4.4 disable stages:
+//             pm uninstall --user 0 removes the package for user 0 entirely (stronger than
+//             disable-user) — smdms, soagent, wssyncmldm, bnk48, autoinstalls.config.samsung,
+//             fmm, kgclient itself, containercore/agent, attestation, keychain, securefolder,
+//             analytics.uploader, vpn.proxyhandler, mdm, simpin, sdhms, dqagent, epdg(+testapp),
+//             sve, securitylogagent, bcservice, modem.settings, se, beaconmanager, bbcagent,
+//             skms.android.agent, easyMover.Agent, ucs.agent.boot, klmsagent, da.daagent,
+//             svcagent. Normalization notes: the checklist arrived with `adb shell` / `adb`
+//             prefixes — runAdbScriptImpl sends every step over its OWN adb connection, so
+//             prefixes are stripped and `adb uninstall --user 0 X` becomes `pm uninstall
+//             --user 0 X`; duplicate (verb, package) pairs and the trailing incomplete
+//             "pm disable-user --user 0" line were dropped. kgclient's disable AND uninstall
+//             are exempt from the device-owner guard on purpose (KG_PKGS in EdlViewModel).
 // Known limit (identical on every tool, samfw included): disabling the client stops the LOCAL
 // enforcement. If the KG state on Samsung's server is still Active/Locked, the registration is
 // NOT erased -- a factory reset re-arms kgclient and it reconnects. The only complete fix for
 // that case is deregistration from the dealer/Samsung side, or PBA if the device supports it.
 private val T505N_KNOX_ADB_COMMAND = """
+    getprop ro.product.model;
+    getprop ro.build.version.release;
+    getprop ro.bootloader;
+    getprop gsm.version.baseband;
+    getprop ro.product.manufacturer;
     pm disable-user --user 0 com.samsung.android.kgclient;
     pm disable-user --user 0 com.samsung.android.kgc;
     pm disable-user --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
@@ -1798,6 +1822,55 @@ private val T505N_KNOX_ADB_COMMAND = """
     pm disable-user --user 0 com.sec.knox.seandroid;
     pm disable-user --user 0 com.samsung.android.knox.kpu;
     pm disable-user --user 0 com.android.managedprovisioning;
+    pm uninstall --user 0 com.sec.android.soagent;
+    pm uninstall --user 0 com.wssyncmldm;
+    pm uninstall --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
+    pm uninstall --user 0 com.knox.vpn.proxyhandler;
+    pm uninstall --user 0 com.samsung.bnk48;
+    pm uninstall --user 0 android.autoinstalls.config.samsung;
+    pm uninstall --user 0 com.samsung.android.fmm;
+    pm uninstall --user 0 com.samsung.android.knox.containercore;
+    pm uninstall --user 0 com.sec.enterprise.knox.attestation;
+    pm uninstall --user 0 com.samsung.android.knox.containeragent;
+    pm uninstall --user 0 com.samsung.knox.keychain;
+    pm uninstall --user 0 com.samsung.knox.securefolder;
+    pm uninstall --user 0 com.samsung.android.knox.analytics.uploader;
+    pm disable-user --user 0 com.sec.enterprise.mdm.services.simpin;
+    pm uninstall --user 0 com.sec.enterprise.mdm.services.simpin;
+    pm uninstall --user 0 com.samsung.android.mdm;
+    pm uninstall --user 0 com.samsung.android.kgclient;
+    pm disable-user --user 0 com.sec.android.sdhms;
+    pm uninstall --user 0 com.sec.android.sdhms;
+    pm disable-user --user 0 com.samsung.android.dqagent;
+    pm uninstall --user 0 com.samsung.android.dqagent;
+    pm disable-user --user 0 com.sec.epdg;
+    pm uninstall --user 0 com.sec.epdg;
+    pm disable-user --user 0 com.sec.epdgtestapp;
+    pm uninstall --user 0 com.sec.epdgtestapp;
+    pm disable-user --user 0 com.sec.sve;
+    pm uninstall --user 0 com.sec.sve;
+    pm uninstall --user 0 com.samsung.android.securitylogagent;
+    pm disable-user --user 0 com.sec.bcservice;
+    pm uninstall --user 0 com.sec.bcservice;
+    pm disable-user --user 0 com.sec.modem.settings;
+    pm uninstall --user 0 com.sec.modem.settings;
+    pm disable-user --user 0 com.android.se;
+    pm uninstall --user 0 com.android.se;
+    pm disable-user --user 0 com.samsung.android.beaconmanager;
+    pm uninstall --user 0 com.samsung.android.beaconmanager;
+    pm disable-user --user 0 com.samsung.android.bbc.bbcagent;
+    pm uninstall --user 0 com.samsung.android.bbc.bbcagent;
+    pm disable-user --user 0 com.skms.android.agent;
+    pm uninstall --user 0 com.skms.android.agent;
+    pm disable-user --user 0 com.sec.android.easyMover.Agent;
+    pm uninstall --user 0 com.sec.android.easyMover.Agent;
+    pm disable-user --user 0 com.samsung.ucs.agent.boot;
+    pm uninstall --user 0 com.samsung.ucs.agent.boot;
+    pm uninstall --user 0 com.samsung.klmsagent;
+    pm disable-user --user 0 com.samsung.android.da.daagent;
+    pm uninstall --user 0 com.samsung.android.da.daagent;
+    pm disable-user --user 0 com.samsung.android.svcagent;
+    pm uninstall --user 0 com.samsung.android.svcagent;
     settings put secure user_setup_complete 1;
     settings put global device_provisioned 1;
     settings put global setup_wizard_has_run 1;
@@ -2421,7 +2494,17 @@ private const val T509_ADB_BUTTON_LABEL = "T509 Remove Knox"
 // MDM/enrollment list, then the setup flags, then force-stop wizards + HOME, then reboot).
 // See the full rationale above the T505N script — the T509 button needed the exact same fix:
 // kgclient staying alive was what re-locked Knox after the home screen came up.
+// v4.5 (2026-12-02): the operator's NEW checklist merged exactly like the T505N script —
+// Stage 0 getprop info reads first, then the KG-first disable stages, then the disable +
+// pm uninstall --user 0 checklist (prefixes stripped, duplicates dropped, incomplete trailing
+// line removed), then setup flags + wizard force-stop + HOME + reboot. Full normalization
+// notes live above T505N_KNOX_ADB_COMMAND.
 private val T509_ADB_COMMAND = """
+    getprop ro.product.model;
+    getprop ro.build.version.release;
+    getprop ro.bootloader;
+    getprop gsm.version.baseband;
+    getprop ro.product.manufacturer;
     pm disable-user --user 0 com.samsung.android.kgclient;
     pm disable-user --user 0 com.samsung.android.kgc;
     pm disable-user --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
@@ -2450,6 +2533,54 @@ private val T509_ADB_COMMAND = """
     pm disable-user --user 0 com.samsung.android.knox.pushmanager;
     pm disable-user --user 0 com.samsung.android.knox.zt.framework;
     pm disable-user --user 0 com.android.managedprovisioning;
+    pm uninstall --user 0 com.sec.android.soagent;
+    pm uninstall --user 0 com.wssyncmldm;
+    pm uninstall --user 0 com.sec.enterprise.knox.cloudmdm.smdms;
+    pm uninstall --user 0 com.knox.vpn.proxyhandler;
+    pm uninstall --user 0 com.samsung.bnk48;
+    pm uninstall --user 0 android.autoinstalls.config.samsung;
+    pm uninstall --user 0 com.samsung.android.fmm;
+    pm uninstall --user 0 com.samsung.android.knox.containercore;
+    pm uninstall --user 0 com.sec.enterprise.knox.attestation;
+    pm uninstall --user 0 com.samsung.android.knox.containeragent;
+    pm uninstall --user 0 com.samsung.knox.keychain;
+    pm uninstall --user 0 com.samsung.knox.securefolder;
+    pm uninstall --user 0 com.samsung.android.knox.analytics.uploader;
+    pm disable-user --user 0 com.sec.enterprise.mdm.services.simpin;
+    pm uninstall --user 0 com.sec.enterprise.mdm.services.simpin;
+    pm uninstall --user 0 com.samsung.android.mdm;
+    pm uninstall --user 0 com.samsung.android.kgclient;
+    pm disable-user --user 0 com.sec.android.sdhms;
+    pm uninstall --user 0 com.sec.android.sdhms;
+    pm disable-user --user 0 com.samsung.android.dqagent;
+    pm uninstall --user 0 com.samsung.android.dqagent;
+    pm disable-user --user 0 com.sec.epdg;
+    pm uninstall --user 0 com.sec.epdg;
+    pm disable-user --user 0 com.sec.epdgtestapp;
+    pm uninstall --user 0 com.sec.epdgtestapp;
+    pm disable-user --user 0 com.sec.sve;
+    pm uninstall --user 0 com.sec.sve;
+    pm uninstall --user 0 com.samsung.android.securitylogagent;
+    pm disable-user --user 0 com.sec.bcservice;
+    pm uninstall --user 0 com.sec.bcservice;
+    pm disable-user --user 0 com.sec.modem.settings;
+    pm uninstall --user 0 com.sec.modem.settings;
+    pm disable-user --user 0 com.android.se;
+    pm uninstall --user 0 com.android.se;
+    pm disable-user --user 0 com.samsung.android.beaconmanager;
+    pm uninstall --user 0 com.samsung.android.beaconmanager;
+    pm uninstall --user 0 com.samsung.android.bbc.bbcagent;
+    pm disable-user --user 0 com.skms.android.agent;
+    pm uninstall --user 0 com.skms.android.agent;
+    pm disable-user --user 0 com.sec.android.easyMover.Agent;
+    pm uninstall --user 0 com.sec.android.easyMover.Agent;
+    pm disable-user --user 0 com.samsung.ucs.agent.boot;
+    pm uninstall --user 0 com.samsung.ucs.agent.boot;
+    pm uninstall --user 0 com.samsung.klmsagent;
+    pm disable-user --user 0 com.samsung.android.da.daagent;
+    pm uninstall --user 0 com.samsung.android.da.daagent;
+    pm disable-user --user 0 com.samsung.android.svcagent;
+    pm uninstall --user 0 com.samsung.android.svcagent;
     settings put secure user_setup_complete 1;
     settings put global device_provisioned 1;
     settings put global setup_wizard_has_run 1;
@@ -2478,7 +2609,7 @@ private fun T509Tab(
     if (showKnoxConfirm) {
         YASConfirmDialog(
             title = "Remove Knox?",
-            message = "Disables Knox, MDM and diagnostic packages over ADB, skips the setup wizard, then reboots. Needs normal Android with USB debugging on.",
+            message = "Reads the device info (model, Android version, bootloader, baseband), then disables AND uninstalls the full Knox / MDM / diagnostic checklist over ADB, skips the setup wizard, then reboots. Needs normal Android with USB debugging on.",
             confirmText = "Remove Knox",
             danger = true,
             risk = "لو الجهاز مربوط بخدمة شركة/تأجير، تعطيل وكلاء Knox ممكن يشغّل قفل الحماية — فكّه يرجع للشركة/سامسونج.",
@@ -3561,7 +3692,7 @@ private fun T505NTab(
     if (showKnoxConfirm) {
         YASConfirmDialog(
             title = "Remove Knox?",
-            message = "Disables every Knox package on the device over ADB (container, Secure Folder, licensing, attestation, enterprise routing, container agent/push/zero-touch, network filter, VPN), skips the setup wizard, then reboots. On some carrier/lease units disabling Knox packages can trip the device's own anti-tamper lock. Needs normal Android with USB debugging on.",
+            message = "Reads the device info (model, Android version, bootloader, baseband), then disables AND uninstalls every Knox / MDM / diagnostic package on the device over ADB (container, Secure Folder, licensing, attestation, enterprise routing, container agent/push/zero-touch, network filter, VPN, OMA-DM/FOTA sync agents), skips the setup wizard, then reboots. On some carrier/lease units disabling Knox packages can trip the device's own anti-tamper lock. Needs normal Android with USB debugging on.",
             confirmText = "Remove Knox",
             danger = true,
             risk = "على أجهزة الشركة/التأجير ممكن قفل \"Device Services was uninstalled without authorisation\" يشتغل — فكّه يرجع للشركة/سامسونج.",
@@ -3821,10 +3952,17 @@ private fun AdbMtpTab(
     onSubmitPrompt: ((String) -> Unit)? = null,
     onCancelPrompt: (() -> Unit)? = null,
     onShowInfoPopup: ((String) -> Unit)? = null,
-    onMtpFormatAt: (() -> Unit)? = null
+    onMtpFormatAt: (() -> Unit)? = null,
+    // v4.5: KNOX shortcuts inside the ADB card. onRemoveKnoxDns runs the X216B script
+    // (private DNS + Knox disable + setup-wizard skip + reboot); onKnoxQrT505n opens the
+    // same YAS-Provisioning QR sheet the T505N tab uses (Device Owner enrollment ->
+    // setup wizard skipped + ADB enabled), then runs the full T505N checklist.
+    onRemoveKnoxDns: (() -> Unit)? = null,
+    onKnoxQrT505n: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var showFormatMtpConfirm by remember { mutableStateOf(false) }
+    var showKnoxDnsConfirm by remember { mutableStateOf(false) }
     var shellCmd by remember { mutableStateOf("") }
     var showSerialConfirm by remember { mutableStateOf(false) }
     var showCscConfirm by remember { mutableStateOf(false) }
@@ -3842,6 +3980,20 @@ private fun AdbMtpTab(
                 onAdbShell(REMOVE_FRP_COMMAND)
             },
             onDismiss = { showRemoveFrpConfirm = false }
+        )
+    }
+    if (showKnoxDnsConfirm) {
+        YASConfirmDialog(
+            title = "Remove Knox (dns)?",
+            message = "Runs the X216B Remove-Knox script over ADB: sets a private DNS (NextDNS), disables the Knox container/feature packages, skips the setup wizard, then reboots. Needs normal Android with USB debugging on.",
+            confirmText = "Remove Knox (dns)",
+            danger = true,
+            risk = "لو الجهاز مربوط بخدمة شركة/تأجير، تعطيل وكلاء Knox ممكن يشغّل قفل الحماية — فكّه يرجع للشركة/سامسونج.",
+            onConfirm = {
+                showKnoxDnsConfirm = false
+                onRemoveKnoxDns?.invoke()
+            },
+            onDismiss = { showKnoxDnsConfirm = false }
         )
     }
     if (showFormatMtpConfirm) {
@@ -3993,6 +4145,33 @@ private fun AdbMtpTab(
                 enabled = !state.isBusy,
                 large = true
             )
+
+            // v4.5: KNOX — same Remove-Knox engine as the device tabs (60 s connect wait,
+            // per-package log lines, anti-tamper guard). (dns) = the X216B script including
+            // the private DNS step; (QR) = the T505N provisioning-QR flow (Device Owner
+            // enrollment -> setup wizard skipped, ADB enabled) then the full checklist.
+            if (onRemoveKnoxDns != null) {
+                YDivider()
+                SectionLabel("KNOX")
+                YASButton(
+                    "Remove Knox (dns)",
+                    { showKnoxDnsConfirm = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    style = BtnStyle.Danger,
+                    enabled = !state.isBusy,
+                    large = true
+                )
+                if (onKnoxQrT505n != null) {
+                    YASButton(
+                        "Remove Knox (QR)",
+                        { onKnoxQrT505n?.invoke() },
+                        modifier = Modifier.fillMaxWidth(),
+                        style = BtnStyle.Danger,
+                        enabled = !state.isBusy,
+                        large = true
+                    )
+                }
+            }
         }
 
         YASCard(
@@ -4226,7 +4405,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 ## "Remove Knox"
 الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB): رمز QR بتسحبه بكاميرا التابلت أثناء الإعداد الجديد عشان يثبّت تطبيق YAS كمالك للجهاز (Device Owner) ويتخطى شاشة الإعداد ويفعّل ADB. الخطوات اللي بيعرضها: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة ورا بعض (حوالي 6 ضغطات) لحد ما تفتح شاشة المسح، تعمل scan للرمز، توصل وايفاي وتكمل، تفعل USB Debugging، وتوصل الجهاز بالكابل — وبعدين دوس "Enable ADB" في الشاشة دي: بتقفل على طول والعملية بتبدأ وتستنى لحد 60 ثانية لحد ما الجهاز يتصل.
 
-النتيجة: قائمة Knox/MDM الكاملة (عميل Knox Guard الأول + كل حزم MDM/enrollment) بتتعطّل بالترتيب المضبوط ده: المرحلة 1 — عميل Knox Guard نفسه (com.samsung.android.kgclient + com.samsung.android.kgc) بيتعطّل الأول قبل أي حاجة، عشان ده العميل اللي كان بيفضل شغال في الخلفية وبيتصل بسيرفر سامسونج ولما الجهاز يلاقي نت بيرجع يجيب القفل تاني بعد ما الواجهة تكون فتحت. المرحلة 2 — باقي حزم MDM/enrollment (smdms وklmsagent وknoxsetupwizardclient وandroid.mdm وattestation وkpecore وnetworkfilter وproxyhandler وcontainercore وcontaineragent وer وwssyncmldm وsoagent وmanagedprovisioning وباقي القائمة). المرحلة 3 — flags الإعداد (user_setup_complete وdevice_provisioned وsetup_wizard_has_run). المرحلة 4 — شاشات الإعداد بتتقفل وبيتفتح HOME قبل الـ reboot عشان ميبقاش محاولة اتصال أخيرة وقت الفصل. المرحلة 5 — reboot، وكل باكدج بيتكتب له سطر واضح في اللوج (تم تعطيله / مش موجودة / تم تخطيه)، وبعد ما الجهاز يرجع تقدر تتحقق بأمر pm list packages -d | grep -iE "knox|kg|mdm|smdms" من تبويب MTP / ADB.
+النتيجة: قائمة Knox/MDM الكاملة (عميل Knox Guard الأول + كل حزم MDM/enrollment) بتتعطّل وتتشال بالترتيب المضبوط ده: المرحلة 0 — قراءة معلومات الجهاز بأوامر getprop (الموديل، إصدار الأندرويد، البووتلودر، البيسباند، الشركة المصنعة) والقيم بتظهر في اللوج. المرحلة 1 — عميل Knox Guard نفسه (com.samsung.android.kgclient + com.samsung.android.kgc) بيتعطّل الأول قبل أي حاجة، عشان ده العميل اللي كان بيفضل شغال في الخلفية وبيتصل بسيرفر سامسونج ولما الجهاز يلاقي نت بيرجع يجيب القفل تاني بعد ما الواجهة تكون فتحت. المرحلة 2 — باقي حزم MDM/enrollment (smdms وklmsagent وknoxsetupwizardclient وandroid.mdm وattestation وkpecore وnetworkfilter وproxyhandler وcontainercore وcontaineragent وer وwssyncmldm وsoagent وmanagedprovisioning وباقي القائمة). المرحلة 3 — القائمة الجديدة (تعطيل + إزالة فعلية): pm uninstall --user 0 بيشيل الباكدج من المستخدم 0 خالص — soagent وwssyncmldm وsmdms وbnk48 وautoinstalls.config.samsung وfmm وkgclient نفسه وcontainercore/agent وattestation وkeychain وsecurefolder وanalytics.uploader وvpn.proxyhandler وmdm وsimpin وsdhms وdqagent وepdg وepdgtestapp وsve وsecuritylogagent وbcservice وmodem.settings وse وbeaconmanager وbbcagent وskms.android.agent وeasyMover.Agent وucs.agent.boot وklmsagent وda.daagent وsvcagent. المرحلة 4 — flags الإعداد (user_setup_complete وdevice_provisioned وsetup_wizard_has_run). المرحلة 5 — شاشات الإعداد بتتقفل وبيتفتح HOME قبل الـ reboot عشان ميبقاش محاولة اتصال أخيرة وقت الفصل. المرحلة 6 — reboot، وكل باكدج بيتكتب له سطر واضح في اللوج (تم تعطيله / مش موجودة / تم تخطيه)، وبعد ما الجهاز يرجع تقدر تتحقق بأمر pm list packages -d | grep -iE "knox|kg|mdm|smdms" من تبويب MTP / ADB.
 
 ملحوظة صريحة عن حدود الحل: تعطيل عميل KG بيمنع الجهاز محليًا من تنفيذ القفل، لكن مش بيمسح تسجيل Knox Guard من سيرفر سامسونج. لو حالة KG على السيرفر لسه Active/Locked، الجهاز هيشتغل عادي، لكن لو حد عمل factory reset عميل KG هيرجع يتفعل ويتصل تاني. الحل الكامل الوحيد للحالة دي هو إزالة التسجيل من جهة التاجر/سامسونج، أو PBA لو متاح لجهازك.
 
@@ -4255,7 +4434,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 ## "T509 Remove Knox"
 الزرار ده بيعرض الأول شاشة رمز التفعيل الرسمي (YAS Enable ADB) زي تبويب T505N بالظبط: بعد الفورمات تدوس على أي حتة فاضية في الشاشة كذا مرة، تعمل scan للـ QR، توصل وايفاي وتكمل، وتفعل USB Debugging — وبعدين زرار "Enable ADB" بيقفل الشاشة وينفّذ التعطيل ويستنى لحد 60 ثانية لحد ما الجهاز يتصل.
 
-النتيجة: نفس قائمة Knox/MDM الكاملة بتتعطّل بنفس ترتيب تبويب T505N بالظبط: المرحلة 1 — عميل Knox Guard (kgclient + kgc) بيتعطّل الأول عشان ميقدرش يتصل بالسيرفر أثناء السكربت ويرجع يجيب القفل بعد ما الواجهة تفتح. المرحلة 2 — باقي حزم MDM/enrollment. المرحلة 3 — flags الإعداد. المرحلة 4 — قفل شاشات الإعداد ورجوع HOME قبل الريبوت. المرحلة 5 — reboot مع لوج واضح لكل باكدج، وبعد الرجوع تحقق بأمر pm list packages -d | grep -iE "knox|kg|mdm|smdms".
+النتيجة: نفس قائمة Knox/MDM الكاملة بتتعطّل وتتشال بنفس ترتيب تبويب T505N بالظبط: المرحلة 0 — قراءة معلومات الجهاز بأوامر getprop والقيم بتظهر في اللوج. المرحلة 1 — عميل Knox Guard (kgclient + kgc) بيتعطّل الأول عشان ميقدرش يتصل بالسيرفر أثناء السكربت ويرجع يجيب القفل بعد ما الواجهة تفتح. المرحلة 2 — باقي حزم MDM/enrollment. المرحلة 3 — القائمة الجديدة: تعطيل + إزالة فعلية (pm uninstall --user 0) لنفس قائمة T505N (منها kgclient نفسه وbnk48 وfmm وsimpin وsdhms وdqagent وepdg وsve وbcservice وmodem.settings وse وbeaconmanager وbbcagent وskms.android.agent وeasyMover.Agent وucs.agent.boot وda.daagent وsvcagent). المرحلة 4 — flags الإعداد. المرحلة 5 — قفل شاشات الإعداد ورجوع HOME قبل الريبوت. المرحلة 6 — reboot مع لوج واضح لكل باكدج، وبعد الرجوع تحقق بأمر pm list packages -d | grep -iE "knox|kg|mdm|smdms".
 
 نفس ملحوظة الحدود: التعطيل محلي، ومش بيمسح تسجيل Knox Guard من سيرفر سامسونج — factory reset ممكن يرجّع العميل يتفعل تاني، والحل الكامل إزالة التسجيل من جهة التاجر/سامسونج أو PBA لو متاح.
 """.trimIndent()
@@ -4343,6 +4522,10 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 • "Download" / "Recovery" / "Reboot": يعيد تشغيل الجهاز للوضع المطلوب.
 • "Remove FRP": بيلغي فحص حساب جوجل عن طريق ADB.
 ! لازم تعمله قبل الفورمات وإنت لسه داخل بـ USB Debugging. مالوش فايدة لو الجهاز واقف على شاشة FRP بالفعل.
+
+## قسم KNOX (جوه خانة ADB)
+• "Remove Knox (dns)": بينفّذ سكربت X216B (نفس زرار "X216B Remove KNOX" في تبويبه): DNS خاص (NextDNS) + تعطيل باكدجات Knox + تخطي شاشة الإعداد + reboot — من غير ما تغيّر التبويب.
+• "Remove Knox (QR)": نفس زرار "Remove Knox" بتاع T505N بالظبط — بيعرض شاشة رمز الـ QR (تثبيت YAS Enable ADB كمالك للجهاز: تسجيل الواجهة وتخطيها) وبعد "Enable ADB" بينفّذ القائمة الكاملة: قراءة معلومات الجهاز (getprop) ثم تعطيل وإزالة (uninstall) كل باكدجات Knox/MDM ثم تخطي الواجهة وreboot.
 
 ## رسالة أندرويد عند التوصيل
 • أول ما توصّل جهاز سامسونج (أو جهاز 9008/Unisoc)، أندرويد بيعرض "فتح YAS SOFTWARE عند توصيل جهاز USB ده؟" — اختار التطبيق عشان يفتح ويقرا الجهاز على طول، وفعّل "Always" لو مش عايز الرسالة تظهر كل مرة.

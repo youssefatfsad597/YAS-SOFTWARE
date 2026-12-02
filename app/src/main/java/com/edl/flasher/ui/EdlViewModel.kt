@@ -4438,6 +4438,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             if (hadError) "باكدج ${i + 1}/${steps.size}: $pkg — مش موجودة على الجهاز أو فشل التعطيل (تم التخطي)."
                             else "باكدج ${i + 1}/${steps.size}: $pkg — تم تعطيله ✓"
                         )
+                    } else if (step.startsWith("getprop") && !hadError) {
+                        // v4.5: device-info reads (Stage 0 of the Remove-Knox scripts) log the
+                        // VALUE, not just a ✓, so the operator sees model / Android version /
+                        // bootloader / baseband / manufacturer in the console as the script runs.
+                        appendLog("معلومة ${i + 1}/${steps.size}: ${step.removePrefix("getprop").trim()} = ${out.ifBlank { "(فاضية)" }}")
                     } else {
                         appendLog(
                             if (hadError) "خطوة ${i + 1}/${steps.size}: ${step.take(72)} — فشلت ✗"
