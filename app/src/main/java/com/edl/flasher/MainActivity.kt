@@ -39,7 +39,7 @@ class MainActivity : ComponentActivity() {
         parse(data.encodedFragment); parse(data.encodedQuery)
         val token = params["access_token"]
         if (!token.isNullOrBlank()) { recoveryToken = token; recoveryError = null }
-        else recoveryError = params["error_description"] ?: "رابط الاستعادة غير صالح أو منتهي. اطلب رابطًا جديدًا."
+        else recoveryError = params["error_description"] ?: "Invalid or expired recovery link. Request a new one."
         // Consume it so rotating the screen / re-resuming doesn't replay the link.
         intent.data = null
     }
@@ -119,6 +119,10 @@ class MainActivity : ComponentActivity() {
                 val firmwareDirPicker = rememberLauncherForActivityResult(
                     ActivityResultContracts.OpenDocumentTree()
                 ) { uri -> uri?.let(viewModel::setFirmwareDirUri) }
+
+                val odinFolderPicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocumentTree()
+                ) { uri -> uri?.let(viewModel::autoMapOdinFolder) }
 
                 val blTarPicker = rememberLauncherForActivityResult(
                     ActivityResultContracts.OpenDocument()
@@ -289,6 +293,8 @@ class MainActivity : ComponentActivity() {
                     onPickCpTar = { cpTarPicker.launch(arrayOf("*/*")) },
                     onPickCscTar = { cscTarPicker.launch(arrayOf("*/*")) },
                     onPickUserdataTar = { userdataTarPicker.launch(arrayOf("*/*")) },
+                    onPickAutoFirmwareFolder = { odinFolderPicker.launch(null) },
+                    onClearAllOdinSlots = viewModel::clearAllOdinSlots,
                     onRunOdinFlash = viewModel::runOdinFlashSequence,
                     onToggleOdinSlot = viewModel::toggleOdinSlot,
                     onToggleOdinEntry = viewModel::toggleOdinEntry,
