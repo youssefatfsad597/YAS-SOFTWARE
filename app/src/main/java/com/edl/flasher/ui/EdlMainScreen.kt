@@ -4504,8 +4504,8 @@ private val EXPLAIN_WORKFLOWS: List<ExplainSection> = listOf(
 
 private val EXPLAIN_QA: List<ExplainQA> = listOf(
     ExplainQA(
-        "What is the 8133 "Tablet locked" anti-tamper lock?",
-        "The "Tablet locked (8133) -- Device Services" lock triggers when the Device Services (Knox Guard) package is removed by another tool without permission. In this tool: the X216B button never touches it, the T505N / T509 buttons disable the KG client first (it cannot reach the server and re-apply the lock), and every active owner/admin package is skipped automatically with a clear log line. If the lock was already triggered by another tool: connect over ADB and run pm install-existing --user 0 com.samsung.android.kgclient, then pm enable --user 0 com.samsung.android.kgclient, then reboot -- or flash the original firmware."
+        "What is the 8133 \"Tablet locked\" anti-tamper lock?",
+        "The \"Tablet locked (8133) -- Device Services\" lock triggers when the Device Services (Knox Guard) package is removed by another tool without permission. In this tool: the X216B button never touches it, the T505N / T509 buttons disable the KG client first (it cannot reach the server and re-apply the lock), and every active owner/admin package is skipped automatically with a clear log line. If the lock was already triggered by another tool: connect over ADB and run pm install-existing --user 0 com.samsung.android.kgclient, then pm enable --user 0 com.samsung.android.kgclient, then reboot -- or flash the original firmware."
     ),
     ExplainQA(
         "Knox came back after Remove Knox -- why?",
@@ -4529,6 +4529,12 @@ private val EXPLAIN_QA: List<ExplainQA> = listOf(
     ),
 )
 
+
+/** Matches runs of Latin letters/digits (with the ASCII punctuation that usually
+ *  travels with them) for bidi isolation: each run is wrapped in LRI...PDI so it
+ *  keeps its left-to-right order inside Arabic text. The run may not end with a
+ *  space, so no separator is lost when the surrounding Arabic resumes. */
+private val LATIN_RUN = Regex("[A-Za-z0-9](?:[A-Za-z0-9 .*+#,;:!?()\\[\\]\\-/_'\"&@%]*[A-Za-z0-9.*+#,;:!?()\\[\\]\\-/_'\"&@%])?")
 
 private fun isolateLatin(s: String): String =
     LATIN_RUN.replace(s) { "\u2066" + it.value + "\u2069" }
