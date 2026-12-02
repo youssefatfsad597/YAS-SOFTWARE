@@ -4413,6 +4413,23 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         return pkgs
     }
 
+    /** Same dump as [parseProtectedAdminPkgs], but returns each admin's full component
+     *  (`<pkg>/<receiver>`) so the preflight can `dpm remove-active-admin <component>` to
+     *  strip its owner/admin status BEFORE any disable step runs. */
+    private fun parseProtectedAdminComponents(dump: String): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        Regex("Owner is:\\s*([A-Za-z][A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)").findAll(dump).forEach {
+            map[it.groupValues[1]] = "${it.groupValues[1]}/${it.groupValues[2]}"
+        }
+        val section = Regex("(?ism)^\\s*Active\\s+Admins?\\s*:(.*?)(?=^\\S)").find(dump)?.groupValues?.get(1)
+        if (section != null) {
+            Regex("([A-Za-z][A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)").findAll(section).forEach {
+                map[it.groupValues[1]] = "${it.groupValues[1]}/${it.groupValues[2]}"
+            }
+        }
+        return map
+    }
+
     private fun runAdbScriptImpl(title: String, script: String, waitForDeviceSeconds: Int, expectedModel: String? = null) {
         val steps = script.split(';').map { it.trim() }.filter { it.isNotEmpty() }
         if (steps.isEmpty()) {
@@ -4469,15 +4486,57 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // v4.2 anti-tamper guard, v4.4 exemption: never disable a package that is currently
-            // a device owner or an active device admin -- EXCEPT the two Knox Guard packages,
-            // which the Remove-Knox scripts disable FIRST by design (see KG_PKGS above).
-            val detectedAdmins = runCatching {
-                parseProtectedAdminPkgs(adbClient.shell("dumpsys device_policy", timeoutMs = 15000))
-            }.getOrDefault(emptySet())
-            // detectedAdmins already excludes the KG packages (they are disabled FIRST on
-            // purpose); everything else that is an owner/admin stays protected.
-            val protectedPkgs = detectedAdmins - KG_PKGS
+            // v4.2 anti-tamper guard, v4.4 exemption, v4.7 preflight: a package that is a
+            // current device owner / active device admin is what trips the "Tablet locked
+            // (8133)" re-lock when pm disable-user hits it -- the reaction comes from
+            // system_server, not the package itself. Two things follow:
+            //  (1) BEST-EFFORT STRIP: before any disable step, try to remove each admin's
+            //      owner/admin status (dpm remove-active-admin <pkg>/<component>) and wipe
+            //      its data (pm clear <pkg>). When that succeeds the package is no longer
+            //      "protected", so the later pm disable-user step actually RUNS and STICKS
+            //      -- and the agent can no longer re-enroll / re-pull Knox after the reboot
+            //      (the surviving owner re-pulling Knox on Wi-Fi reconnect is the real
+            //      "Knox came back" path). dpm / pm clear are blocked on hardened Samsung
+            //      enrollments, so the calls are best-effort and silent per package.
+            //  (2) GUARD: re-detect owners/admins AFTER the strip. Whatever is STILL an
+            //      owner/admin is skipped (never disable-user'd) -- disabling it would
+            //      trip 8133. The KG packages are exempt: the scripts disable them FIRST
+            //      by design (see KG_PKGS above).
+            val policyDump = runCatching {
+                adbClient.shell("dumpsys device_policy", timeoutMs = 15000)
+            }.getOrDefault("")
+            val detectedAdmins = parseProtectedAdminPkgs(policyDump)
+            val adminComponents = parseProtectedAdminComponents(policyDump)
+            var stripped = 0
+            var hardened = 0
+            detectedAdmins.forEach { pkg ->
+                val comp = adminComponents[pkg]
+                val cmds = mutableListOf<String>()
+                if (comp != null) cmds.add("dpm remove-active-admin $comp")
+                cmds.add("pm clear $pkg")
+                val anyOk = cmds.any { c ->
+                    val out = runCatching { adbClient.shell(c, timeoutMs = 15000) }.getOrDefault("")
+                    !SCRIPT_STEP_ERROR_REGEX.containsMatchIn(out) &&
+                        !out.contains("SecurityException", ignoreCase = true) &&
+                        !out.contains("not allowed", ignoreCase = true)
+                }
+                if (anyOk) stripped++ else hardened++
+            }
+            if (detectedAdmins.isNotEmpty()) {
+                appendLog(
+                    if (hardened == 0) "Preflight: admin status stripped from $stripped package(s)."
+                    else "Preflight: $stripped stripped, $hardened could not be removed (hardened enrollment) -- Knox may return without a firmware flash."
+                )
+            }
+            // Re-detect AFTER the strip: a successfully stripped package is no longer an
+            // owner/admin, so the guard lets its disable step actually run and stick.
+            val protectedPkgs = if (detectedAdmins.isEmpty()) {
+                emptySet()
+            } else {
+                parseProtectedAdminPkgs(
+                    runCatching { adbClient.shell("dumpsys device_policy", timeoutMs = 15000) }.getOrDefault("")
+                ) - KG_PKGS
+            }
             if (protectedPkgs.isNotEmpty()) {
                 appendLog(
                     "Anti-tamper guard (8133): ${protectedPkgs.size} active device-owner packages will be skipped automatically."
