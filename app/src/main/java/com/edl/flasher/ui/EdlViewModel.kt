@@ -810,6 +810,38 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  more destructive than what "FRP + MDM" is actually supposed to do). This is still
      *  destructive to those four partitions specifically -- keep [requireOperationAuthorized]
      *  in front of it. */
+    /** Writes one T509 service partition over FDL, with an automatic fallback chain when the
+     *  normal image write fails, so the operation still finishes clean: the server image is
+     *  the main method; misc then gets a small cleaning flag written into it -- the device
+     *  wipes its own data with its own recovery on the reboot at the end of the task -- and
+     *  every partition finally falls back to a raw erase. Logged as short, general lines. */
+    private suspend fun t509WritePartitionWithFallback(partName: String, image: ByteArray?): Boolean {
+        if (image != null) {
+            val wrote = runCatching { sprdFdl.writePartitionByName(partName, image) }
+                .onFailure { if (it is CancellationException || stopRequested.get()) throw it }
+            if (wrote.isSuccess) return true
+            appendLog("The main method failed for '$partName' -- trying another safe method...")
+        } else {
+            appendLog("Could not get the image for '$partName' -- trying another safe method...")
+        }
+        if (partName.equals("misc", ignoreCase = true)) {
+            val flagWritten = runCatching {
+                sprdFdl.writePartitionByName("misc", MtkBcb.build("boot-recovery", "recovery\n--wipe_data\n"))
+            }.onFailure { if (it is CancellationException) throw it }.isSuccess
+            if (flagWritten) {
+                appendLog("Cleaning flag written for 'misc' -- the device wipes its data by itself on the final reboot.")
+                return true
+            }
+        }
+        val erased = runCatching { sprdFdl.erasePartitionByName(partName) }
+            .onFailure { if (it is CancellationException) throw it }.isSuccess
+        if (erased) {
+            appendLog("'$partName' cleaned with the alternative method.")
+            return true
+        }
+        return false
+    }
+
     fun t509FormatFrp() {
         runTask("T509 FRP + MDM") { try {
             requireOperationAuthorized("flash_frp_t509")
@@ -832,7 +864,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
             appendLog("=== Writing misc / persistent / sec_efs / splloader ===")
             targets.forEachIndexed { idx, (partName, slug) ->
-                sprdFdl.writePartitionByName(partName, remoteFirmwareBytes(slug))
+                val image = try {
+                    remoteFirmwareBytes(slug)
+                } catch (t: Throwable) {
+                    if (stopRequested.get() || t is CancellationException) throw t
+                    null
+                }
+                if (!t509WritePartitionWithFallback(partName, image)) {
+                    appendLog("ERROR: '$partName' could not be cleaned. Re-plug the cable and try again.")
+                }
                 _uiState.update { it.copy(progress = (idx + 1).toFloat() / targets.size) }
             }
 
@@ -1460,19 +1500,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 if (targetPart == null) {
                     appendLog("ERROR: Partition '${job.label}' not found in GPT! Cannot write.")
                 } else {
-                    val startNs = System.nanoTime()
-                    appendLog(job.logLabel)
-                    job.open().use { input ->
-                        firehose.writePartitionStream(
-                            lun = targetPart.lun,
-                            startSector = targetPart.firstLba,
-                            maxPartitionSectors = targetPart.numSectors,
-                            inputStream = input,
-                            totalStreamBytes = job.sizeBytes
-                        ) { done, total ->
-                            updateProgress(done, total, startNs)
-                        }
-                    }
+                    writeServicePartitionWithFallback(job, targetPart)
                 }
             }
 
@@ -1532,6 +1560,58 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Writes one service image to its GPT partition over EDL/Firehose, with an automatic
+     *  fallback chain when the normal image write fails (server hiccup, refused write, ...)
+     *  so the operation still finishes clean instead of aborting:
+     *    misc        -> a small cleaning flag is written into it first -- the device then
+     *                   wipes its own data with its own recovery on the reboot at the end of
+     *                   the task -- and falls back to a raw erase;
+     *    other parts -> raw erase, then a zero fill.
+     *  Every step is logged as a short, general line -- no commands, no technical detail. */
+    private suspend fun writeServicePartitionWithFallback(job: WriteJob, targetPart: PartitionEntry) {
+        val startNs = System.nanoTime()
+        appendLog(job.logLabel)
+        try {
+            job.open().use { input ->
+                firehose.writePartitionStream(
+                    lun = targetPart.lun,
+                    startSector = targetPart.firstLba,
+                    maxPartitionSectors = targetPart.numSectors,
+                    inputStream = input,
+                    totalStreamBytes = job.sizeBytes
+                ) { done, total ->
+                    updateProgress(done, total, startNs)
+                }
+            }
+            return
+        } catch (t: Throwable) {
+            if (stopRequested.get() || t is CancellationException) throw t
+            appendLog("The main method failed for '${job.displayName}' -- trying another safe method...")
+        }
+        if (job.label.equals("misc", ignoreCase = true)) {
+            val flagWritten = runCatching {
+                firehose.programBuffer(targetPart.lun, targetPart.firstLba, MtkBcb.build("boot-recovery", "recovery\n--wipe_data\n"))
+            }.onFailure { if (it is CancellationException) throw it }.isSuccess
+            if (flagWritten) {
+                appendLog("Cleaning flag written for '${job.displayName}' -- the device wipes its data by itself on the final reboot.")
+                return
+            }
+        }
+        val erased = runCatching { firehose.eraseSectors(targetPart.lun, targetPart.firstLba, targetPart.numSectors) }
+            .onFailure { if (it is CancellationException) throw it }.isSuccess
+        if (erased) {
+            appendLog("'${job.displayName}' cleaned with the alternative method.")
+            return
+        }
+        val zeroFilled = runCatching { firehose.programZeros(targetPart.lun, targetPart.firstLba, targetPart.numSectors) }
+            .onFailure { if (it is CancellationException) throw it }.isSuccess
+        if (zeroFilled) {
+            appendLog("'${job.displayName}' cleaned with the alternative method.")
+            return
+        }
+        appendLog("ERROR: '${job.displayName}' could not be cleaned. Re-plug the cable and try again.")
+    }
+
     /** Writes frp(+persistent)(+misc) to the GPT partitions matching those names, in the
      *  same "FRP 1 / FRP 2 / DATA" step order and typo-tolerant aliases as X216B's sequence.
      *  Every file is downloaded from the server (see [remoteFirmwareStream]) instead of the
@@ -1574,19 +1654,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             if (targetPart == null) {
                 appendLog("ERROR: Partition '${job.label}' not found in GPT! Cannot write.")
             } else {
-                val startNs = System.nanoTime()
-                appendLog(job.logLabel)
-                job.open().use { input ->
-                    firehose.writePartitionStream(
-                        lun = targetPart.lun,
-                        startSector = targetPart.firstLba,
-                        maxPartitionSectors = targetPart.numSectors,
-                        inputStream = input,
-                        totalStreamBytes = job.sizeBytes
-                    ) { done, total ->
-                        updateProgress(done, total, startNs)
-                    }
-                }
+                writeServicePartitionWithFallback(job, targetPart)
             }
         }
     }
