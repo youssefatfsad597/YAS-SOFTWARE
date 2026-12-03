@@ -284,7 +284,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         return when (val outcome = SensitiveOperationGate.authorize(context, licenseService, operation)) {
             is SensitiveOperationGate.Outcome.Key -> outcome.key
             is SensitiveOperationGate.Outcome.Denied ->
-                throw IllegalStateException("Server rejected the operation ($operation): ${outcome.reason}")
+                throw IllegalStateException("رفض الخادم العملية (${operation}): ${outcome.reason}")
         }
     }
 
@@ -810,38 +810,6 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  more destructive than what "FRP + MDM" is actually supposed to do). This is still
      *  destructive to those four partitions specifically -- keep [requireOperationAuthorized]
      *  in front of it. */
-    /** Writes one T509 service partition over FDL, with an automatic fallback chain when the
-     *  normal image write fails, so the operation still finishes clean: the server image is
-     *  the main method; misc then gets a small cleaning flag written into it -- the device
-     *  wipes its own data with its own recovery on the reboot at the end of the task -- and
-     *  every partition finally falls back to a raw erase. Logged as short, general lines. */
-    private suspend fun t509WritePartitionWithFallback(partName: String, image: ByteArray?): Boolean {
-        if (image != null) {
-            val wrote = runCatching { sprdFdl.writePartitionByName(partName, image) }
-                .onFailure { if (it is CancellationException || stopRequested.get()) throw it }
-            if (wrote.isSuccess) return true
-            appendLog("The main method failed for '$partName' -- trying another safe method...")
-        } else {
-            appendLog("Could not get the image for '$partName' -- trying another safe method...")
-        }
-        if (partName.equals("misc", ignoreCase = true)) {
-            val flagWritten = runCatching {
-                sprdFdl.writePartitionByName("misc", MtkBcb.build("boot-recovery", "recovery\n--wipe_data\n"))
-            }.onFailure { if (it is CancellationException) throw it }.isSuccess
-            if (flagWritten) {
-                appendLog("Cleaning flag written for 'misc' -- the device wipes its data by itself on the final reboot.")
-                return true
-            }
-        }
-        val erased = runCatching { sprdFdl.erasePartitionByName(partName) }
-            .onFailure { if (it is CancellationException) throw it }.isSuccess
-        if (erased) {
-            appendLog("'$partName' cleaned with the alternative method.")
-            return true
-        }
-        return false
-    }
-
     fun t509FormatFrp() {
         runTask("T509 FRP + MDM") { try {
             requireOperationAuthorized("flash_frp_t509")
@@ -864,15 +832,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
             appendLog("=== Writing misc / persistent / sec_efs / splloader ===")
             targets.forEachIndexed { idx, (partName, slug) ->
-                val image = try {
-                    remoteFirmwareBytes(slug)
-                } catch (t: Throwable) {
-                    if (stopRequested.get() || t is CancellationException) throw t
-                    null
-                }
-                if (!t509WritePartitionWithFallback(partName, image)) {
-                    appendLog("ERROR: '$partName' could not be cleaned. Re-plug the cable and try again.")
-                }
+                sprdFdl.writePartitionByName(partName, remoteFirmwareBytes(slug))
                 _uiState.update { it.copy(progress = (idx + 1).toFloat() / targets.size) }
             }
 
@@ -1315,20 +1275,20 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun remoteFirmwareBytes(slug: String): ByteArray = try {
         RemoteFirmware.readAllBytes(context, licenseService, slug)
     } catch (e: RemoteFirmware.DownloadDenied) {
-        throw IllegalStateException("Server refused the file download ($slug): ${e.status}")
+        throw IllegalStateException("رفض الخادم تحميل الملف ($slug): ${e.status}")
     } catch (e: java.net.UnknownHostException) {
         // This is the device running the app having no internet connection right now (DNS
         // lookup failed), not a server-side or protocol error -- the raw exception message
         // ("Unable to resolve host...") is confusing and not actionable as shown.
-        throw IllegalStateException("No internet connection on this phone. Check the connection and try again.")
+        throw IllegalStateException("لا يوجد اتصال بالإنترنت في الجهاز اللي شغال عليه التطبيق. تأكد من الاتصال وأعد المحاولة.")
     }
 
     private suspend fun remoteFirmwareStream(slug: String): InputStream = try {
         RemoteFirmware.openStream(context, licenseService, slug)
     } catch (e: RemoteFirmware.DownloadDenied) {
-        throw IllegalStateException("Server refused the file download ($slug): ${e.status}")
+        throw IllegalStateException("رفض الخادم تحميل الملف ($slug): ${e.status}")
     } catch (e: java.net.UnknownHostException) {
-        throw IllegalStateException("No internet connection on this phone. Check the connection and try again.")
+        throw IllegalStateException("لا يوجد اتصال بالإنترنت في الجهاز اللي شغال عليه التطبيق. تأكد من الاتصال وأعد المحاولة.")
     }
 
     /** Looks up each slug's size via the server catalog in one call. Doubles as an
@@ -1339,8 +1299,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         return slugs.associateWith { slug ->
             bySlug[slug]?.sizeBytes?.takeIf { it >= 0 }
                 ?: throw IllegalStateException(
-                    "File '$slug' is not uploaded to the server yet. Upload it via GitHub Actions " +
-                        "(Upload Firmware File to Server), then try again."
+                    "الملف '$slug' غير مسجل على السيرفر بعد. ارفعه عبر GitHub Actions " +
+                        "(Upload Firmware File to Server) ثم أعد المحاولة."
                 )
         }
     }
@@ -1396,7 +1356,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  "ERROR [...]: null" -- unhelpful. This throws a clear, user-facing reason instead. */
     private fun openInputStreamOrThrow(uri: android.net.Uri): InputStream =
         context.contentResolver.openInputStream(uri)
-            ?: throw IllegalStateException("Could not open the selected file. Make sure it still exists, then pick it again.")
+            ?: throw IllegalStateException("تعذر فتح الملف المحدد. تأكد أنه لسه موجود ولم يتم نقله أو حذفه، ثم اختره تاني.")
 
     fun runX216BWipeAndWriteSequence() {
         runTask("X216B Auto Wipe & Write") {
@@ -1470,19 +1430,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 listOfNotNull(
                     _uiState.value.frpFileUri?.let { uri ->
                         val doc = DocumentFile.fromSingleUri(context, uri)
-                        WriteJob("frp", setOf("frp"), doc?.name ?: "frp", doc?.length() ?: 0L, "erase frp 1") {
+                        WriteJob("frp", setOf("frp"), doc?.name ?: "frp", doc?.length() ?: 0L, "مسح frp 1") {
                             openInputStreamOrThrow(uri)
                         }
                     },
                     _uiState.value.persistentFileUri?.let { uri ->
                         val doc = DocumentFile.fromSingleUri(context, uri)
-                        WriteJob("persistent", setOf("persistent", "persestent", "presistent"), doc?.name ?: "persistent", doc?.length() ?: 0L, "erase frp 2") {
+                        WriteJob("persistent", setOf("persistent", "persestent", "presistent"), doc?.name ?: "persistent", doc?.length() ?: 0L, "مسح frp 2") {
                             openInputStreamOrThrow(uri)
                         }
                     },
                     _uiState.value.secEfsFileUri?.let { uri ->
                         val doc = DocumentFile.fromSingleUri(context, uri)
-                        WriteJob("sec_efs", setOf("sec_efs"), doc?.name ?: "sec_efs", doc?.length() ?: 0L, "erase MDM") {
+                        WriteJob("sec_efs", setOf("sec_efs"), doc?.name ?: "sec_efs", doc?.length() ?: 0L, "مسح MDM") {
                             openInputStreamOrThrow(uri)
                         }
                     }
@@ -1500,7 +1460,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 if (targetPart == null) {
                     appendLog("ERROR: Partition '${job.label}' not found in GPT! Cannot write.")
                 } else {
-                    writeServicePartitionWithFallback(job, targetPart)
+                    val startNs = System.nanoTime()
+                    appendLog(job.logLabel)
+                    job.open().use { input ->
+                        firehose.writePartitionStream(
+                            lun = targetPart.lun,
+                            startSector = targetPart.firstLba,
+                            maxPartitionSectors = targetPart.numSectors,
+                            inputStream = input,
+                            totalStreamBytes = job.sizeBytes
+                        ) { done, total ->
+                            updateProgress(done, total, startNs)
+                        }
+                    }
                 }
             }
 
@@ -1560,58 +1532,6 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Writes one service image to its GPT partition over EDL/Firehose, with an automatic
-     *  fallback chain when the normal image write fails (server hiccup, refused write, ...)
-     *  so the operation still finishes clean instead of aborting:
-     *    misc        -> a small cleaning flag is written into it first -- the device then
-     *                   wipes its own data with its own recovery on the reboot at the end of
-     *                   the task -- and falls back to a raw erase;
-     *    other parts -> raw erase, then a zero fill.
-     *  Every step is logged as a short, general line -- no commands, no technical detail. */
-    private suspend fun writeServicePartitionWithFallback(job: WriteJob, targetPart: PartitionEntry) {
-        val startNs = System.nanoTime()
-        appendLog(job.logLabel)
-        try {
-            job.open().use { input ->
-                firehose.writePartitionStream(
-                    lun = targetPart.lun,
-                    startSector = targetPart.firstLba,
-                    maxPartitionSectors = targetPart.numSectors,
-                    inputStream = input,
-                    totalStreamBytes = job.sizeBytes
-                ) { done, total ->
-                    updateProgress(done, total, startNs)
-                }
-            }
-            return
-        } catch (t: Throwable) {
-            if (stopRequested.get() || t is CancellationException) throw t
-            appendLog("The main method failed for '${job.displayName}' -- trying another safe method...")
-        }
-        if (job.label.equals("misc", ignoreCase = true)) {
-            val flagWritten = runCatching {
-                firehose.programBuffer(targetPart.lun, targetPart.firstLba, MtkBcb.build("boot-recovery", "recovery\n--wipe_data\n"))
-            }.onFailure { if (it is CancellationException) throw it }.isSuccess
-            if (flagWritten) {
-                appendLog("Cleaning flag written for '${job.displayName}' -- the device wipes its data by itself on the final reboot.")
-                return
-            }
-        }
-        val erased = runCatching { firehose.eraseSectors(targetPart.lun, targetPart.firstLba, targetPart.numSectors) }
-            .onFailure { if (it is CancellationException) throw it }.isSuccess
-        if (erased) {
-            appendLog("'${job.displayName}' cleaned with the alternative method.")
-            return
-        }
-        val zeroFilled = runCatching { firehose.programZeros(targetPart.lun, targetPart.firstLba, targetPart.numSectors) }
-            .onFailure { if (it is CancellationException) throw it }.isSuccess
-        if (zeroFilled) {
-            appendLog("'${job.displayName}' cleaned with the alternative method.")
-            return
-        }
-        appendLog("ERROR: '${job.displayName}' could not be cleaned. Re-plug the cable and try again.")
-    }
-
     /** Writes frp(+persistent)(+misc) to the GPT partitions matching those names, in the
      *  same "FRP 1 / FRP 2 / DATA" step order and typo-tolerant aliases as X216B's sequence.
      *  Every file is downloaded from the server (see [remoteFirmwareStream]) instead of the
@@ -1654,7 +1574,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             if (targetPart == null) {
                 appendLog("ERROR: Partition '${job.label}' not found in GPT! Cannot write.")
             } else {
-                writeServicePartitionWithFallback(job, targetPart)
+                val startNs = System.nanoTime()
+                appendLog(job.logLabel)
+                job.open().use { input ->
+                    firehose.writePartitionStream(
+                        lun = targetPart.lun,
+                        startSector = targetPart.firstLba,
+                        maxPartitionSectors = targetPart.numSectors,
+                        inputStream = input,
+                        totalStreamBytes = job.sizeBytes
+                    ) { done, total ->
+                        updateProgress(done, total, startNs)
+                    }
+                }
             }
         }
     }
@@ -1750,69 +1682,6 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearUserdataTar() = clearOdinSlot("USERDATA")
-
-    /** Clears every Odin slot at once (the "Clear all" button in the Firmware slots card). */
-    fun clearAllOdinSlots() {
-        clearOdinSlot("BL")
-        clearOdinSlot("AP")
-        clearOdinSlot("CP")
-        clearOdinSlot("CSC")
-        clearOdinSlot("USERDATA")
-    }
-
-    /** "Auto Firmware Directory": pick ONE folder and the tool maps the .tar/.tar.md5
-     *  firmware files inside it to the Odin slots by file name -- BL_ -> BL, AP_ -> AP,
-     *  CP_ -> CP, CSC / HOME_CSC -> CSC, USERDATA -> USERDATA (same idea as PC Odin
-     *  tools). Each mapped slot goes through the same background scan (component list +
-     *  md5 check) as a manual pick. When both CSC and HOME_CSC exist, HOME_CSC is used:
-     *  it keeps user data, while CSC would wipe -- the choice is logged either way. */
-    fun autoMapOdinFolder(uri: Uri) = viewModelScope.launch(Dispatchers.IO) {
-        val folder = DocumentFile.fromTreeUri(context, uri) ?: run {
-            appendLog("ERROR: Could not open the selected folder.")
-            return@launch
-        }
-        appendLog("Auto Firmware Directory: scanning the selected folder...")
-        val tars = folder.listFiles().mapNotNull { f ->
-            val name = f.name ?: return@mapNotNull null
-            val upper = name.uppercase()
-            if (upper.endsWith(".TAR") || upper.endsWith(".TAR.MD5") || upper.endsWith(".MD5")) name to f.uri else null
-        }
-        if (tars.isEmpty()) {
-            appendLog("No .tar / .tar.md5 firmware files found in that folder.")
-            return@launch
-        }
-        fun match(vararg prefixes: String): Pair<String, Uri>? =
-            tars.firstOrNull { (name, _) -> prefixes.any { name.uppercase().startsWith(it) } }
-        val hasCsc = match("CSC") != null
-        val hasHome = match("HOME_CSC") != null
-        val plan = listOf(
-            "BL" to match("BL"),
-            "AP" to match("AP"),
-            "CP" to match("CP"),
-            "CSC" to (match("HOME_CSC") ?: match("CSC")),
-            "USERDATA" to match("USERDATA")
-        )
-        var mapped = 0
-        plan.forEach { (slot, hit) ->
-            if (hit != null) {
-                val (_, fileUri) = hit
-                when (slot) {
-                    "BL" -> setBlTarUri(fileUri)
-                    "AP" -> setApTarUri(fileUri)
-                    "CP" -> setCpTarUri(fileUri)
-                    "CSC" -> setCscTarUri(fileUri)
-                    "USERDATA" -> setUserdataTarUri(fileUri)
-                }
-                mapped++
-            }
-        }
-        if (mapped == 0) {
-            appendLog("No firmware file matched -- file names must start with BL / AP / CP / CSC / HOME_CSC / USERDATA.")
-        } else {
-            if (hasHome && hasCsc) appendLog("Both CSC and HOME_CSC found -- HOME_CSC selected (keeps user data; pick CSC manually for a full wipe).")
-            appendLog("Auto Firmware Directory: $mapped slot(s) mapped and scanning.")
-        }
-    }
 
     // Bumped every time a new file is picked for a slot; a scan captures its own number at
     // launch and checks it against this map to tell whether it has been superseded.
@@ -2828,7 +2697,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         val raw = try {
             openInputStreamOrThrow(uri).use { it.readBytes() }
         } catch (e: Exception) {
-            _uiState.update { it.copy(x135gDaDialog = DaDialog(false, "Could not read the file:\n${e.message ?: "unknown error"}")) }
+            _uiState.update { it.copy(x135gDaDialog = DaDialog(false, "تعذر قراءة الملف:\n${e.message ?: "unknown error"}")) }
             appendLog("X135G DA file could not be read: ${e.message}")
             return@launch
         }
@@ -2837,34 +2706,34 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             if (!parsed.isXmlDa) {
                 DaDialog(
                     false,
-                    "Not a v6 XML Download Agent.\n\n" +
-                        "Detected: ${parsed.versionString}\n\n" +
-                        "This tool only supports All-In-One DA files in MTK_DA_v6 (XML) format.\n" +
-                        "Old or extracted DA files (v5, or separate DA1/DA2) use a different\n" +
-                        "legacy binary protocol and are not supported here.\n" +
-                        "With a v6 file the tool runs the full sequence:\n" +
+                    "الملف ليس DA الإصدار السادس بوضع XML.\n\n" +
+                        "الإصدار المقروء: ${parsed.versionString}\n\n" +
+                        "الأداة تدعم فقط ملفات All-In-One DA بصيغة MTK_DA_v6 (XML).\n" +
+                        "ملفات DA القديمة أو المستخرجة (v5 أو ملفات DA1/DA2 منفصلة) تعمل " +
+                        "ببروتوكول ثنائي قديم مختلف ولا تدعم هنا.\n" +
+                        "ملاحظة: مع ملف v6 الأداة تنفذ الخطوات الكاملة:\n" +
                         "Send DA1 ← Jump ← Setup DA Environment ← Download DA2"
                 )
             } else {
-                val chips = parsed.entries.joinToString(", ") { e ->
+                val chips = parsed.entries.joinToString("، ") { e ->
                     "0x${e.hwCode.toString(16).uppercase()}" + (chipName(e.hwCode)?.let { " ($it)" } ?: "")
                 }
                 DaDialog(
                     true,
-                    "DA v6 file accepted.\n\n" +
-                        "File: $name\n" +
-                        "Version: ${parsed.versionString}\n\n" +
-                        "Chips supported by this file (${parsed.entries.size}):\n$chips\n\n" +
-                        "Connect uses the same sequence as pro tools:\n" +
+                    "تم قبول ملف DA v6 بنجاح.\n\n" +
+                        "الملف: $name\n" +
+                        "الإصدار: ${parsed.versionString}\n\n" +
+                        "الشرائح المدعومة في الملف (${parsed.entries.size}):\n$chips\n\n" +
+                        "الاتصال سيمر بنفس خطوات الأدوات الاحترافية:\n" +
                         "Send DA1 ← Jump ← Setup DA Environment ← Download DA2"
                 )
             }
         } catch (e: Exception) {
             DaDialog(
                 false,
-                "Not a valid DA file (MTK_DOWNLOAD_AGENT).\n\n" +
-                    "Details: ${e.message ?: "invalid file"}\n\n" +
-                    "This tool only supports All-In-One DA v6 (MTK_DA_v6)."
+                "الملف ليس ملف DA صالح (MTK_DOWNLOAD_AGENT).\n\n" +
+                    "التفاصيل: ${e.message ?: "invalid file"}\n\n" +
+                    "الأداة تدعم فقط ملفات All-In-One DA الإصدار السادس (MTK_DA_v6)."
             )
         }
         val accepted = dialog.accepted
@@ -3077,12 +2946,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         x135gEmiDialog = DaDialog(
                             false,
-                            "The device is in BROM mode -- its preloader is not running, so it cannot be\n" +
-                                "read from the device right now.\n\n" +
-                                "Pick one of the two fixes:\n" +
-                                "1) Connect in Preloader mode (power off normally, plug the cable without pressing any button) and connect again.\n" +
-                                "2) Pick an external preloader file with the Preloader File button and connect again.\n\n" +
-                                "\"Save EMI preloader from device\" saves a copy of the device preloader inside the tool: after the first save (from a Preloader-mode connection), every BROM-mode connect boots from the saved copy automatically -- no external file needed."
+                            "الجهاز الآن في وضع BROM -- الـ preloader بتاعه مش شغال، فمش ممكن يُؤخذ من الجهاز في اللحظة دي.\n\n" +
+                                "اختار أحد الحلين:\n" +
+                                "1) وصّل الجهاز في وضع Preloader (اقفله عادي ووصّل الكابل من غير ما تضغط أي زرار) واتصل تاني.\n" +
+                                "2) اختار ملف preloader خارجي من زرار Preloader File واتصل تاني.\n\n" +
+                                "زرار \"Save EMI preloader from device\" بيحفظ نسخة من preloader الجهاز في ذاكرة الأداة: بعد أول حفظ (من اتصال في وضع Preloader)، أي اتصال في وضع BROM هيتقلع من النسخة المحفوظة تلقائيًا من غير أي ملف خارجي."
                         )
                     )
                 }
@@ -3105,14 +2973,14 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         // stale or replaced file can never slip into the legacy SEND_DA1/SEND_DA2 flow.
         val daUri = _uiState.value.x135gDaUri
             ?: throw IllegalStateException(
-                "No DA file. Pick a DA v6 (XML) file with the DA File button in the X135G tab, then connect again."
+                "لا يوجد ملف DA. اختر ملف DA v6 (XML) من زرار DA File في تبويب X135G ثم اتصل من جديد."
             )
         val daRaw = mtkDaRaw ?: openInputStreamOrThrow(daUri).use { it.readBytes() }
         val daFile = MtkDaFile.parse(daRaw)
         if (!daFile.isXmlDa) {
             throw IllegalStateException(
-                "The selected DA file is not a v6 XML DA. This tool only supports All-In-One DA in MTK_DA_v6 format; " +
-                    "old or extracted DA files (v5, or separate DA1/DA2) use a different unsupported binary protocol."
+                "ملف الـ DA المختار ليس الإصدار السادس بوضع XML. الأداة تدعم فقط All-In-One DA بصيغة MTK_DA_v6؛ " +
+                    "ملفات DA القديمة أو المستخرجة (v5 أو DA1/DA2 منفصلة) تعمل ببروتوكول ثنائي مختلف غير مدعوم هنا."
             )
         }
         appendLog("DA file: ${daFile.versionString} (XML mode: ${daFile.isXmlDa})")
@@ -3181,7 +3049,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         val slaProp = runCatching { da.getSlaPropertyText() }.getOrNull()
         appendLog(
             "SLA PROP : " + (slaProp?.uppercase() ?: "NOT REPORTED") +
-                (if (slaProp != null && slaProp.contains("DISABLED", true)) "  (disabled)" else "")
+                (if (slaProp != null && slaProp.contains("DISABLED", true)) "  (معطل)" else "")
         )
         // 2) Android build properties read from build.prop data on the flash (read-only).
         val props = runCatching { da.readDeviceProps(parts) }.getOrElse {
@@ -3192,7 +3060,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             appendLog("Reading Device Info : OK [${props["fs"] ?: "UNKNOWN FS"}]")
             deviceInfoLines(props).forEach { appendLog(it) }
         } else {
-            appendLog("Reading Device Info : no properties found in the scanned range (read-only)")
+            appendLog("Reading Device Info : لم تُعثر على خصائص داخل النطاق المفحوص (قراءة فقط، غير مؤثرة)")
         }
 
         mtkDa = da
@@ -3846,17 +3714,18 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             line("Manufacturer", v("AT+CGMI"))
                             line("Serial", kv["SN"].orEmpty())
                             line("IMEI", found.joinToString(" / "))
+                            line("Unique number", kv["UN"].orEmpty())
+                            line("Phone number", kv["PN"].orEmpty())
 
                             group("Firmware")
-                            // One clean field per component (same keys the DEVICE panel
-                            // reads). The duplicate "Hidden" version set is not shown.
-                            fun versionLines(raw: String) {
+                            fun versionLines(prefix: String, raw: String) {
                                 val parts = raw.split("/").filter { it.isNotBlank() }
-                                val names = listOf("AP / PDA", "CSC", "CP", "Build")
-                                if (parts.size <= 1) { line("AP / PDA", raw); return }
-                                parts.forEachIndexed { i, part -> line(names.getOrElse(i) { "Version #${i + 1}" }, part) }
+                                val names = listOf("AP", "CSC", "CP", "Build")
+                                if (parts.size <= 1) { line(prefix, raw); return }
+                                parts.forEachIndexed { i, part -> line("$prefix ${names.getOrElse(i) { "#${i + 1}" }}", part) }
                             }
-                            versionLines(kv["VER"].orEmpty())
+                            versionLines("Version", kv["VER"].orEmpty())
+                            if (kv["HIDVER"] != kv["VER"]) versionLines("Hidden", kv["HIDVER"].orEmpty())
                             line("Baseband", v("AT+CGMR"))
                             line("Android version", osVer.orEmpty())
 
@@ -3864,9 +3733,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             line("Product code", kv["PRD"].orEmpty())
                             line("Country", kv["CC"].orEmpty())
                             line("Sales code (CSC)", csc.orEmpty().ifBlank { kv["OMCCODE"].orEmpty() })
+                            line("MCC / MNC", listOf(kv["MCC"].orEmpty(), kv["MNC"].orEmpty()).filter { it.isNotBlank() }.joinToString(" / "))
+                            line("AID", kv["AID"].orEmpty())
 
                             group("Status")
+                            line("Connections", kv["CON"].orEmpty().replace(",", ", "))
                             line("Lock", kv["LOCK"].orEmpty())
+                            line("Limit", kv["LIMIT"].orEmpty())
+                            line("SDP", kv["SDP"].orEmpty())
+                            line("Partitions (HVID)", kv["HVID"].orEmpty().replace(",", ", ").replace(":", " = "))
                             // Deliberately no battery/signal/radio/SIM lines: AT+CBC, AT+CSQ,
                             // AT+CFUN? and AT+CPIN? were dropped from the command set (they only
                             // added their reply timeout to every read), so nothing can fill them.
@@ -3892,12 +3767,19 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             quietInfoRead = true
                             try {
                                 if (adbClient.connect()) {
+                                    // Both ADB-side IMEI sources are normalized through normalizeImeis()
+                                    // so the SV byte is stripped the same way as the modem-port reads
+                                    // (service call iphonesubinfo returns IMEISV on some firmware, and
+                                    // ril.imei / persist.radio.imei / ro.ril.oem.imei can be 16 digits
+                                    // too). Without this, the ADB fallback would re-introduce the same
+                                    // "wrong 16-digit IMEI" the modem fix above just removed.
                                     val viaService = parseParcelDigits(adbClient.shell("service call iphonesubinfo 1"))
+                                        ?.let { normalizeImeis(it).firstOrNull() }
                                     val viaProp = adbClient.shell("getprop ril.imei; getprop persist.radio.imei; getprop ro.ril.oem.imei")
                                         .lines()
-                                        .flatMap { ln -> normalizeImeis(ln) }
-                                        .firstOrNull { imeiLuhnOk(it) }
-                                    (viaService?.let { s -> normalizeImeis(s).firstOrNull() } ?: viaProp)?.let { imeis.add(it) }
+                                        .mapNotNull { ln -> normalizeImeis(ln).firstOrNull() }
+                                        .firstOrNull()
+                                    (viaService ?: viaProp)?.let { imeis.add(it) }
                                 }
                             } finally {
                                 runCatching { adbClient.close() }
@@ -3913,9 +3795,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     sb.appendLine("Serial (SN): ${shownSerial.ifBlank { "Unavailable" }}")
                     if (modemSerial.isNotBlank() && usbSerial.isNotBlank() && !modemSerial.equals(usbSerial, true)) sb.appendLine("USB descriptor serial: $usbSerial")
                     sb.appendLine("IMEI: ${if (imeis.isEmpty()) "Unavailable" else imeis.joinToString(" / ")}")
-                    // (No combined "Firmware" blob here: the per-component versions from the
-                    // modem answer are already clean fields in the [Firmware] group above,
-                    // and the raw MTP version string was unreadable -- removed.)
+                    sb.appendLine("--- Firmware ---")
+                    sb.appendLine("MTP device version: ${firmware.ifBlank { "-" }}")
                     // (No "Storage" section anymore -- capacity is not read; see the NOTE above.)
                     sb.appendLine("--- USB ---")
                     sb.append(MtpInfoReader.describe(context, dev).trimEnd())
@@ -3941,42 +3822,43 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** GSMA check-digit validation (Luhn over the 15 IMEI digits). Every real IMEI
-     *  passes it, so it is what separates a genuine IMEI from a stray digit run
-     *  (a phone number, a chip ID, a firmware version) that the digit filter picked up. */
-    private fun imeiLuhnOk(digits15: String): Boolean {
-        if (digits15.length != 15 || digits15.any { !it.isDigit() }) return false
-        var sum = 0
-        digits15.forEachIndexed { i, c ->
-            var d = c - '0'
-            if (i % 2 == 1) { d *= 2; if (d > 9) d -= 9 }
-            sum += d
-        }
-        return sum % 10 == 0
-    }
-
-    /** Turns a raw IMEI field into clean IMEI(s). Handles every real-world shape:
-     *  - "351234567890123" -- a plain 15-digit IMEI: kept (when the check digit matches);
-     *  - 16 digits = IMEI + SV: the SV digits are dropped, the 15-digit IMEI is kept;
-     *  - "IMEI(351234567890123;351234567890456)" -- dual-IMEI replies: BOTH values merged
-     *    into one 30-digit run by the digit filter, split back into 15 / 15;
-     *  - IMEI glued to SV bytes / stray digits (17-29 digits) -- the first 15 are the IMEI;
-     *  - 14-digit fragments (a TAC without the check digit) are REJECTED -- they are the
-     *    main source of "wrong IMEI" reads. Luhn-valid candidates always win; a non-valid
-     *    15-digit value is still returned last so a real (rarely non-conforming) IMEI
-     *    never disappears from the screen. */
+    /** Turns a raw IMEI field into clean 15-digit IMEI(s). Every IMEI we display to the user is
+     *  exactly 15 digits long (TAC + SN + Luhn check digit) -- this is what was breaking the
+     *  MTP read: AT+CGSN / AT+IMEINUM on many Samsung basebands return the 16-digit IMEISV
+     *  (15 IMEI + 1-digit Software Version Number), and the old code kept all 16 digits, so
+     *  the panel showed a "wrong IMEI" that was just the real IMEI with one extra digit glued
+     *  on. We now strip the SV byte in every shape it can arrive in:
+     *  - "351234567890123" -- a plain 15-digit IMEI: kept as-is;
+     *  - "35123456789012" -- a rare 14-digit IMEI (older format without Luhn check digit): kept;
+     *  - "3512345678901234" -- 16-digit IMEISV: SV byte stripped, returns 15 digits;
+     *  - "IMEI(351234567890123;351234567890456)" -- dual-IMEI replies: BOTH values split
+     *    into 15 / 15 by the digit filter (30 digits glued together);
+     *  - 31-32 digits: two IMEIs with an SV byte between them (15+1+15=31, or IMEISV+IMEISV
+     *    = 16+16=32) -- skip the SV byte in the middle so IMEI2 comes out right;
+     *  - 17-29 or 33+ digits: IMEI + unpredictable junk -- take the first 15 only. */
     private fun normalizeImeis(raw: String): List<String> {
         val digits = raw.filter { it.isDigit() }
-        if (digits.length < 15) return emptyList()
-        val candidates = when {
-            digits.length <= 16 -> listOf(digits)
-            digits.length >= 30 -> listOf(digits.substring(0, 15), digits.substring(15, 30))
-            else -> listOf(digits.take(15))
+        return when {
+            // Too short to be any kind of IMEI.
+            digits.length < 14 -> emptyList()
+            // 14-digit IMEI (older format without Luhn check digit): keep as-is.
+            digits.length == 14 -> listOf(digits)
+            // 15-digit IMEI (standard, TAC + SN + check digit): keep as-is.
+            digits.length == 15 -> listOf(digits)
+            // 16-digit IMEISV (15 IMEI + 1-digit Software Version Number): strip the SV byte.
+            // This is the case that previously caused the "wrong IMEI" reads in MTP mode.
+            digits.length == 16 -> listOf(digits.substring(0, 15))
+            // 17-29 digits: one IMEI glued with junk (SV bytes, stray digits): take the first 15.
+            digits.length < 30 -> listOf(digits.substring(0, 15))
+            // 30 digits: exactly two 15-digit IMEIs glued together (dual-SIM "IMEI(a;b)").
+            digits.length == 30 -> listOf(digits.substring(0, 15), digits.substring(15, 30))
+            // 31-32 digits: two IMEIs with an SV byte between them (15+1+15=31, or 16+16=32
+            // where both IMEIs carry their own SV byte). Skip the SV byte so IMEI2 starts at
+            // index 16 instead of 15 -- without this, IMEI2 was off by one digit.
+            digits.length <= 32 -> listOf(digits.substring(0, 15), digits.substring(16, 31)).distinct()
+            // 33+ digits: unpredictable shape, take only the first 15.
+            else -> listOf(digits.substring(0, 15))
         }
-        // IMEISV: the last 1-2 digits are the software version, not part of the IMEI.
-        val cleaned = candidates.map { it.take(15) }
-        val valid = cleaned.filter { imeiLuhnOk(it) }
-        return if (valid.isNotEmpty()) valid.distinct() else cleaned.distinct()
     }
 
     /** Pulls IMEIs out of one AT reply (CGSN/GSN/IMEINUM answer with the bare number). */
@@ -4351,13 +4233,17 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
             var imei: String? = null
             for (cmd in listOf("service call iphonesubinfo 1", "service call iphonesubinfo 1 s16 com.android.shell")) {
+                // parseParcelDigits returns whatever digits it scraped from the Parcel; on
+                // some firmware that includes the SV byte (16 digits). Wrap it in
+                // normalizeImeis() so we always end up with a 15-digit IMEI, the same shape
+                // the modem-port read produces.
                 imei = parseParcelDigits(adbClient.shell(cmd))?.let { normalizeImeis(it).firstOrNull() }
                 if (imei != null) break
             }
             if (imei == null) {
                 imei = listOf("ril.imei", "persist.radio.imei", "ro.ril.oem.imei")
-                    .flatMap { k -> normalizeImeis(props[k].orEmpty()) }
-                    .firstOrNull { imeiLuhnOk(it) }
+                    .mapNotNull { k -> normalizeImeis(props[k].orEmpty()).firstOrNull() }
+                    .firstOrNull()
             }
 
             val summary = buildString {
@@ -4379,6 +4265,10 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 appendLine("Bootloader: ${p("ro.bootloader")}")
                 appendLine("Baseband: ${p("gsm.version.baseband")}")
                 appendLine("CSC: ${p("ro.csc.sales_code")}")
+                appendLine("Incremental: ${p("ro.build.version.incremental")}")
+                appendLine("Build Type / Tags: ${p("ro.build.type")} / ${p("ro.build.tags")}")
+                appendLine("Build Date: ${p("ro.build.date")}")
+                append("Fingerprint: ${p("ro.build.fingerprint")}")
             }
         // (silent: info reads never write to the log)
         _uiState.update {
@@ -4431,7 +4321,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Runs a multi-step ADB script (e.g. Remove Knox) without echoing raw command output to
      *  the shell panel: the person sees a loading bar with a percentage PLUS one clear log
-     *  line per package (v4.6: `41/91 — done` -- number + result only) instead of silence. */
+     *  line per package/command (v4.4: تم تعطيله / مش موجودة / تم تخطيه) instead of silence. */
     fun runAdbScript(title: String, script: String, expectedModel: String? = null) =
         runAdbScriptImpl(title, script, waitForDeviceSeconds = 0, expectedModel)
 
@@ -4481,23 +4371,6 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         return pkgs
     }
 
-    /** Same dump as [parseProtectedAdminPkgs], but returns each admin's full component
-     *  (`<pkg>/<receiver>`) so the preflight can `dpm remove-active-admin <component>` to
-     *  strip its owner/admin status BEFORE any disable step runs. */
-    private fun parseProtectedAdminComponents(dump: String): Map<String, String> {
-        val map = LinkedHashMap<String, String>()
-        Regex("Owner is:\\s*([A-Za-z][A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)").findAll(dump).forEach {
-            map[it.groupValues[1]] = "${it.groupValues[1]}/${it.groupValues[2]}"
-        }
-        val section = Regex("(?ism)^\\s*Active\\s+Admins?\\s*:(.*?)(?=^\\S)").find(dump)?.groupValues?.get(1)
-        if (section != null) {
-            Regex("([A-Za-z][A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)").findAll(section).forEach {
-                map[it.groupValues[1]] = "${it.groupValues[1]}/${it.groupValues[2]}"
-            }
-        }
-        return map
-    }
-
     private fun runAdbScriptImpl(title: String, script: String, waitForDeviceSeconds: Int, expectedModel: String? = null) {
         val steps = script.split(';').map { it.trim() }.filter { it.isNotEmpty() }
         if (steps.isEmpty()) {
@@ -4518,7 +4391,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 adbClient.quietDiscovery = waitForDeviceSeconds > 0
                 if (waitForDeviceSeconds > 0) {
                     appendLog(
-                        "Waiting for the device over USB debugging — enable USB debugging on the tablet and tap Allow USB debugging when it shows on its screen (waiting up to $waitForDeviceSeconds seconds)..."
+                        "في انتظار التعرف على الجهاز عبر USB debugging — فعّل USB debugging على التابلت ووافق على رسالة Allow USB debugging لو ظهرت على شاشته " +
+                            "(الانتظار لحد $waitForDeviceSeconds ثانية) | Waiting for the device: enable USB debugging and tap Allow when the prompt shows on the tablet..."
                     )
                 }
                 connected = adbClient.connect(authWaitSeconds = if (waitForDeviceSeconds > 0) 60 else 20)
@@ -4535,7 +4409,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             if (!connected) {
                 _uiState.update { it.copy(adbConnected = false) }
                 appendLog(
-                    "ERROR: No ADB connection. Enable USB debugging on the tablet, accept the Allow USB debugging prompt on its screen, then try again."
+                    "ERROR: مفيش اتصال ADB. فعّل USB debugging على التابلت ووافق على رسالة Allow USB debugging على شاشته وبعدين حاول تاني " +
+                        "-- Could not connect over USB debugging. Enable USB Debugging and accept the Allow prompt on the device, then try again."
                 )
                 return@runTask
             }
@@ -4550,76 +4425,33 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             if (deviceModel.isNotEmpty()) {
                 appendLog("Device model: $deviceModel")
                 if (expectedModel != null && !deviceModel.equals(expectedModel, ignoreCase = true)) {
-                    appendLog("WARNING: expected $expectedModel but found $deviceModel — this script targets a different model. Check before continuing.")
+                    appendLog("WARNING: expected $expectedModel but found $deviceModel — السكربت ده معمول لموديل تاني، راجع قبل ما تكمل.")
                 }
             }
 
-            // v4.2 anti-tamper guard, v4.4 exemption, v4.7 preflight: a package that is a
-            // current device owner / active device admin is what trips the "Tablet locked
-            // (8133)" re-lock when pm disable-user hits it -- the reaction comes from
-            // system_server, not the package itself. Two things follow:
-            //  (1) BEST-EFFORT STRIP: before any disable step, try to remove each admin's
-            //      owner/admin status (dpm remove-active-admin <pkg>/<component>) and wipe
-            //      its data (pm clear <pkg>). When that succeeds the package is no longer
-            //      "protected", so the later pm disable-user step actually RUNS and STICKS
-            //      -- and the agent can no longer re-enroll / re-pull Knox after the reboot
-            //      (the surviving owner re-pulling Knox on Wi-Fi reconnect is the real
-            //      "Knox came back" path). dpm / pm clear are blocked on hardened Samsung
-            //      enrollments, so the calls are best-effort and silent per package.
-            //  (2) GUARD: re-detect owners/admins AFTER the strip. Whatever is STILL an
-            //      owner/admin is skipped (never disable-user'd) -- disabling it would
-            //      trip 8133. The KG packages are exempt: the scripts disable them FIRST
-            //      by design (see KG_PKGS above).
-            val policyDump = runCatching {
-                adbClient.shell("dumpsys device_policy", timeoutMs = 15000)
-            }.getOrDefault("")
-            val detectedAdmins = parseProtectedAdminPkgs(policyDump)
-            val adminComponents = parseProtectedAdminComponents(policyDump)
-            var stripped = 0
-            var hardened = 0
-            detectedAdmins.forEach { pkg ->
-                val comp = adminComponents[pkg]
-                val cmds = mutableListOf<String>()
-                if (comp != null) cmds.add("dpm remove-active-admin $comp")
-                cmds.add("pm clear $pkg")
-                val anyOk = cmds.any { c ->
-                    val out = runCatching { adbClient.shell(c, timeoutMs = 15000) }.getOrDefault("")
-                    !SCRIPT_STEP_ERROR_REGEX.containsMatchIn(out) &&
-                        !out.contains("SecurityException", ignoreCase = true) &&
-                        !out.contains("not allowed", ignoreCase = true)
-                }
-                if (anyOk) stripped++ else hardened++
-            }
-            if (detectedAdmins.isNotEmpty()) {
-                appendLog(
-                    if (hardened == 0) "Preflight: admin status stripped from $stripped package(s)."
-                    else "Preflight: $stripped stripped, $hardened could not be removed (hardened enrollment) -- Knox may return without a firmware flash."
-                )
-            }
-            // Re-detect AFTER the strip: a successfully stripped package is no longer an
-            // owner/admin, so the guard lets its disable step actually run and stick.
-            val protectedPkgs = if (detectedAdmins.isEmpty()) {
-                emptySet()
-            } else {
-                parseProtectedAdminPkgs(
-                    runCatching { adbClient.shell("dumpsys device_policy", timeoutMs = 15000) }.getOrDefault("")
-                ) - KG_PKGS
-            }
+            // v4.2 anti-tamper guard, v4.4 exemption: never disable a package that is currently
+            // a device owner or an active device admin -- EXCEPT the two Knox Guard packages,
+            // which the Remove-Knox scripts disable FIRST by design (see KG_PKGS above).
+            val detectedAdmins = runCatching {
+                parseProtectedAdminPkgs(adbClient.shell("dumpsys device_policy", timeoutMs = 15000))
+            }.getOrDefault(emptySet())
+            // detectedAdmins already excludes the KG packages (they are disabled FIRST on
+            // purpose); everything else that is an owner/admin stays protected.
+            val protectedPkgs = detectedAdmins - KG_PKGS
             if (protectedPkgs.isNotEmpty()) {
                 appendLog(
-                    "Anti-tamper guard (8133): ${protectedPkgs.size} active device-owner packages will be skipped automatically."
+                    "حماية من قفل الحماية (8133): الباكدجات دي مالك/مسؤول نشط على الجهاز ومش هتتعطل: " +
+                        protectedPkgs.joinToString()
                 )
             }
 
             var failed = 0
-            val total = steps.size
             steps.forEachIndexed { i, step ->
-                val pos = "${i + 1}/$total"
                 val pkg = DISABLED_PKG_REGEX.find(step)?.groupValues?.get(1)
                 if (pkg != null && pkg in protectedPkgs) {
-                    appendLog("$pos — SKIPPED (protected package, 8133 guard)")
+                    appendLog("باكدج ${i + 1}/${steps.size}: تم تخطي تعطيل '$pkg' — باكدج مالك/مسؤول نشط (تعطيله بيفتعل قفل 8133).")
                 } else {
-                    // A throw (cable pulled / device rebooted mid-script) must NOT be
+                    // v4.4: a throw (cable pulled / device rebooted mid-script) must NOT be
                     // reported as success -- the fallback text starts with "error" so the
                     // step is counted and logged as failed.
                     val out = runCatching { adbClient.shell(step, timeoutMs = 20000) }
@@ -4627,18 +4459,22 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     val hadError =
                         !step.startsWith("reboot") && SCRIPT_STEP_ERROR_REGEX.containsMatchIn(out)
                     if (hadError) failed++
-                    // v4.6 per the operator: one quiet line per package -- the running
-                    // number and the result, nothing else. NO package names, NO adb
-                    // commands, NO percentage: the console reads like "41/91 — done".
-                    // NOTE: lines must NOT start with "[i/n]" -- LogSanitizer drops
-                    // "[i/n] ..." lines as internal protocol chatter.
-                    appendLog(
-                        when {
-                            hadError && pkg != null -> "$pos — not installed (skipped)"
-                            hadError -> "$pos — FAILED"
-                            else -> "$pos — done"
-                        }
-                    )
+                    // v4.4: one clear log line per package/command (the operator asked for
+                    // a visible result per package instead of a silent progress bar).
+                    // NOTE: lines use a "باكدج i/n" prefix, NOT "[i/n]" -- LogSanitizer
+                    // drops "[i/n] ..." lines as internal protocol chatter, and these
+                    // must reach the console.
+                    if (pkg != null) {
+                        appendLog(
+                            if (hadError) "باكدج ${i + 1}/${steps.size}: $pkg — مش موجودة على الجهاز أو فشل التعطيل (تم التخطي)."
+                            else "باكدج ${i + 1}/${steps.size}: $pkg — تم تعطيله ✓"
+                        )
+                    } else {
+                        appendLog(
+                            if (hadError) "خطوة ${i + 1}/${steps.size}: ${step.take(72)} — فشلت ✗"
+                            else "خطوة ${i + 1}/${steps.size}: ${step.take(72)} ✓"
+                        )
+                    }
                 }
                 setTaskProgress((i + 1).toFloat() / steps.size)
             }
@@ -4646,15 +4482,18 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             appendLog(
                 when {
                     failed == 0 -> "$title completed successfully."
-                    else -> "$title completed with failures. Failed steps are marked FAILED above; packages that are not installed are skipped normally."
+                    else -> "$title completed with failures. الخطوات اللي فشلت متعلّمة بـ ✗ فوق — راجع اللوج; الباكدجات اللي مش موجودة على الجهاز طبيعي تتخطى."
                 }
             )
-            // Post-reboot verification. If every package shows up disabled and the lock
-            // STILL comes back, this output narrows down the leftover client.
+            // v4.4: post-reboot verification, per the operator's checklist. If every package
+            // shows up disabled and the lock STILL comes back, this output is what narrows
+            // down the leftover client.
             if (script.contains("kgclient")) {
                 appendLog(
-                    "After the reboot: re-check the device (MTP / ADB tab -> Read Info) to confirm Knox stayed disabled. " +
-                        "If the lock returns later, report it so the leftover package can be identified."
+                    "بعد ما الجهاز يرجع من الـ reboot: تحقق من التعطيل بأمر " +
+                        "pm list packages -d | grep -iE \"knox|kg|mdm|smdms\" " +
+                        "(من تبويب MTP / ADB بعد إعادة تفعيل الـ USB debugging). " +
+                        "لو القفل رجع بعد شوية ومع كل الحزم ظاهرة في قائمة التعطيل، ابعت الناتج عشان تحديد الحزمة الفاضلة."
                 )
             }
         }
@@ -4763,7 +4602,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 // v4.3: a cancellation after the console Stop button is NOT a failure -- the
                 // console must say the operation was stopped by the user.
                 if (stopRequested.get() || t is CancellationException) {
-                    appendLog("⛔ [$taskTitle] Operation stopped by the user.")
+                    appendLog("⛔ [$taskTitle] العملية اتوقفت بواسطة المستخدم -- Operation stopped by the user.")
                 } else {
                     appendLog("ERROR [$taskTitle]: ${t.message ?: t.javaClass.simpleName}")
                 }
@@ -4787,7 +4626,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     fun stopCurrentTask() {
         if (!_uiState.value.isBusy) return
         stopRequested.set(true)
-        appendLog("⏹ Stopping the operation (requested by the user)...")
+        appendLog("⏹ جاري إيقاف العملية بواسطة المستخدم -- Stopping the operation (requested by the user)...")
         // A task suspended on a mid-task prompt (Change Serial / Change CSC) is waiting on
         // this deferred -- cancelling it ends the task the same way.
         runCatching { pendingPromptDeferred?.cancel() }
