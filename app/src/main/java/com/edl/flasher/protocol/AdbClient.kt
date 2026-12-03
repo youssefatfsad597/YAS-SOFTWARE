@@ -47,8 +47,19 @@ class AdbClient(private val context: Context, private val log: (String) -> Unit)
      * long, the key is re-sent periodically (re-triggers the prompt if it was missed or
      * dismissed) and the transport is closed on every failure path so the next attempt
      * starts from a clean USB session.
+     *
+     * [allowPermissionPrompt]: false for any silent/automatic read (device just plugged in,
+     * no button pressed yet) -- info reading on connect must come from the AT/MTP port only,
+     * so this never pops the Android "allow this app to access the USB device" dialog nor the
+     * on-device "Allow USB debugging?" prompt. If the device was already authorized by an
+     * earlier explicit ADB action, the (silent, instant) permission check still passes and the
+     * read proceeds; otherwise this returns false immediately with no dialog and no wait, so a
+     * bare cable plug-in never shows a popup, blocks the UI or risks a USB re-enumeration
+     * glitch. Pass true (the default) only from an action the user explicitly triggered that
+     * needs ADB (Read ADB Info, Run ADB Shell, Remove Knox, reboot-to-X, ...); only then is
+     * popping the permission dialog appropriate.
      */
-    suspend fun connect(authWaitSeconds: Int = 60): Boolean {
+    suspend fun connect(authWaitSeconds: Int = 60, allowPermissionPrompt: Boolean = true): Boolean {
         val dev = transport.findAdbCapableDevices().firstOrNull()
         if (dev == null) {
             if (!quietDiscovery) {
@@ -56,9 +67,16 @@ class AdbClient(private val context: Context, private val log: (String) -> Unit)
             }
             return false
         }
-        if (!transport.hasPermission(dev) && !requestPermission(dev)) {
-            log("USB permission denied for the ADB-capable device.")
-            return false
+        if (!transport.hasPermission(dev)) {
+            if (!allowPermissionPrompt) {
+                // Silent path: never show the USB permission dialog on a bare connect. The
+                // caller falls back to AT-only info (or just waits for an explicit action).
+                return false
+            }
+            if (!requestPermission(dev)) {
+                log("USB permission denied for the ADB-capable device.")
+                return false
+            }
         }
         if (!transport.open(dev)) {
             log("Failed to open the ADB USB interface.")
