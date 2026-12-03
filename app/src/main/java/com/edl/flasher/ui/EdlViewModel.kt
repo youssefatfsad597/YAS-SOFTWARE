@@ -1683,6 +1683,113 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearUserdataTar() = clearOdinSlot("USERDATA")
 
+    /** Odin tab: "Clear All" -- empties every package slot (BL/AP/CP/CSC/USERDATA) in one tap.
+     *  Each slot goes through the same clearOdinSlot() path as its individual Clear button, so
+     *  any background scan for it is cancelled (scanGeneration bump) and its component list,
+     *  ticks and md5 state are dropped together with the Uri. */
+    fun clearAllOdinSlots() {
+        for (slot in listOf("BL", "AP", "CP", "CSC", "USERDATA")) clearOdinSlot(slot)
+        appendLog("All Odin package slots cleared.")
+    }
+
+    /** Odin tab: the user picked a firmware FOLDER instead of five separate files. Scans the
+     *  folder once and fills every slot it can match by file name (BL_* / AP_* / CP_* / MODEM_* /
+     *  CSC_* / HOME_CSC_* / USERDATA_* / userdata.img), then runs the same per-slot background
+     *  scan (component list + Odin-style md5 pass) each package would get from a manual pick.
+     *  In folder mode the folder defines the whole package set: every slot is cleared FIRST so
+     *  a leftover package from an older pick can never be flashed next to a newer folder's
+     *  files -- mixing packages from different firmware builds is the classic soft-brick recipe.
+     *  A non-tree Uri (single-file pick) is also accepted and just routed to its own slot
+     *  without touching the other slots. */
+    fun autoMapOdinFolder(dirUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val root = DocumentFile.fromTreeUri(context, dirUri)
+            val dirName = root?.name ?: dirUri.lastPathSegment.orEmpty()
+
+            // Collect candidate files. SAF trees are walked recursively (depth-capped so a
+            // pathological folder structure cannot hang the scan); a non-tree Uri falls back
+            // to being treated as one picked file.
+            val files = mutableListOf<DocumentFile>()
+            val isFolder = root != null
+            if (root != null) {
+                _uiState.update { it.copy(firmwareDirUri = dirUri, firmwareDirName = dirName) }
+                appendLog("Firmware Directory: $dirName")
+                fun walk(dir: DocumentFile, depth: Int) {
+                    for (f in dir.listFiles()) {
+                        if (f.isDirectory) {
+                            if (depth < 3) walk(f, depth + 1)
+                        } else {
+                            files.add(f)
+                        }
+                    }
+                }
+                try {
+                    walk(root, 0)
+                } catch (t: Throwable) {
+                    appendLog("Auto-map: could not read folder \"$dirName\": ${t.message ?: t.javaClass.simpleName}")
+                    return@launch
+                }
+            } else {
+                DocumentFile.fromSingleUri(context, dirUri)?.let { files.add(it) }
+            }
+
+            // First match per slot wins; files are sorted by name first so a plain "CSC_..."
+            // archive beats "HOME_CSC_..." when both are present (C < H alphabetically).
+            val picked = LinkedHashMap<String, DocumentFile>()
+            val skipped = mutableListOf<String>()
+            for (f in files.sortedBy { it.name.orEmpty() }) {
+                val fn = f.name.orEmpty()
+                val slot = odinSlotForFileName(fn) ?: continue
+                if (picked.containsKey(slot)) skipped.add(fn) else picked[slot] = f
+            }
+
+            if (picked.isEmpty()) {
+                appendLog("Auto-map: no BL/AP/CP/CSC/USERDATA package found in \"$dirName\" -- pick the files manually.")
+                return@launch
+            }
+
+            if (isFolder) {
+                // Folder mode replaces the whole package set (see doc above).
+                listOf("BL", "AP", "CP", "CSC", "USERDATA").forEach { clearOdinSlot(it) }
+            }
+            appendLog("Auto-map: ${picked.size} package(s) found in \"$dirName\".")
+            for ((slot, f) in picked) {
+                appendLog("Auto-map $slot -> ${f.name}")
+                when (slot) {
+                    "BL" -> setBlTarUri(f.uri)
+                    "AP" -> setApTarUri(f.uri)
+                    "CP" -> setCpTarUri(f.uri)
+                    "CSC" -> setCscTarUri(f.uri)
+                    "USERDATA" -> setUserdataTarUri(f.uri)
+                }
+            }
+            for (s in skipped) appendLog("Auto-map: skipped duplicate $s")
+            val unmatched = files.size - picked.size - skipped.size
+            if (unmatched > 0) appendLog("Auto-map: $unmatched other file(s) in the folder did not match any slot.")
+        }
+    }
+
+    /** Maps a firmware file name to its Odin slot, or null when the file is not a flashable
+     *  package. Matches Samsung's official archive names (BL_Axxx_..., AP_Axxx_..., CP_Axxx_...,
+     *  CSC_Axxx_..., HOME_CSC_Axxx_..., USERDATA_...) plus bare names like BL.tar / AP.tar.md5 /
+     *  userdata.img. Legacy Odin slot aliases (PDA/PHONE) are accepted too. */
+    private fun odinSlotForFileName(fileName: String): String? {
+        val lower = fileName.lowercase()
+        val flashable = lower.endsWith(".tar.md5") || lower.endsWith(".tar") ||
+            lower.endsWith(".img") || lower.endsWith(".md5") || lower.endsWith(".bin")
+        if (!flashable) return null
+        val tokens = lower.substringBeforeLast('.').split('_', '-', '.', ' ')
+        return when (tokens.firstOrNull()) {
+            "home" -> "CSC" // HOME_CSC_... : same CSC slot, but keeps user data on flash
+            "bl", "bootloader" -> "BL"
+            "ap", "pda" -> "AP"
+            "cp", "modem", "phone" -> "CP"
+            "csc" -> "CSC"
+            "userdata", "data" -> "USERDATA"
+            else -> null
+        }
+    }
+
     // Bumped every time a new file is picked for a slot; a scan captures its own number at
     // launch and checks it against this map to tell whether it has been superseded.
     private val scanGeneration = HashMap<String, Int>()
