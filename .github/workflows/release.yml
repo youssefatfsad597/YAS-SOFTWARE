@@ -118,9 +118,24 @@ jobs:
       - name: Normalize APK + sign with apksigner (reproducible SHA-256)
         run: |
           set -e
+          # Pinned, not "whatever the runner happens to have installed": the hosted
+          # runner image's pre-installed build-tools version changes over time, and an
+          # unpinned pick here would make the SAME source + SAME keystore produce a
+          # DIFFERENT APK (different zipalign/apksigner build) on two runs weeks apart --
+          # the one remaining way the file SHA-256 could drift after the ZIP-timestamp
+          # normalization above. Bump this only deliberately, together with the other
+          # pinned tool versions in this workflow.
+          BT_VER="34.0.0"
           BT_DIR="$ANDROID_HOME/build-tools"
-          BT_VER=$(ls "$BT_DIR" | sort -V | tail -n1)
           BT="$BT_DIR/$BT_VER"
+          if [ ! -d "$BT" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$SDKMANAGER" ]; then
+              SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 2 -name sdkmanager | head -n1)
+            fi
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "build-tools;$BT_VER"
+          fi
           echo "Using build-tools: $BT (v$BT_VER)"
 
           for apk in app/build/outputs/apk/online/release/app-online-release-unsigned.apk \
