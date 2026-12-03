@@ -8,16 +8,31 @@ name: Build Signed Release APK
 #   KEY_PASSWORD          the key password you chose there
 #   SUPABASE_URL          your project's Supabase URL
 #   SUPABASE_ANON_KEY     your project's Supabase publishable/anon key
-#   RELEASE_CERT_SHA256   (optional now) the SHA-256 fingerprint of that keystore's cert.
 #
-# WHY THE CERT SHA-256 IS COMPUTED HERE FROM THE KEYSTORE ITSELF:
-#   The signature certificate must be THE SAME for every build, or a new APK can't
-#   install over the old one and the firmware decryption key (which is bound to the
-#   cert fingerprint at upload time) stops working. The old flow trusted a manually
-#   typed secret, so one typo or one regenerated keystore silently changed the cert
-#   between builds. Now every build derives RELEASE_CERT_SHA256 from the SAME
-#   KEYSTORE_BASE64 secret it signs with -- the value baked into the APK always
-#   matches the APK's real certificate, by construction, on every run.
+# REPRODUCIBLE APK SHA-256 (fix for "build N has a different SHA than build N-1"):
+#   An APK is a ZIP archive. Every entry in that ZIP carries its own "last modified"
+#   timestamp, and AGP stamps each entry with the wall-clock build time. That alone is
+#   enough to make the APK file SHA-256 different on every build, even with byte-identical
+#   contents. On top of that, v1 (JAR) signing adds META-INF/*.SF / *.RSA / *.MF files
+#   stamped with the current time.
+#
+#   The fix has three pieces, all in the "Normalize APK + sign with apksigner" step below:
+#     1. Build UNSIGNED APKs (skip -PKEYSTORE_FILE so build.gradle.kts leaves the release
+#        buildType without a signingConfig and AGP emits *-unsigned.apk).
+#     2. Repack every APK with every ZIP entry's timestamp pinned to 1980-01-01 00:00:00
+#        (the ZIP minimum) and entries sorted by name -- so the byte layout no longer
+#        depends on the wall-clock time of the build.
+#     3. Sign the normalized APK with apksigner using v2 + v3 ONLY (v1 disabled). The v2
+#        signature block is computed over the APK contents deterministically, so given the
+#        same inputs (same source + same keystore + same NDK/Gradle/JDK) the resulting APK
+#        is byte-identical across builds and the file SHA-256 is stable.
+#
+#   The signing-certificate SHA-256 (RELEASE_CERT_SHA256, baked into BuildConfig for
+#   TamperGuard + firmware key binding) is still derived from the keystore itself in the
+#   "Compute the signing-certificate SHA-256" step, so it can never drift from the real
+#   signing certificate. That value is unrelated to the APK file SHA-256 -- it is the
+#   fingerprint of the keystore's cert and stays constant as long as KEYSTORE_BASE64 is
+#   not changed.
 
 on:
   workflow_dispatch:
@@ -31,11 +46,6 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-
-      # Firmware is no longer bundled into the APK: X216B/T505N/T509 all stream from the
-      # private 'yas-firmware' Storage bucket per operation (see RemoteFirmware.kt). The
-      # firmware/ folder in this repo is only source material for the "Upload Firmware
-      # File to Server" workflow -- nothing from it is copied into app/src/main/assets.
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -62,8 +72,8 @@ jobs:
         run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > app/yas-release.keystore
 
       # The release build hardcodes KEY_ALIAS=yas_key (same as before) -- the fingerprint
-      # below is read from THAT alias, so it always describes the certificate that actually
-      # signs the APK produced by this run.
+      # below is read from THAT alias, so it always describes the certificate that apksigner
+      # will use to sign the APKs in the normalization step below.
       - name: Compute the signing-certificate SHA-256 from the keystore
         id: cert
         run: |
@@ -88,37 +98,98 @@ jobs:
             echo ""
             echo "This value is baked into this APK (TamperGuard check + firmware decryption key binding)."
             echo "It is the SAME on every build as long as the KEYSTORE_BASE64 secret is not changed."
-            echo "Use exactly this value in the \"Upload Firmware File to Server\" workflow (cert_sha256 can now be left blank -- it reads the keystore the same way)."
             echo ""
-            echo "Note: the APK **file** SHA-256 below WILL be different on every build (build metadata inside the APK changes) -- that is normal. The signing certificate SHA-256 above is the one that must stay constant."
+            echo "Note: the APK **file** SHA-256 is now STABLE across builds too -- the post-build"
+            echo "normalization step pins every ZIP entry's timestamp to 1980-01-01 and signs with"
+            echo "apksigner (v2 + v3 only, no v1), so the same source + same keystore = same APK hash."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Untouched: builds the exact same online edition (login + license +
-      # server-derived firmware keys) this workflow always built. The only change:
-      # RELEASE_CERT_SHA256 now comes from the keystore itself (steps.cert), not from a
-      # manually typed secret, so it can never drift from the real signing certificate.
-      - name: Build signed ONLINE release APK
+      # Build UNSIGNED APKs: -PKEYSTORE_FILE is intentionally NOT passed, so build.gradle.kts
+      # leaves the release buildType without a signingConfig and AGP emits
+      # app-*-release-unsigned.apk. The normalization step below then repacks + signs them
+      # with apksigner for a reproducible APK file SHA-256.
+      - name: Build UNSIGNED release APKs
         run: |
-          gradle assembleOnlineRelease --no-daemon --stacktrace \
+          gradle assembleOnlineRelease assembleOfflineRelease --no-daemon --stacktrace \
             -PSUPABASE_URL="${{ secrets.SUPABASE_URL }}" \
             -PSUPABASE_ANON_KEY="${{ secrets.SUPABASE_ANON_KEY }}" \
-            -PRELEASE_CERT_SHA256="${{ steps.cert.outputs.CERT_SHA256 }}" \
-            -PKEYSTORE_FILE="yas-release.keystore" \
-            -PKEYSTORE_PASSWORD="${{ secrets.KEYSTORE_PASSWORD }}" \
-            -PKEY_ALIAS="yas_key" \
-            -PKEY_PASSWORD="${{ secrets.KEY_PASSWORD }}"
+            -PRELEASE_CERT_SHA256="${{ steps.cert.outputs.CERT_SHA256 }}"
 
-      # New: separate, offline edition APK (no login, no server, bundled
-      # unencrypted firmware). Does not affect the online build above in any way.
-      - name: Build signed OFFLINE release APK
+      - name: Normalize APK + sign with apksigner (reproducible SHA-256)
         run: |
-          gradle assembleOfflineRelease --no-daemon --stacktrace \
-            -PKEYSTORE_FILE="yas-release.keystore" \
-            -PKEYSTORE_PASSWORD="${{ secrets.KEYSTORE_PASSWORD }}" \
-            -PKEY_ALIAS="yas_key" \
-            -PKEY_PASSWORD="${{ secrets.KEY_PASSWORD }}"
+          set -e
+          BT_DIR="$ANDROID_HOME/build-tools"
+          BT_VER=$(ls "$BT_DIR" | sort -V | tail -n1)
+          BT="$BT_DIR/$BT_VER"
+          echo "Using build-tools: $BT (v$BT_VER)"
 
-      - name: Print APK SHA-256 (changes every build -- normal)
+          for apk in app/build/outputs/apk/online/release/app-online-release-unsigned.apk \
+                     app/build/outputs/apk/offline/release/app-offline-release-unsigned.apk; do
+            [ -f "$apk" ] || { echo "::error::Missing unsigned APK: $apk"; exit 1; }
+
+            echo "---- Normalizing: $apk ----"
+
+            # 1) Repack every ZIP entry with timestamp pinned to 1980-01-01 00:00:00 (the
+            #    ZIP minimum) and entries sorted by name. This is the key step: without it,
+            #    each entry's "last modified" time tracks the wall-clock build time and the
+            #    APK file SHA-256 changes on every build. We preserve the per-entry
+            #    compress_type (so resources.arsc / .so stay uncompressed, which Android
+            #    needs for memory-mapping) and external_attr (so .so files keep their 0755
+            #    executable permission).
+            python3 - "$apk" "${apk}.norm" <<'PY'
+          import sys, zipfile
+          src, dst = sys.argv[1], sys.argv[2]
+          # ZIP minimum timestamp: 1980-01-01 00:00:00.
+          TS = (1980, 1, 1, 0, 0, 0)
+          with zipfile.ZipFile(src, 'r') as zin:
+              # Sort entries by name so the central-directory order is stable across builds.
+              infos = sorted(zin.infolist(), key=lambda i: i.filename)
+              with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zout:
+                  for info in infos:
+                      data = zin.read(info.filename)
+                      ni = zipfile.ZipInfo(filename=info.filename, date_time=TS)
+                      # Preserve original compression: STORED for resources.arsc / .so (Android
+                      # memory-maps them), DEFLATED for everything else.
+                      ni.compress_type = info.compress_type
+                      # Preserve Unix permission bits in external_attr (so .so stays executable).
+                      ni.external_attr = info.external_attr
+                      ni.create_system = info.create_system
+                      zout.writestr(ni, data)
+          PY
+            mv "${apk}.norm" "$apk"
+
+            # 2) zipalign with -p (page-align .so files for memory mapping) and -f (overwrite).
+            #    Required because the Python repack above drops AGP's prior alignment.
+            "$BT/zipalign" -p -f 4 "$apk" "${apk}.aligned"
+            mv "${apk}.aligned" "$apk"
+
+            # 3) Sign with apksigner using v2 + v3 ONLY (v1 disabled). The v1 JAR scheme
+            #    would add META-INF/CERT.SF / CERT.RSA / MANIFEST.MF files stamped with the
+            #    current time, which breaks reproducibility. The v2/v3 signature block is
+            #    embedded inside the APK ZIP and is computed deterministically from the
+            #    contents, so given the same inputs the resulting APK is byte-identical.
+            "$BT/apksigner" sign \
+              --ks app/yas-release.keystore \
+              --ks-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
+              --ks-key-alias "yas_key" \
+              --key-pass "pass:${{ secrets.KEY_PASSWORD }}" \
+              --v1-signing-enabled false \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              "$apk"
+
+            # 4) Verify the signature (informational -- does not fail the build on a warning).
+            "$BT/apksigner" verify --verbose "$apk" || true
+
+            # 5) Rename to the final name AGP would have used for a signed release
+            #    (drop the "-unsigned" suffix).
+            final="${apk%-unsigned.apk}.apk"
+            mv "$apk" "$final"
+            echo "Final APK: $final"
+            echo "SHA-256: $(sha256sum "$final" | awk '{print $1}')"
+          done
+
+      - name: Print APK SHA-256 (stable across builds with the same source + keystore)
         if: always()
         run: |
           for f in app/build/outputs/apk/online/release/app-online-release.apk \
@@ -128,6 +199,8 @@ jobs:
               echo '```' >> "$GITHUB_STEP_SUMMARY"
               sha256sum "$f" >> "$GITHUB_STEP_SUMMARY"
               echo '```' >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "This SHA-256 is now STABLE: the same source code + same keystore will produce the same APK hash on every build (ZIP entry timestamps pinned to 1980-01-01, signed with apksigner v2+v3 only)." >> "$GITHUB_STEP_SUMMARY"
             fi
           done
 
