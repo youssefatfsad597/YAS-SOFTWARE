@@ -9,6 +9,9 @@ name: Upload Firmware File to Server
 #   SUPABASE_SERVICE_ROLE_KEY    Project Settings -> API -> service_role (SECRET -- this
 #                                 key bypasses every RLS policy in the project; never put
 #                                 it in app/build.gradle.kts or any client-side code)
+#   KEYSTORE_BASE64              (recommended) the same keystore secret release.yml uses --
+#                                 leaving cert_sha256 blank then auto-encrypts the firmware
+#                                 for EXACTLY the certificate every release APK is signed with.
 #
 # The plaintext firmware file itself is NEVER committed to git. Give either:
 #   - firmware_url: a direct HTTPS download link (works from any host that serves the
@@ -39,8 +42,7 @@ on:
         description: "e.g. X216B (optional)"
         required: false
       cert_sha256:
-        description: "Lowercase hex SHA-256 of your RELEASE signing cert (leave blank to use the debug cert, for testing only)"
-        required: false
+        description: "Leave BLANK (recommended) = auto-read the release keystore's real fingerprint. Type 'debug' for the committed debug keystore (testing only). Or paste a full hash to override."
 
 jobs:
   upload:
@@ -48,6 +50,53 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      # WHY THIS STEP EXISTS: the firmware encryption key is bound to the signing
+      # certificate's SHA-256 (tools/upload_firmware.py encrypts with it; FirmwareCipher
+      # re-derives the same key at runtime from the APK's REAL certificate). If this value
+      # drifts from one upload to the next, the firmware stops decrypting in the app -- the
+      # exact "SHA is different every build" failure. So: blank input = the fingerprint is
+      # computed here from the SAME KEYSTORE_BASE64 secret release.yml signs every APK with.
+      # Same keystore -> same fingerprint -> the firmware always decrypts in every build.
+      - name: Resolve the certificate SHA-256 for encryption
+        id: cert
+        run: |
+          set -e
+          INPUT_HASH=$(echo "${{ inputs.cert_sha256 }}" | xargs)
+          INPUT_NORM=$(echo "$INPUT_HASH" | tr '[:upper:]' '[:lower:]' | tr -d ':' | tr -d ' ')
+          if [ "$INPUT_NORM" = "debug" ]; then
+            FULL=$(keytool -list -v -keystore app/debug.keystore -storepass android)
+            HASH=$(echo "$FULL" | grep "SHA256:" | head -n1 | sed 's/.*SHA256: //' | tr -d ':' | tr '[:upper:]' '[:lower:]')
+            echo "Using the committed DEBUG keystore fingerprint (testing only)."
+          elif [ -n "$INPUT_NORM" ]; then
+            HASH="$INPUT_NORM"
+            echo "Using the manually provided fingerprint (override)."
+          elif [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > /tmp/yas-release.keystore
+            FULL=$(keytool -list -v -keystore /tmp/yas-release.keystore -alias "yas_key" -storepass "${{ secrets.KEYSTORE_PASSWORD }}")
+            HASH=$(echo "$FULL" | grep "SHA256:" | head -n1 | sed 's/.*SHA256: //' | tr -d ':' | tr '[:upper:]' '[:lower:]')
+            rm -f /tmp/yas-release.keystore
+            echo "Auto-read the RELEASE keystore fingerprint from the KEYSTORE_BASE64 secret."
+          else
+            echo "::error::cert_sha256 is blank and no KEYSTORE_BASE64 secret is set. Set the KEYSTORE_BASE64 secret (same one release.yml uses) or paste a cert_sha256 value."
+            exit 1
+          fi
+          if [ -z "$HASH" ]; then
+            echo "::error::Could not read a SHA-256 fingerprint (check KEYSTORE_PASSWORD / KEY_ALIAS and the keystore file)."
+            exit 1
+          fi
+          echo "CERT_SHA256=$HASH" >> "$GITHUB_OUTPUT"
+          echo "## Cert SHA-256 used to encrypt this upload" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "$HASH" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "This must equal the RELEASE_CERT_SHA256 printed by the release build's summary (same keystore = same value). Firmware encrypted for a different certificate will NOT decrypt in the app." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -82,9 +131,8 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
           set -e
-          ARGS=(--file /tmp/firmware_plaintext.bin --slug "${{ inputs.slug }}" --display-name "${{ inputs.display_name }}")
+          ARGS=(--file /tmp/firmware_plaintext.bin --slug "${{ inputs.slug }}" --display-name "${{ inputs.display_name }}" --cert-sha256 "${{ steps.cert.outputs.CERT_SHA256 }}")
           if [ -n "${{ inputs.device_model }}" ]; then ARGS+=(--device-model "${{ inputs.device_model }}"); fi
-          if [ -n "${{ inputs.cert_sha256 }}" ]; then ARGS+=(--cert-sha256 "${{ inputs.cert_sha256 }}"); fi
           python3 tools/upload_firmware.py "${ARGS[@]}"
 
       - name: Clean up local copy
