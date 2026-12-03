@@ -1195,8 +1195,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             hasMtp || hasModem -> runTask("Auto Read Info (on connect)", skipServerCheck = true) {
                 // The MTP / modem stack needs a moment after enumeration (same reason the
                 // manual read waits after the permission grant); without this the first
-                // auto-read comes back half-empty.
-                delay(700)
+                // auto-read comes back half-empty. This is longer than the old 700ms: a
+                // manual "Read Info" press naturally happens a second or two after the
+                // cable goes in (the user has to notice the device, open the tab, tap the
+                // button), by which point the modem port is already warm -- the silent
+                // auto-read fires right on the enumeration event, so it needs its own
+                // extra settle time to see the same thing "Read Info" sees (IMEI included).
+                delay(1500)
                 performFullDeviceInfoRead()
             }
             hasAdb -> runTask("Auto Read Info (on connect)", skipServerCheck = true) {
@@ -3785,9 +3790,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                         var at: Map<String, String> = atTry
                         // The modem port is often not ready on the very first query, and IMEI was
                         // the field most often lost that way ("Unavailable" even though the device
-                        // did have one). One small second pass over JUST the IMEI-bearing
+                        // did have one). Two small extra passes over JUST the IMEI-bearing
                         // commands -- instead of re-running all 15 commands up to 3 times like
-                        // the old loop -- keeps that safety while costing ~1s instead of ~10s.
+                        // the old loop -- keep that safety while costing well under a second more
+                        // in the common case. The second pass only fires if the first retry also
+                        // came back empty, which is mainly the cold-start auto-read right after
+                        // enumeration (a manual "Read Info" press almost always succeeds on the
+                        // first try since the port has had more time to warm up by then).
                         if (extractImeis(at).isEmpty()) {
                             delay(250)
                             val retry = runCatching {
@@ -3795,6 +3804,16 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             }.getOrDefault(emptyMap())
                             if (retry.isNotEmpty()) {
                                 atTry = atTry + retry
+                                at = atTry
+                            }
+                        }
+                        if (extractImeis(at).isEmpty()) {
+                            delay(600)
+                            val retry2 = runCatching {
+                                AtCommandTransport(context).use { it.queryReadOnly(dev, imeiCmds) }
+                            }.getOrDefault(emptyMap())
+                            if (retry2.isNotEmpty()) {
+                                atTry = atTry + retry2
                                 at = atTry
                             }
                         }
