@@ -1201,7 +1201,10 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             }
             hasAdb -> runTask("Auto Read Info (on connect)", skipServerCheck = true) {
                 delay(700)
-                readAdbInfoInternal()
+                // Silent on-connect read: never pop the USB-debugging permission dialog here.
+                // If this device was already authorized earlier, the read still succeeds
+                // instantly; otherwise it just waits for the user to press "Read ADB Info".
+                readAdbInfoInternal(allowPermissionPrompt = false)
             }
         }
     }
@@ -3673,20 +3676,41 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     fun readMtpInfo() {
         runTask("Reading MTP Device Info") {
-            performFullDeviceInfoRead()
+            // The user pressed the button and is watching the screen, so this is exactly
+            // the case the ADB "Allow USB debugging?" prompt is meant for: give it the
+            // full wait (same window as the dedicated "Read ADB Info" button), not the
+            // short one the silent auto-connect pass uses.
+            performFullDeviceInfoRead(fullAdbWait = true)
         }
     }
 
     /**
      * Reads SN / IMEI / model / firmware / storage over MTP + the AT (modem) port -- exactly
      * what the "Read Info" button does -- and publishes it to the Device Info panel. Returns the
-     * resolved serial ("" if none could be read).
+     * resolved serial ("" if none could be read). AT is always the primary source for every
+     * field; ADB is only ever consulted as a last-resort IMEI fallback (see below), never to
+     * read the rest of the identity.
      *
      * Shared by [readMtpInfo] and the Change Serial / Change CSC flows: both of those run this
      * same background read first, so the device's current identity is already on screen (and
      * passed into the prompt) by the time the user is asked for the new value.
+     *
+     * [fullAdbWait]: true = wait the full window (20s, same as the dedicated "Read ADB Info"
+     * button) for the ADB IMEI fallback below, because a human pressed a button and is
+     * watching the screen for the "Allow USB debugging?" prompt -- this is also the only case
+     * allowed to pop that prompt (and the USB permission dialog) at all. false (the default,
+     * used by the silent on-connect auto-read in [maybeAutoReadInfo] and by the Change Serial /
+     * CSC flows) = never prompt: the ADB fallback only fires if the device was already
+     * authorized earlier, otherwise info stays AT-only with no popup and no wait. This whole
+     * read runs under [runTask], which
+     * holds [EdlUiState.isBusy] for its entire duration and blocks every other action in the
+     * app while isBusy is true -- so waiting the full 20-60s here on every silent auto-connect
+     * would freeze the whole UI for up to a minute on any device without a working modem port,
+     * not just look slow. The in-app help (DEVICE IDENTITY panel, "IMEI ظهر Unavailable؟")
+     * already documents this split: the automatic pass is a quick best-effort try, and
+     * pressing "Read Info" again (or "Read ADB Info") is the deliberate full-length retry.
      */
-    private suspend fun performFullDeviceInfoRead(): String {
+    private suspend fun performFullDeviceInfoRead(fullAdbWait: Boolean = false): String {
         // Information reads are silent on purpose: the result goes to the Device Info panel only.
         // On failure the PREVIOUS read info stays on screen untouched (info persistence policy):
         // only the console explains why the new read produced nothing.
@@ -3873,7 +3897,22 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             val prevQuiet = quietInfoRead
                             quietInfoRead = true
                             try {
-                                if (adbClient.connect()) {
+                                // fullAdbWait (readMtpInfo / manual "Read Info") = 20s, same
+                                // window as the dedicated "Read ADB Info" button, because a
+                                // human is watching the screen for the "Allow" prompt. The
+                                // silent on-connect auto-read passes fullAdbWait = false:
+                                // allowPermissionPrompt is also false then, so this never pops
+                                // the USB-debugging dialog on a bare connect -- it only
+                                // succeeds instantly if the device was already authorized by
+                                // an earlier explicit ADB action, otherwise info stays
+                                // AT-only. fullAdbWait = true (the manual "Read Info" / "Read
+                                // ADB Info" button) is an explicit user action, so it is
+                                // allowed to prompt and gets the full 20s window.
+                                if (adbClient.connect(
+                                        authWaitSeconds = if (fullAdbWait) 20 else 4,
+                                        allowPermissionPrompt = fullAdbWait
+                                    )
+                                ) {
                                     // Both ADB-side IMEI sources are normalized through normalizeImeis()
                                     // so the SV byte is stripped the same way as the modem-port reads
                                     // (service call iphonesubinfo returns IMEISV on some firmware, and
@@ -4303,20 +4342,28 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  and reads basic build/device properties via 'getprop'. */
     fun readAdbInfo() {
         runTask("Reading ADB Device Info") {
-            readAdbInfoInternal()
+            // Explicit button press: this IS the user asking for an ADB read, so the
+            // permission / on-device "Allow USB debugging" prompt is expected here.
+            readAdbInfoInternal(allowPermissionPrompt = true)
         }
     }
 
     /** The ADB identity-read body, shared by the manual "Read Info" button and the automatic
-     *  read that runs when a device with USB debugging is connected. */
-    private suspend fun readAdbInfoInternal() {
+     *  read that runs when a device with USB debugging is connected.
+     *  [allowPermissionPrompt]: false for the silent auto-read on connect -- see
+     *  [AdbClient.connect]. That call stays silent unless the device was already authorized. */
+    private suspend fun readAdbInfoInternal(allowPermissionPrompt: Boolean = true) {
         quietInfoRead = true
-        // 20 s authorization window: enough for the operator to tap "Allow" when the auto
-        // read fires on a freshly connected tablet, short enough that a silent cable-scan
-        // never blocks the app for a full minute.
-        if (!adbClient.connect(authWaitSeconds = 20)) {
-            // Keep the previously read info on screen (persistence policy); console explains.
-            appendLog("ADB Read Info failed: could not connect. Enable USB Debugging and accept the prompt on the device.")
+        // 20 s authorization window: enough for the operator to tap "Allow" when this runs
+        // from an explicit button press; moot when allowPermissionPrompt is false since that
+        // path returns immediately instead of waiting.
+        if (!adbClient.connect(authWaitSeconds = 20, allowPermissionPrompt = allowPermissionPrompt)) {
+            if (allowPermissionPrompt) {
+                // Keep the previously read info on screen (persistence policy); console explains.
+                appendLog("ADB Read Info failed: could not connect. Enable USB Debugging and accept the prompt on the device.")
+            }
+            // Silent auto-read: no log, no popup -- the device just wasn't already
+            // authorized, nothing to report. The user can press "Read ADB Info" to authorize.
             _uiState.update { it.copy(adbConnected = false) }
             return
         }
@@ -4355,7 +4402,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
             val summary = buildString {
                 appendLine("Model: ${p("ro.product.manufacturer")} ${p("ro.product.model")} (${p("ro.product.name")})")
-                appendLine("Device: ${p("ro.product.device")} | Platform: ${p("ro.board.platform")}")
+                appendLine("Device: ${p("ro.product.device")}")
+                appendLine("Platform: ${p("ro.board.platform")}")
                 appendLine("Android: ${p("ro.build.version.release")} (SDK ${p("ro.build.version.sdk")})")
                 appendLine("Security Patch: ${p("ro.build.version.security_patch")}")
                 appendLine("IMEI: ${imei ?: "Unavailable (Wi-Fi only or restricted)"}")
