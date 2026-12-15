@@ -148,6 +148,12 @@ class AtCommandTransport(private val context: Context) : Closeable {
         // resort, but still far short of the old 8s.
         const val POWRESET_DETACH_WAIT_MS = 2000L
         private const val READ_BUF = 256
+        // Read Info: AT+DEVCONINFO is slow and long. These are patient on purpose (the old read
+        // gave up after ~0.5 s of silence and cut the answer off before IMEI) -- but in the
+        // normal case the modem answers in well under a second, so patience costs nothing.
+        private const val DEVCONINFO_FIRST_BYTE_MS = 4500
+        private const val DEVCONINFO_IDLE_MS = 900
+        private const val DEVCONINFO_ATTEMPTS = 3
 
         // Remembers which USB interface answered AT commands last time, per physical device,
         // so a repeat "Read Info" / CSC / serial call doesn't re-probe every candidate
@@ -346,6 +352,167 @@ class AtCommandTransport(private val context: Context) : Closeable {
             conn.close()
         }
         return result
+    }
+
+    // =====================================================================================
+    //  Robust identity read (Read Info)
+    //
+    //  Why the old read was flaky: [exchange] gave up after ~0.5 s of silence. Samsung's
+    //  AT+DEVCONINFO answer is long, is produced slowly, and arrives in several USB chunks --
+    //  and IMEI / UN / PN / CON / LOCK / LIMIT / SDP / HVID sit at the END of it. A reply cut
+    //  off in the middle therefore looked like "IMEI unavailable" or "half the fields missing",
+    //  and the retry loop just re-ran the same too-impatient read. The functions below instead
+    //    * wait up to [DEVCONINFO_FIRST_BYTE_MS] for the first byte and keep reading until the
+    //      modem's own terminator (OK / #OK# / ERROR / #NG#) shows the reply is WHOLE;
+    //    * re-ask only while the reply is known to be incomplete, and merge the attempts;
+    //    * skip the backup IMEI commands (CGSN / GSN / IMEINUM) when DEVCONINFO already
+    //      carried the IMEI, and stop asking optional commands once the port goes quiet --
+    //      which is what makes the read short instead of long.
+    // =====================================================================================
+
+    /** One AT answer. [complete] = a terminator arrived, so the text is known to be whole. */
+    class AtReply(val text: String, val complete: Boolean, val gotData: Boolean)
+
+    private fun exchangeFull(
+        conn: UsbDeviceConnection, epIn: UsbEndpoint, epOut: UsbEndpoint, cmd: String,
+        firstByteMs: Int, idleMs: Int, hardCapMs: Int = 12000
+    ): AtReply {
+        // Throw away stale bytes so replies can never shift by one command.
+        val drain = ByteArray(READ_BUF)
+        var d = 0
+        while (d++ < 16 && conn.bulkTransfer(epIn, drain, drain.size, 80) > 0) { /* discard */ }
+
+        val bytes = (cmd + "\r\n").toByteArray(Charsets.US_ASCII)
+        if (conn.bulkTransfer(epOut, bytes, bytes.size, 2000) < 0) return AtReply("", false, false)
+
+        val sb = StringBuilder()
+        val buf = ByteArray(1024)
+        val start = System.nanoTime() / 1_000_000L
+        var lastData = start
+        var gotData = false
+        var complete = false
+        while (!complete) {
+            val now = System.nanoTime() / 1_000_000L
+            if (now - start >= hardCapMs || sb.length >= 16384) break
+            // Before the first byte we wait firstByteMs; afterwards we only give up after
+            // idleMs of silence (the modem pauses between chunks of a long reply).
+            val remaining = if (gotData) idleMs - (now - lastData) else firstByteMs - (now - start)
+            if (remaining <= 0) break
+            val n = conn.bulkTransfer(epIn, buf, buf.size, minOf(remaining, 200L).toInt().coerceAtLeast(20))
+            if (n > 0) {
+                sb.append(String(buf, 0, n, Charsets.US_ASCII))
+                gotData = true
+                lastData = System.nanoTime() / 1_000_000L
+                val lastLine = sb.toString().replace("\r", "\n").lines().map { it.trim() }.lastOrNull { it.isNotEmpty() }.orEmpty()
+                if (isAtTerminator(lastLine)) complete = true
+            }
+        }
+        val lines = sb.toString().replace("\r", "\n").lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "OK" && it != "#OK#" }
+            .map { line -> if (line.startsWith(cmd, ignoreCase = true)) line.substring(cmd.length).trim() else line }
+            .filter { !it.equals(cmd, ignoreCase = true) && it.isNotEmpty() }
+        return AtReply(lines.joinToString("\n"), complete, gotData)
+    }
+
+    /** Number of KEY(value) pairs in a DEVCONINFO answer = how much of it actually arrived. */
+    private fun devConPairCount(text: String): Int =
+        Regex("[A-Z0-9_]+\\([^)]*\\)").findAll(text).count()
+
+    private fun devConHasImei(text: String): Boolean =
+        Regex("IMEI[A-Z0-9_]*\\(\\s*[0-9][0-9;, ]{12,}").containsMatchIn(text)
+
+    /**
+     * Reads everything Read Info needs over the modem port, in ONE USB session, and returns
+     * command -> reply (same shape [queryReadOnly] returns, so the callers' parsing is unchanged).
+     * Read-only: no command here changes anything on the device.
+     *
+     * An empty map means no interface answered at all (port not ready / no modem port in this
+     * USB mode); the caller decides whether to try again later.
+     */
+    suspend fun queryIdentity(device: UsbDevice): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+        if (!ensurePermission(device)) return result
+        val conn = usbManager.openDevice(device) ?: return result
+        try {
+            for (intf in candidateInterfaces(device)) {
+                if (!conn.claimInterface(intf, true)) continue
+                try {
+                    val epIn = runCatching { bulkIn(intf) }.getOrNull() ?: continue
+                    val epOut = runCatching { bulkOut(intf) }.getOrNull() ?: continue
+                    assertControlLines(conn, intf)
+
+                    // Wake-up probe: ANY byte back means an AT parser is listening here. Two tries
+                    // because the first AT right after open is the one most often lost; a wrong
+                    // interface still costs only ~1 s.
+                    var alive = false
+                    for (i in 0 until 2) {
+                        val p = exchangeFull(conn, epIn, epOut, "AT", firstByteMs = if (i == 0) 450 else 700, idleMs = 150)
+                        if (p.gotData) { alive = true; break }
+                        kotlinx.coroutines.delay(120)
+                    }
+                    if (!alive) continue
+
+                    collectIdentity(conn, epIn, epOut, result)
+                    if (result.isNotEmpty()) rememberGoodInterface(device, intf)
+                } finally {
+                    runCatching { conn.releaseInterface(intf) }
+                }
+                if (result.isNotEmpty()) break
+            }
+        } finally {
+            conn.close()
+        }
+        return result
+    }
+
+    private suspend fun collectIdentity(
+        conn: UsbDeviceConnection, epIn: UsbEndpoint, epOut: UsbEndpoint, out: MutableMap<String, String>
+    ) {
+        // ---- 1) AT+DEVCONINFO: model / serial / IMEI / versions / region / lock in one answer ----
+        val parts = ArrayList<Pair<Int, String>>()
+        for (attempt in 0 until DEVCONINFO_ATTEMPTS) {
+            val r = exchangeFull(
+                conn, epIn, epOut, "AT+DEVCONINFO",
+                firstByteMs = DEVCONINFO_FIRST_BYTE_MS, idleMs = DEVCONINFO_IDLE_MS
+            )
+            if (r.text.isNotBlank() && !isRejected(r.text)) parts.add(devConPairCount(r.text) to r.text)
+            // Whole answer (or an explicit rejection) = asking again cannot change anything.
+            if (r.complete) break
+            // Total silence = this firmware does not implement it; a second wait won't help.
+            if (!r.gotData) break
+            // A partial answer = the modem was still talking: ask again after a short pause.
+            kotlinx.coroutines.delay(350L * (attempt + 1))
+        }
+        if (parts.isNotEmpty()) {
+            // Weakest first, so when the attempts are glued together the most complete one wins
+            // wherever the same KEY(value) appears twice; keys only the weaker one had are kept.
+            out["AT+DEVCONINFO"] = parts.sortedBy { it.first }.joinToString("\n") { it.second }
+        }
+        val devRaw = out["AT+DEVCONINFO"].orEmpty()
+
+        // ---- 2) Optional commands. Stop asking once the port has gone quiet twice in a row. ----
+        var silent = 0
+        fun ask(cmd: String, firstByteMs: Int = 1500, idleMs: Int = 350): String {
+            if (silent >= 2) return ""
+            val r = exchangeFull(conn, epIn, epOut, cmd, firstByteMs, idleMs)
+            if (!r.gotData) silent++ else silent = 0
+            if (r.text.isNotBlank() && !isRejected(r.text)) { out[cmd] = r.text; return r.text }
+            return ""
+        }
+
+        // Backup IMEI sources, only when DEVCONINFO did not carry one.
+        if (!devConHasImei(devRaw)) {
+            for (cmd in listOf("AT+CGSN", "AT+GSN", "AT+IMEINUM")) {
+                val reply = ask(cmd, firstByteMs = 2000, idleMs = 400)
+                if (Regex("[0-9]{14,}").containsMatchIn(reply)) break
+            }
+        }
+        if (!Regex("MN\\(\\s*[^)\\s]").containsMatchIn(devRaw)) ask("AT+CGMM")
+        ask("AT+CGMI")
+        ask("AT+CGMR")
+        ask("AT+VERSNAME=3,2,3")
+        ask("AT+PRECONFG=1,0")
     }
 
     /** Sends exactly one AT command the caller supplies (used by the "Custom AT Command"
