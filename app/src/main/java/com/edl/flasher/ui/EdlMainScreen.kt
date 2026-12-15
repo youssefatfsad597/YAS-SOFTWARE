@@ -692,8 +692,44 @@ private fun parseInfoBlocks(text: String): List<InfoItem> = text.lines().mapNotN
 private fun parseInfoFields(text: String): List<Pair<String, String>> =
     parseInfoBlocks(text)
         .filterIsInstance<InfoItem.Field>()
-        .filter { it.value.isNotBlank() }
+        .filter { isRealInfoValue(it.value) }
         .map { it.key to it.value }
+
+private val INFO_JUNK_VALUES = setOf("-", "--", "\u2014", "na", "n/a", "null", "(null)", "unknown", "unavailable", "undefined")
+
+/** False for a value the device did not really return ("", "-", "NA", "null", "Unknown",
+ *  "Unavailable ..."): such a row is never drawn. */
+private fun isRealInfoValue(v: String): Boolean {
+    val t = v.trim().lowercase()
+    return t.isNotEmpty() && t !in INFO_JUNK_VALUES && !t.startsWith("unavailable")
+}
+
+/** One titled group of info rows (title == null for rows that come before any section header). */
+private data class InfoGroup(val title: String?, val items: List<InfoItem>) {
+    val fieldCount: Int get() = items.count { it is InfoItem.Field }
+}
+
+/** Parses the info text, drops every row whose value was not really read, and drops every
+ *  section that is left without rows -- so a field that could not be read leaves no empty row
+ *  and no empty heading behind, and the remaining rows stay neatly grouped. */
+private fun groupInfo(text: String): List<InfoGroup> {
+    val groups = ArrayList<InfoGroup>()
+    var title: String? = null
+    var current = ArrayList<InfoItem>()
+    fun flush() {
+        if (current.isNotEmpty()) groups.add(InfoGroup(title, current))
+        current = ArrayList()
+    }
+    for (item in parseInfoBlocks(text)) {
+        when (item) {
+            is InfoItem.Section -> { flush(); title = item.title }
+            is InfoItem.Field -> if (isRealInfoValue(item.value)) current.add(item)
+            is InfoItem.Note -> current.add(item)
+        }
+    }
+    flush()
+    return groups
+}
 
 private fun logColor(line: String): Color = when {
     line.contains("ERROR", ignoreCase = true) || line.contains("FAILED", ignoreCase = true) -> Yas.DangerText
@@ -1462,7 +1498,7 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
     fun find(vararg keys: String): String? =
         fields.firstOrNull { f -> keys.any { k -> f.first.equals(k, ignoreCase = true) } }
             ?.second
-            ?.takeIf { it.isNotBlank() && it != "-" }
+            ?.takeIf { isRealInfoValue(it) }
 
     // Read info PERSISTS until a new read replaces it: unplugging the cable or switching
     // USB modes no longer hides it. The "Last read" row and the SAVED badge tell the user
@@ -1480,9 +1516,11 @@ private fun DeviceInspector(state: EdlUiState, modifier: Modifier = Modifier) {
     val imeis = if (!readInfoDone) emptyList() else state.infoImei.lines().map { it.trim() }.filter { it.isNotEmpty() }
     val firmware = listOf(
         "AP / PDA" to find("AP / PDA", "PDA"),
+        "CSC ver" to find("CSC version"),
+        "CP" to find("CP"),
         "Bootloader" to find("Bootloader"),
         "Baseband" to find("Baseband"),
-        "CSC" to find("CSC"),
+        "CSC" to find("Sales code (CSC)", "CSC"),
         "Android" to find("Android"),
         "Patch" to find("Security Patch"),
         "Build ID" to find("Build ID")
@@ -3878,47 +3916,94 @@ private fun T505NTab(
 //  Tab 6 : MTP / ADB utilities
 // =====================================================================================
 
+/** Rows whose value the operator is most likely to need are drawn a little stronger. */
+private fun isKeyInfoRow(key: String): Boolean =
+    key.startsWith("IMEI", ignoreCase = true) || key.startsWith("Serial", ignoreCase = true) ||
+        key.equals("Model", ignoreCase = true)
+
 @Composable
 private fun InfoGrid(text: String) {
-    val items = remember(text) { parseInfoBlocks(text) }
-    SelectionContainer {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Yas.Bg, S6)
-                .border(1.dp, Yas.Border, S6)
-        ) {
-            items.forEachIndexed { i, item ->
-                when (item) {
-                    is InfoItem.Section -> YText(
-                        text = item.title.uppercase(),
-                        size = 10.sp,
-                        color = Yas.Muted,
-                        weight = FontWeight.Bold,
-                        spacing = 1.sp,
+    val context = LocalContext.current
+    val groups = remember(text) { groupInfo(text) }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        groups.forEach { group ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(S6)
+                    .background(Yas.Bg)
+                    .border(1.dp, Yas.Border, S6)
+            ) {
+                if (group.title != null) {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(Yas.SurfaceHi)
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                    is InfoItem.Field -> Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(if (i % 2 == 0) Color.Transparent else Yas.Surface)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        YText(item.key, size = 11.sp, mono = true, color = Yas.Muted, modifier = Modifier.width(120.dp))
-                        YText(item.value.ifBlank { "\u2014" }, size = 11.sp, mono = true, modifier = Modifier.weight(1f))
+                        Box(
+                            Modifier
+                                .width(3.dp)
+                                .height(12.dp)
+                                .background(Yas.Primary, RoundedCornerShape(2.dp))
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        YText(
+                            text = group.title.uppercase(),
+                            size = 10.sp,
+                            color = Yas.SkyText,
+                            weight = FontWeight.Bold,
+                            spacing = 1.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        YText("${group.fieldCount}", size = 9.sp, mono = true, color = Yas.Muted)
                     }
-                    is InfoItem.Note -> YText(
-                        text = item.text,
-                        size = 11.sp,
-                        color = Yas.TextSoft,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
+                    YDivider()
+                }
+                group.items.forEachIndexed { i, item ->
+                    if (i > 0) YDivider(Modifier.alpha(0.55f))
+                    when (item) {
+                        is InfoItem.Field -> {
+                            val strong = isKeyInfoRow(item.key)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(role = Role.Button) { copyToClipboard(context, item.key, item.value) }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                YText(
+                                    item.key,
+                                    size = 11.sp,
+                                    color = Yas.Muted,
+                                    weight = FontWeight.Medium,
+                                    modifier = Modifier.width(112.dp)
+                                )
+                                YText(
+                                    item.value,
+                                    size = 11.sp,
+                                    mono = true,
+                                    color = if (strong) Yas.SkyText else Yas.Text,
+                                    weight = if (strong) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        is InfoItem.Note -> YText(
+                            text = item.text,
+                            size = 11.sp,
+                            color = Yas.TextSoft,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                        is InfoItem.Section -> Unit
+                    }
                 }
             }
         }
@@ -3928,13 +4013,27 @@ private fun InfoGrid(text: String) {
 @Composable
 private fun InfoGridCard(title: String, subtitle: String, text: String) {
     val context = LocalContext.current
+    val groups = remember(text) { groupInfo(text) }
+    val total = groups.sumOf { it.fieldCount }
+    // "Copy all" copies exactly what is on screen (unreadable rows already removed).
+    val cleanText = remember(groups) {
+        groups.joinToString("\n\n") { g ->
+            (if (g.title != null) "[${g.title}]\n" else "") + g.items.joinToString("\n") { item ->
+                when (item) {
+                    is InfoItem.Field -> "${item.key}: ${item.value}"
+                    is InfoItem.Note -> item.text
+                    is InfoItem.Section -> ""
+                }
+            }
+        }
+    }
     YASCard(
         title = title,
-        subtitle = subtitle.ifBlank { null },
+        subtitle = subtitle.ifBlank { "$total fields \u00B7 tap a row to copy it" },
         trailing = {
             YASButton(
                 "Copy all",
-                { copyToClipboard(context, title, text) },
+                { copyToClipboard(context, title, cleanText) },
                 style = BtnStyle.Ghost,
                 compact = true
             )
@@ -4360,7 +4459,7 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 • الـ IMEI بس له استثناء: لو منفذ المودم مش موجود أو رد من غير IMEI، والجهاز شغال عليه USB Debugging، التطبيق بيحاول ياخد الـ IMEI (مش أي حاجة تانية) عن طريق ADB.
 • القراءة التلقائية عند التوصيل بتستنى على إذن ADB "Allow USB debugging?" لثواني معدودة بس (مش أكتر) -- عشان القراءة التلقائية ميّقفش التطبيق كله مستني دقيقة كاملة. لو الجهاز شريحتين بيظهروا: IMEI 1 و IMEI 2.
 • لو فاتك تدوس "Allow" في الوقت القصير ده، دوس "Read Info" تاني يدويًا: بيستنى وقت أطول (زي زرار "Read ADB Info" بالظبط) عشان يدّيك وقت كافي تدوس Allow.
-• لو ظهر "Unavailable" برضه: اتأكد إن وضع USB فيه MODEM (على سامسونج: اتصل بـ *#0808# واختار وضع فيه MODEM).
+• أي خانة الجهاز ملهاش قيمة ليها (أو القراءة ما جابتهاش) بتتشال من اللوحة خالص -- مفيش خانات فاضية ولا "Unavailable". لو الـ IMEI مش موجود: اتأكد إن وضع USB فيه MODEM (على سامسونج: اتصل بـ *#0808# واختار وضع فيه MODEM) ودوس "Read Info" تاني. سبب الرسالة بيتكتب في الكونسول.
 • الفيرموير بيظهر في صفوف منفصلة جوه اللوحة (AP / Bootloader / Baseband / CSC / Android / Security Patch)، وكل صف ليه زرار نسخ.
 """.trimIndent()
     ),
@@ -4658,7 +4757,7 @@ private val EXPLAIN_QA: List<ExplainQA> = listOf(
 """.trimIndent()
     ),
     ExplainQA(
-        "الـ IMEI ظهر Unavailable رغم إن الجهاز متوصل؟",
+        "الـ IMEI مش ظاهر في اللوحة رغم إن الجهاز متوصل؟",
         """
 1. اتأكد إن وضع USB على الجهاز فيه منفذ مودم: على سامسونج اتصل بـ *#0808# واختار وضع يحتوي على MODEM، وبعدين أعد التوصيل.
 2. جرب تدوس "Read Info" تاني -- المنفذ ساعات بيتأخر شوية بعد التوصيل.
@@ -5079,7 +5178,7 @@ private fun guideForTab(tab: Int): GuideData = when (tab) {
             "ADB: فعّل USB debugging -- دوس على Build number 7 مرات في About tablet، وبعدين Developer options.",
             "في رسالة Allow USB debugging? دوس Allow (وممكن Always allow)."
         ),
-        warnings = listOf("لو الـ IMEI ظهر Unavailable: على سامسونج اتصل بـ *#0808# واختار وضع فيه MODEM وبعدها أعد التوصيل.")
+        warnings = listOf("لو الـ IMEI مش ظاهر: على سامسونج اتصل بـ *#0808# واختار وضع فيه MODEM وبعدها أعد التوصيل.")
     )
     else -> GuideData(
         title = "الدليل",

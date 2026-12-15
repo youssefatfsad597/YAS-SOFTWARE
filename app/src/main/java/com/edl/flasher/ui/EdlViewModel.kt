@@ -3715,6 +3715,64 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      * already documents this split: the automatic pass is a quick best-effort try, and
      * pressing "Read Info" again (or "Read ADB Info") is the deliberate full-length retry.
      */
+    /** Rows of the Device Info panel, grouped in sections. A row whose value could not be read
+     *  (blank, "NA", "null", "Unknown", "Unavailable", "-" ...) is simply NEVER added, so the
+     *  panel only ever shows real, read values and a failed field leaves no empty box behind.
+     *  The first source that supplies a label wins, so callers add the best source first. */
+    private class IdentityRows {
+        private val sections = LinkedHashMap<String, LinkedHashMap<String, String>>()
+
+        fun put(section: String, label: String, value: String?) {
+            val v = value.orEmpty().replace(Regex("\\s+"), " ").trim()
+            if (!isUsable(v)) return
+            sections.getOrPut(section) { LinkedHashMap() }.putIfAbsent(label, v)
+        }
+
+        fun get(section: String, label: String): String = sections[section]?.get(label).orEmpty()
+
+        /** True when not a single readable row was collected. */
+        fun isEmpty(): Boolean = sections.values.all { it.isEmpty() }
+
+        /** Number of rows outside [section] (the USB descriptor rows are always present). */
+        fun countExcept(section: String): Int = sections.filterKeys { it != section }.values.sumOf { it.size }
+
+        /** "[Section]" header followed by "Label: value" lines -- the format the info grid parses. */
+        fun toText(): String = sections.entries
+            .filter { it.value.isNotEmpty() }
+            .joinToString("\n\n") { (title, rows) ->
+                "[$title]\n" + rows.entries.joinToString("\n") { "${it.key}: ${it.value}" }
+            }
+
+        companion object {
+            private val JUNK = setOf("-", "--", "\u2014", "na", "n/a", "null", "(null)", "unknown", "unavailable", "undefined", "none found")
+            fun isUsable(v: String): Boolean = v.isNotBlank() && v.lowercase() !in JUNK
+        }
+    }
+
+    /** One full modem-port read (see [AtCommandTransport.queryIdentity]) with the retries that
+     *  make a cold read reliable: the modem port is often not ready right after enumeration, and
+     *  an IMEI-less result used to be the most common symptom. Retries only fire when nothing
+     *  (or nothing useful) came back, so a healthy read stays a single short pass. */
+    private suspend fun readAtIdentity(dev: UsbDevice): Map<String, String> {
+        suspend fun once(): Map<String, String> = try {
+            AtCommandTransport(context).use { it.queryIdentity(dev) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            emptyMap()
+        }
+        var at = once()
+        if (at.isEmpty()) { delay(700); at = once() }
+        if (at.isEmpty()) { delay(1500); at = once() }
+        else if (!at.containsKey("AT+DEVCONINFO") && extractImeis(at).isEmpty()) {
+            // The port answered but the main identity command never did: one more full pass.
+            delay(500)
+            val retry = once()
+            if (retry.isNotEmpty()) at = at + retry
+        }
+        return at
+    }
+
     private suspend fun performFullDeviceInfoRead(fullAdbWait: Boolean = false): String {
         // Information reads are silent on purpose: the result goes to the Device Info panel only.
         // On failure the PREVIOUS read info stays on screen untouched (info persistence policy):
@@ -3726,259 +3784,192 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 appendLog("Read Info: no device found. Connect the phone by USB (MTP or a mode that includes MODEM).")
                 return ""
             }
-                val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
-                var serial = ""
-                val sections = ArrayList<String>()
-                val imeis = LinkedHashSet<String>()
-                for (listed in devices) {
-                    val sb = StringBuilder()
-                    val hadPermission = transport.hasPermission(listed)
-                    val granted = transport.ensurePermission(listed)
-                    // Right after the permission dialog the phone's MTP responder is still
-                    // settling: reading immediately is what made the FIRST read incomplete.
-                    // 250ms + the reader's own retry ladder is enough now (was 900ms).
-                    if (granted && !hadPermission) delay(250)
-                    // Use the freshest handle (the device may have re-enumerated meanwhile).
-                    val dev = usbManager.deviceList.values.firstOrNull { it.deviceName == listed.deviceName } ?: listed
-                    var model = ""
-                    var maker = ""
-                    var firmware = ""
-                    var usbSerial = ""
-                    var modemSerial = ""
-                    if (granted) {
-                        // Real device serial (USB serial-number descriptor) -- the source of truth.
-                        usbSerial = runCatching { dev.serialNumber }.getOrNull().orEmpty()
-                        maker = runCatching { dev.manufacturerName }.getOrNull().orEmpty()
-                        model = runCatching { dev.productName }.getOrNull().orEmpty()
-                        // Only real MTP devices are read over MTP (slow); modem-only modes skip straight to AT.
-                        val mtp = if (dev.deviceName in mtpNames) runCatching { MtpDeviceInfoReader.read(usbManager, dev) }.getOrNull() else null
-                        if (mtp != null) {
-                            if (mtp.manufacturer.isNotBlank()) maker = mtp.manufacturer
-                            if (mtp.model.isNotBlank()) model = mtp.model
-                            firmware = mtp.deviceVersion
-                            // NOTE: mtp.serial is intentionally NOT used to overwrite usbSerial --
-                            // on many Samsung devices it is a different, vendor-specific value,
-                            // not the real serial number.
-                            if (usbSerial.isBlank() && mtp.serial.isNotBlank()) usbSerial = mtp.serial
-                        }
-                    }
-                    // NOTE: storage capacity is intentionally NOT read here anymore. The old
-                    // GetStorageIDs/GetStorageInfo session re-opened the USB port a second time
-                    // and added several seconds to every read; nothing in the app consumes the
-                    // numbers, so the Device Info read no longer touches storage at all.
-                    // ---- Modem info over the phone's AT port (IMEI, serial, model, firmware, ...) ----
-                    var atText = ""
-                    if (granted) {
-                        // Command set = what the reference tool's ReadInfo actually uses
-                        // (docs/MTP_AT.md in github.com/SM-T509/Unisoc_T618_Source) plus the IMEI
-                        // fallbacks and two identity extras: AT+VERSNAME=3,2,3 carries the Android
-                        // / OS version (the reference tool's OS_VER source) and AT+PRECONFG=1,0
-                        // carries the Sales Code (CSC). DEVCONINFO carries IMEI / SN / model /
-                        // version / lock in ONE answer, CGSN/GSN/IMEINUM are the IMEI backups, and
-                        // CGMI/CGMM/CGMR cover maker / model / baseband. Every extra command pays
-                        // its own reply timeout, which is why the set stays this tight.
-                        val atCmds = listOf(
-                            "AT+DEVCONINFO",
-                            "AT+CGSN", "AT+GSN", "AT+IMEINUM",
-                            "AT+CGMI", "AT+CGMM", "AT+CGMR",
-                            "AT+VERSNAME=3,2,3", "AT+PRECONFG=1,0"
-                        )
-                        val imeiCmds = listOf("AT+DEVCONINFO", "AT+CGSN", "AT+GSN", "AT+IMEINUM")
-                        var atTry: Map<String, String> = runCatching {
-                            AtCommandTransport(context).use { it.queryReadOnly(dev, atCmds) }
-                        }.getOrDefault(emptyMap())
-                        var at: Map<String, String> = atTry
-                        // The modem port is often not ready on the very first query, and IMEI was
-                        // the field most often lost that way ("Unavailable" even though the device
-                        // did have one). Two small extra passes over JUST the IMEI-bearing
-                        // commands -- instead of re-running all 15 commands up to 3 times like
-                        // the old loop -- keep that safety while costing well under a second more
-                        // in the common case. The second pass only fires if the first retry also
-                        // came back empty, which is mainly the cold-start auto-read right after
-                        // enumeration (a manual "Read Info" press almost always succeeds on the
-                        // first try since the port has had more time to warm up by then).
-                        if (extractImeis(at).isEmpty()) {
-                            delay(250)
-                            val retry = runCatching {
-                                AtCommandTransport(context).use { it.queryReadOnly(dev, imeiCmds) }
-                            }.getOrDefault(emptyMap())
-                            if (retry.isNotEmpty()) {
-                                atTry = atTry + retry
-                                at = atTry
-                            }
-                        }
-                        if (extractImeis(at).isEmpty()) {
-                            delay(600)
-                            val retry2 = runCatching {
-                                AtCommandTransport(context).use { it.queryReadOnly(dev, imeiCmds) }
-                            }.getOrDefault(emptyMap())
-                            if (retry2.isNotEmpty()) {
-                                atTry = atTry + retry2
-                                at = atTry
-                            }
-                        }
-                        if (at.isEmpty()) {
-                            atText = "No modem port answered in this USB mode.\n" +
-                                "Some phones only expose it in a modem/diag USB configuration " +
-                                "(on some Samsung phones: dial *#0808# and pick a mode that includes MODEM)."
-                        } else {
-                            fun v(vararg keys: String): String {
-                                for (k in keys) {
-                                    val txt = at[k].orEmpty().lines()
-                                        .map { it.trim().replace(Regex("^\\+[A-Za-z]+:\\s*"), "") }
-                                        .filter { it.isNotEmpty() }
-                                        .joinToString(" | ")
-                                    if (txt.isNotBlank()) return txt
-                                }
-                                return ""
-                            }
-                            // Samsung AT+DEVCONINFO answers with KEY(value) pairs.
-                            val devRaw = at["AT+DEVCONINFO"].orEmpty()
-                            val kv = LinkedHashMap<String, String>()
-                            Regex("([A-Z0-9_]+)\\(([^)]*)\\)").findAll(devRaw)
-                                .forEach { kv[it.groupValues[1]] = it.groupValues[2].replace(Regex("\\s+"), "").trim() }
+            val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+            var serial = ""
+            val sections = ArrayList<String>()
+            val allImeis = LinkedHashSet<String>()
 
-                            val found = extractImeis(at)
-                            imeis.addAll(found)
-                            modemSerial = kv["SN"].orEmpty().takeIf { it.isNotBlank() && it != "NA" && it != "null" }.orEmpty()
-
-                            // AT+VERSNAME=3,2,3 -> Android/OS version ("+VERSNAME:3,2,3,14" -> "14").
-                            // Some builds answer with several lines; the last numeric field still wins.
-                            val osVer = at["AT+VERSNAME=3,2,3"].orEmpty()
-                                .lines().firstOrNull { it.contains("+VERSNAME", ignoreCase = true) }
-                                ?.substringAfterLast(',')?.trim()?.filter { it.isDigit() }
-                                ?.takeIf { it.length in 1..2 }
-                            // AT+PRECONFG=1,0 -> Sales Code (CSC), same parsing readModemCsc() uses.
-                            val csc = at["AT+PRECONFG=1,0"].orEmpty()
-                                .let { raw -> Regex("\\+PRECONFG:\\s*1,\\s*([A-Za-z]{3})").find(raw)?.groupValues?.get(1)?.uppercase() }
-
-                            val sbAt = StringBuilder()
-                            fun line(label: String, value: String) {
-                                if (value.isNotBlank() && value != "null" && value != "NA") sbAt.appendLine("$label: $value")
-                            }
-                            fun group(title: String) { if (sbAt.isNotEmpty()) sbAt.appendLine(); sbAt.appendLine("[$title]") }
-
-                            group("Identity")
-                            line("Model", kv["MN"].orEmpty().ifBlank { v("AT+CGMM") })
-                            line("Base model", kv["BASE"].orEmpty().takeIf { it != "UNKNOWN" }.orEmpty())
-                            line("Manufacturer", v("AT+CGMI"))
-                            line("Serial", kv["SN"].orEmpty())
-                            line("IMEI", found.joinToString(" / "))
-                            line("Unique number", kv["UN"].orEmpty())
-                            line("Phone number", kv["PN"].orEmpty())
-
-                            group("Firmware")
-                            fun versionLines(prefix: String, raw: String) {
-                                val parts = raw.split("/").filter { it.isNotBlank() }
-                                val names = listOf("AP", "CSC", "CP", "Build")
-                                if (parts.size <= 1) { line(prefix, raw); return }
-                                parts.forEachIndexed { i, part -> line("$prefix ${names.getOrElse(i) { "#${i + 1}" }}", part) }
-                            }
-                            versionLines("Version", kv["VER"].orEmpty())
-                            if (kv["HIDVER"] != kv["VER"]) versionLines("Hidden", kv["HIDVER"].orEmpty())
-                            line("Baseband", v("AT+CGMR"))
-                            line("Android version", osVer.orEmpty())
-
-                            group("Region")
-                            line("Product code", kv["PRD"].orEmpty())
-                            line("Country", kv["CC"].orEmpty())
-                            line("Sales code (CSC)", csc.orEmpty().ifBlank { kv["OMCCODE"].orEmpty() })
-                            line("MCC / MNC", listOf(kv["MCC"].orEmpty(), kv["MNC"].orEmpty()).filter { it.isNotBlank() }.joinToString(" / "))
-                            line("AID", kv["AID"].orEmpty())
-
-                            group("Status")
-                            line("Connections", kv["CON"].orEmpty().replace(",", ", "))
-                            line("Lock", kv["LOCK"].orEmpty())
-                            line("Limit", kv["LIMIT"].orEmpty())
-                            line("SDP", kv["SDP"].orEmpty())
-                            line("Partitions (HVID)", kv["HVID"].orEmpty().replace(",", ", ").replace(":", " = "))
-                            // Deliberately no battery/signal/radio/SIM lines: AT+CBC, AT+CSQ,
-                            // AT+CFUN? and AT+CPIN? were dropped from the command set (they only
-                            // added their reply timeout to every read), so nothing can fill them.
-                            // Every field shown above is translated into a plain label first, so
-                            // the literal AT+... command strings and raw KEY(value) modem syntax
-                            // never reach the screen, even for a field this app doesn't
-                            // recognize yet.
-                            atText = sbAt.toString().replace(Regex("\\[[A-Za-z ]+\\]\\n(?=\\n|\\[|$)"), "").replace(Regex("\\n{3,}"), "\n\n").trim().ifBlank { "Modem answered but returned no readable info." }
-                        }
-                        // Last-resort IMEI source, same idea as the reference tool's ReadInfo (ADB
-                        // is its other IMEI source): when the modem port never answered or answered
-                        // without an IMEI but USB debugging is authorized, iphonesubinfo / the
-                        // ril.* properties usually still have it. Only attempted when the device
-                        // actually exposes an ADB interface, so a plain MTP-only read never pays
-                        // for this.
-                        if (imeis.isEmpty() &&
-                            (0 until dev.interfaceCount).any { i ->
-                                val itf = dev.getInterface(i)
-                                itf.interfaceClass == 0xFF && itf.interfaceSubclass == 0x42 && itf.interfaceProtocol == 0x01
-                            }
-                        ) {
-                            val prevQuiet = quietInfoRead
-                            quietInfoRead = true
-                            try {
-                                // fullAdbWait (readMtpInfo / manual "Read Info") = 20s, same
-                                // window as the dedicated "Read ADB Info" button, because a
-                                // human is watching the screen for the "Allow" prompt. The
-                                // silent on-connect auto-read passes fullAdbWait = false:
-                                // allowPermissionPrompt is also false then, so this never pops
-                                // the USB-debugging dialog on a bare connect -- it only
-                                // succeeds instantly if the device was already authorized by
-                                // an earlier explicit ADB action, otherwise info stays
-                                // AT-only. fullAdbWait = true (the manual "Read Info" / "Read
-                                // ADB Info" button) is an explicit user action, so it is
-                                // allowed to prompt and gets the full 20s window.
-                                if (adbClient.connect(
-                                        authWaitSeconds = if (fullAdbWait) 20 else 4,
-                                        allowPermissionPrompt = fullAdbWait
-                                    )
-                                ) {
-                                    // Both ADB-side IMEI sources are normalized through normalizeImeis()
-                                    // so the SV byte is stripped the same way as the modem-port reads
-                                    // (service call iphonesubinfo returns IMEISV on some firmware, and
-                                    // ril.imei / persist.radio.imei / ro.ril.oem.imei can be 16 digits
-                                    // too). Without this, the ADB fallback would re-introduce the same
-                                    // "wrong 16-digit IMEI" the modem fix above just removed.
-                                    val viaService = parseParcelDigits(adbClient.shell("service call iphonesubinfo 1"))
-                                        ?.let { normalizeImeis(it).firstOrNull() }
-                                    val viaProp = adbClient.shell("getprop ril.imei; getprop persist.radio.imei; getprop ro.ril.oem.imei")
-                                        .lines()
-                                        .mapNotNull { ln -> normalizeImeis(ln).firstOrNull() }
-                                        .firstOrNull()
-                                    (viaService ?: viaProp)?.let { imeis.add(it) }
-                                }
-                            } finally {
-                                runCatching { adbClient.close() }
-                                quietInfoRead = prevQuiet
-                            }
-                        }
-                    }
-                    // The modem serial is what AT+SERIALNO rewrites, so it wins; the USB descriptor serial is the fallback.
-                    val shownSerial = modemSerial.ifBlank { usbSerial }
-                    if (shownSerial.isNotBlank()) serial = shownSerial
-                    sb.appendLine("Manufacturer: ${maker.ifBlank { "Unknown" }}")
-                    sb.appendLine("Model: ${model.ifBlank { "Unknown" }}")
-                    sb.appendLine("Serial (SN): ${shownSerial.ifBlank { "Unavailable" }}")
-                    if (modemSerial.isNotBlank() && usbSerial.isNotBlank() && !modemSerial.equals(usbSerial, true)) sb.appendLine("USB descriptor serial: $usbSerial")
-                    sb.appendLine("IMEI: ${if (imeis.isEmpty()) "Unavailable" else imeis.joinToString(" / ")}")
-                    sb.appendLine("--- Firmware ---")
-                    sb.appendLine("MTP device version: ${firmware.ifBlank { "-" }}")
-                    // (No "Storage" section anymore -- capacity is not read; see the NOTE above.)
-                    sb.appendLine("--- USB ---")
-                    sb.append(MtpInfoReader.describe(context, dev).trimEnd())
-                    sb.append("\n--- Modem ---\n").append(atText)
-                    if (!granted) sb.append("\nUSB permission was not granted, so the serial / firmware could not be read.")
-                    sections.add(sb.toString())
+            for (listed in devices) {
+                val hadPermission = transport.hasPermission(listed)
+                val granted = transport.ensurePermission(listed)
+                if (!granted) {
+                    appendLog("Read Info: USB permission was not granted for ${listed.deviceName}, so nothing could be read from it.")
+                    continue
                 }
+                // Right after the permission dialog the phone's responder is still settling.
+                if (!hadPermission) delay(250)
+                // Use the freshest handle (the device may have re-enumerated meanwhile).
+                val dev = usbManager.deviceList.values.firstOrNull { it.deviceName == listed.deviceName } ?: listed
+
+                // ---- 1) Modem (AT) port: the primary source for every field ----
+                val at = readAtIdentity(dev)
+                val devRaw = at["AT+DEVCONINFO"].orEmpty()
+                // Samsung AT+DEVCONINFO answers with KEY(value) pairs.
+                val kv = LinkedHashMap<String, String>()
+                Regex("([A-Z0-9_]+)\\(([^)]*)\\)").findAll(devRaw)
+                    .forEach { kv[it.groupValues[1]] = it.groupValues[2].replace(Regex("\\s+"), "").trim() }
+                fun k(key: String): String = kv[key].orEmpty().takeIf { IdentityRows.isUsable(it) }.orEmpty()
+                fun v(vararg keys: String): String {
+                    for (key in keys) {
+                        val txt = at[key].orEmpty().lines()
+                            .map { it.trim().replace(Regex("^\\+[A-Za-z]+:\\s*"), "") }
+                            .filter { it.isNotEmpty() }
+                            .joinToString(" | ")
+                        if (txt.isNotBlank()) return txt
+                    }
+                    return ""
+                }
+
+                val imeis = LinkedHashSet<String>()
+                imeis.addAll(extractImeis(at))
+                val modemSerial = k("SN")
+                var model = k("MN").ifBlank { v("AT+CGMM") }
+                var maker = v("AT+CGMI")
+                var usbSerial = runCatching { dev.serialNumber }.getOrNull().orEmpty()
+                var mtpVersion = ""
+
+                // ---- 2) MTP: only as a fallback for what the modem port did not supply ----
+                // (it used to run first and, when the phone's MTP responder was slow, cost 5-15 s
+                // on every read for values the modem port already had).
+                val needMtp = dev.deviceName in mtpNames &&
+                    (at.isEmpty() || model.isBlank() || maker.isBlank() || (modemSerial.isBlank() && usbSerial.isBlank()))
+                if (needMtp) {
+                    val mtp = runCatching { MtpDeviceInfoReader.read(usbManager, dev) }.getOrNull()
+                    if (mtp != null) {
+                        if (maker.isBlank()) maker = mtp.manufacturer
+                        if (model.isBlank()) model = mtp.model
+                        mtpVersion = mtp.deviceVersion
+                        // mtp.serial is intentionally never preferred: on many Samsung devices it is
+                        // a vendor-specific value, not the real serial number.
+                        if (usbSerial.isBlank() && mtp.serial.isNotBlank()) usbSerial = mtp.serial
+                    }
+                }
+                // Last fallbacks: the USB descriptor strings (the product string is often just a
+                // generic "SAMSUNG_Android", so it is never used as a model).
+                if (maker.isBlank()) maker = runCatching { dev.manufacturerName }.getOrNull().orEmpty()
+                if (model.isBlank()) {
+                    model = runCatching { dev.productName }.getOrNull().orEmpty().takeIf { !it.contains("android", true) }.orEmpty()
+                }
+
+                // ---- 3) Last-resort IMEI source: ADB (only if the device exposes an ADB interface) ----
+                val hasAdbInterface = (0 until dev.interfaceCount).any { i ->
+                    val itf = dev.getInterface(i)
+                    itf.interfaceClass == 0xFF && itf.interfaceSubclass == 0x42 && itf.interfaceProtocol == 0x01
+                }
+                if (imeis.isEmpty() && hasAdbInterface) {
+                    // The modem explicitly reporting "no IMEI" (Wi-Fi only model) is a strong hint that
+                    // waiting the full 20 s for a USB-debugging prompt is pointless.
+                    val modemSaysNoImei = kv.containsKey("IMEI") && normalizeImeis(kv["IMEI"].orEmpty()).isEmpty()
+                    val prevQuiet = quietInfoRead
+                    quietInfoRead = true
+                    try {
+                        if (adbClient.connect(
+                                authWaitSeconds = if (fullAdbWait) (if (modemSaysNoImei) 8 else 20) else 4,
+                                allowPermissionPrompt = fullAdbWait
+                            )
+                        ) {
+                            // Both ADB-side IMEI sources go through normalizeImeis() so an IMEISV (16
+                            // digits) is cut back to the real 15-digit IMEI, same as the modem reads.
+                            val viaService = parseParcelDigits(adbClient.shell("service call iphonesubinfo 1"))
+                                ?.let { normalizeImeis(it).firstOrNull() }
+                            val viaProp = adbClient.shell("getprop ril.imei; getprop persist.radio.imei; getprop ro.ril.oem.imei")
+                                .lines()
+                                .mapNotNull { ln -> normalizeImeis(ln).firstOrNull() }
+                                .firstOrNull()
+                            (viaService ?: viaProp)?.let { imeis.add(it) }
+                        }
+                    } finally {
+                        runCatching { adbClient.close() }
+                        quietInfoRead = prevQuiet
+                    }
+                }
+
+                // ---- 4) Build the panel rows (unreadable fields are skipped, never shown empty) ----
+                val shownSerial = modemSerial.ifBlank { usbSerial }
+                if (shownSerial.isNotBlank()) serial = shownSerial
+                allImeis.addAll(imeis)
+
+                // AT+VERSNAME=3,2,3 -> Android/OS version ("+VERSNAME:3,2,3,14" -> "14").
+                val osVer = at["AT+VERSNAME=3,2,3"].orEmpty()
+                    .lines().firstOrNull { it.contains("+VERSNAME", ignoreCase = true) }
+                    ?.substringAfterLast(',')?.trim()?.filter { it.isDigit() }
+                    ?.takeIf { it.length in 1..2 }
+                // AT+PRECONFG=1,0 -> Sales Code (CSC).
+                val csc = Regex("\\+PRECONFG:\\s*1,\\s*([A-Za-z]{3})").find(at["AT+PRECONFG=1,0"].orEmpty())
+                    ?.groupValues?.get(1)?.uppercase()
+                val verParts = k("VER").split("/").map { it.trim() }
+                val apVersion = verParts.firstOrNull().orEmpty()
+                // Fallback Android version from the AP build letter (same rule the reference tool uses):
+                // ...C.. = 13, D = 14, E = 15, F = 16.
+                val osFromBuild = apVersion.takeIf { IdentityRows.isUsable(it) && it.length >= 10 }
+                    ?.get(9)?.let { when (it) { 'C' -> "13"; 'D' -> "14"; 'E' -> "15"; 'F' -> "16"; else -> null } }
+
+                val rows = IdentityRows()
+                rows.put("Identity", "Manufacturer", maker)
+                rows.put("Identity", "Model", model)
+                k("BASE").takeIf { !it.equals(model, true) }?.let { rows.put("Identity", "Base model", it) }
+                rows.put("Identity", "Serial (SN)", shownSerial)
+                if (modemSerial.isNotBlank() && usbSerial.isNotBlank() && !modemSerial.equals(usbSerial, true)) {
+                    rows.put("Identity", "USB serial", usbSerial)
+                }
+                imeis.forEachIndexed { i, imei -> rows.put("Identity", if (imeis.size > 1) "IMEI ${i + 1}" else "IMEI", imei) }
+                rows.put("Identity", "Unique number", k("UN"))
+                rows.put("Identity", "Phone number", k("PN"))
+
+                if (verParts.size >= 2) {
+                    val names = listOf("AP / PDA", "CSC version", "CP", "Bootloader")
+                    verParts.forEachIndexed { i, part -> rows.put("Firmware", names.getOrElse(i) { "Build ${i + 1}" }, part) }
+                } else {
+                    rows.put("Firmware", "Version", k("VER"))
+                }
+                if (!k("HIDVER").equals(k("VER"), true)) rows.put("Firmware", "Hidden version", k("HIDVER"))
+                rows.put("Firmware", "Baseband", v("AT+CGMR"))
+                rows.put("Firmware", "Android", osVer ?: osFromBuild)
+                rows.put("Firmware", "MTP version", mtpVersion)
+
+                rows.put("Region", "Sales code (CSC)", csc ?: k("OMCCODE"))
+                rows.put("Region", "Product code", k("PRD"))
+                rows.put("Region", "Country", k("CC"))
+                rows.put("Region", "MCC / MNC", listOf(k("MCC"), k("MNC")).filter { it.isNotBlank() }.joinToString(" / "))
+                rows.put("Region", "AID", k("AID"))
+
+                rows.put("Status", "Connections", k("CON").replace(",", ", "))
+                rows.put("Status", "Lock", k("LOCK"))
+                rows.put("Status", "Limit", k("LIMIT"))
+                rows.put("Status", "SDP", k("SDP"))
+                rows.put("Status", "Partitions (HVID)", k("HVID").replace(",", ", ").replace(":", " = "))
+
+                rows.put("USB", "Vendor / Product ID", "0x%04X / 0x%04X".format(dev.vendorId, dev.productId))
+                rows.put("USB", "Interfaces", dev.interfaceCount.toString())
+
+                // Only the USB descriptor rows would be left = nothing was really read.
+                val identityRead = rows.countExcept("USB") > 0
+                if (!identityRead) {
+                    appendLog(
+                        "Read Info: the phone did not return any identity data in this USB mode. " +
+                            "Some phones only expose the modem port in a modem/diag USB mode (on some Samsung phones: dial *#0808# and pick a mode that includes MODEM), then press Read Info again."
+                    )
+                    continue
+                }
+                if (imeis.isEmpty() && at.isNotEmpty()) {
+                    appendLog("Read Info: the device did not report an IMEI (Wi-Fi-only models have none). Press Read Info again if this phone should have one.")
+                }
+                sections.add(rows.toText())
+            }
+
+            if (sections.isEmpty()) return ""   // the PREVIOUS read stays on screen
             _uiState.update {
                 it.copy(
                     mtpInfoText = sections.joinToString("\n\n"),
                     mtpStorageText = "",
-                    infoImei = imeis.joinToString("\n"),
+                    infoImei = allImeis.joinToString("\n"),
                     infoSerial = serial,
                     infoSavedAt = timeFormat.format(Date())
                 )
             }
             return serial
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // Keep the previously read info on screen (persistence policy) -- only the console
             // tells the user this read failed and why.
@@ -4419,38 +4410,46 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     .firstOrNull()
             }
 
-            val summary = buildString {
-                appendLine("Model: ${p("ro.product.manufacturer")} ${p("ro.product.model")} (${p("ro.product.name")})")
-                appendLine("Device: ${p("ro.product.device")}")
-                appendLine("Platform: ${p("ro.board.platform")}")
-                appendLine("Android: ${p("ro.build.version.release")} (SDK ${p("ro.build.version.sdk")})")
-                appendLine("Security Patch: ${p("ro.build.version.security_patch")}")
-                appendLine("IMEI: ${imei ?: "Unavailable (Wi-Fi only or restricted)"}")
-                appendLine("Serial: ${p("ro.serialno")}")
-                appendLine("--- Protection ---")
-                appendLine("Verified Boot: ${p("ro.boot.verifiedbootstate")}")
-                appendLine("Bootloader Locked: ${p("ro.boot.flash.locked")} (vbmeta: ${p("ro.boot.vbmeta.device_state")})")
-                appendLine("OEM Unlock Supported: ${p("ro.oem_unlock_supported")}")
-                appendLine("Encryption: ${p("ro.crypto.state")} / ${p("ro.crypto.type")}")
-                appendLine("Knox Warranty Bit: ${p("ro.boot.warranty_bit")}")
-                appendLine("--- Firmware ---")
-                appendLine("Build ID: ${p("ro.build.display.id")}")
-                appendLine("AP / PDA: ${p("ro.build.PDA")}")
-                appendLine("Bootloader: ${p("ro.bootloader")}")
-                appendLine("Baseband: ${p("gsm.version.baseband")}")
-                appendLine("CSC: ${p("ro.csc.sales_code")}")
-                appendLine("Incremental: ${p("ro.build.version.incremental")}")
-                appendLine("Build Type / Tags: ${p("ro.build.type")} / ${p("ro.build.tags")}")
-                appendLine("Build Date: ${p("ro.build.date")}")
-                append("Fingerprint: ${p("ro.build.fingerprint")}")
-            }
+            // Same rule as the MTP / modem read: a property the device did not return is not shown
+            // at all (no "-" rows), and the rows are grouped into the same sections.
+            fun pv(k: String): String = props[k].orEmpty()
+            val rows = IdentityRows()
+            rows.put("Identity", "Manufacturer", pv("ro.product.manufacturer"))
+            rows.put("Identity", "Model", pv("ro.product.model"))
+            rows.put("Identity", "Product name", pv("ro.product.name"))
+            rows.put("Identity", "Device", pv("ro.product.device"))
+            rows.put("Identity", "Platform", pv("ro.board.platform"))
+            rows.put("Identity", "Serial (SN)", pv("ro.serialno"))
+            rows.put("Identity", "IMEI", imei)
+
+            val sdk = pv("ro.build.version.sdk")
+            rows.put("Firmware", "Android", pv("ro.build.version.release").let { rel -> if (rel.isBlank()) "" else rel + if (sdk.isNotBlank()) " (SDK $sdk)" else "" })
+            rows.put("Firmware", "Security Patch", pv("ro.build.version.security_patch"))
+            rows.put("Firmware", "AP / PDA", pv("ro.build.PDA"))
+            rows.put("Firmware", "Bootloader", pv("ro.bootloader"))
+            rows.put("Firmware", "Baseband", pv("gsm.version.baseband"))
+            rows.put("Firmware", "CSC", pv("ro.csc.sales_code"))
+            rows.put("Firmware", "Build ID", pv("ro.build.display.id"))
+            rows.put("Firmware", "Incremental", pv("ro.build.version.incremental"))
+            rows.put("Firmware", "Build type / tags", listOf(pv("ro.build.type"), pv("ro.build.tags")).filter { it.isNotBlank() }.joinToString(" / "))
+            rows.put("Firmware", "Build date", pv("ro.build.date"))
+            rows.put("Firmware", "Fingerprint", pv("ro.build.fingerprint"))
+
+            rows.put("Protection", "Verified boot", pv("ro.boot.verifiedbootstate"))
+            val locked = pv("ro.boot.flash.locked")
+            val vbmeta = pv("ro.boot.vbmeta.device_state")
+            rows.put("Protection", "Bootloader locked", locked + if (locked.isNotBlank() && vbmeta.isNotBlank()) " (vbmeta: $vbmeta)" else "")
+            rows.put("Protection", "OEM unlock supported", pv("ro.oem_unlock_supported"))
+            rows.put("Protection", "Encryption", listOf(pv("ro.crypto.state"), pv("ro.crypto.type")).filter { it.isNotBlank() }.joinToString(" / "))
+            rows.put("Protection", "Knox warranty bit", pv("ro.boot.warranty_bit"))
+            val summary = rows.toText()
         // (silent: info reads never write to the log)
         _uiState.update {
             it.copy(
                 adbConnected = true,
                 adbInfoText = summary,
                 infoImei = imei.orEmpty(),
-                infoSerial = p("ro.serialno").takeIf { s -> s != "-" }.orEmpty(),
+                infoSerial = pv("ro.serialno"),
                 infoSavedAt = timeFormat.format(Date())
             )
         }
