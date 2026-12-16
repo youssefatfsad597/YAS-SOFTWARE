@@ -469,6 +469,25 @@ class AtCommandTransport(private val context: Context) : Closeable {
     private suspend fun collectIdentity(
         conn: UsbDeviceConnection, epIn: UsbEndpoint, epOut: UsbEndpoint, out: MutableMap<String, String>
     ) {
+        // One line per command (what was sent, how long into the read, what came back). It is
+        // stored under "__TRACE" and only ever shown in the console when a read still ends up
+        // without an IMEI, so the next log says exactly which command the phone refused or
+        // ignored instead of leaving it to guesswork.
+        val trace = StringBuilder()
+        val t0 = System.nanoTime() / 1_000_000L
+        fun note(cmd: String, r: AtReply) {
+            val ms = System.nanoTime() / 1_000_000L - t0
+            val shown = r.text.replace("\n", " | ").let { if (it.length > 110) it.take(110) + "..." else it }
+            trace.append("[").append(ms).append("ms] ").append(cmd).append(" -> ")
+                .append(if (!r.gotData) "silent" else shown.ifBlank { "(empty)" }).append('\n')
+        }
+        // True once the port has answered ANYTHING. A command that is simply not implemented on
+        // this firmware stays silent, and that must never stop the commands after it from being
+        // asked (that is exactly how Android version / CSC / maker went missing before: two
+        // silent IMEI-backup commands tripped the "gone quiet" counter and every later command
+        // was skipped without ever being sent).
+        var anyAnswer = false
+
         // ---- 1) AT+DEVCONINFO: model / serial / IMEI / versions / region / lock in one answer ----
         val parts = ArrayList<Pair<Int, String>>()
         for (attempt in 0 until DEVCONINFO_ATTEMPTS) {
@@ -476,6 +495,8 @@ class AtCommandTransport(private val context: Context) : Closeable {
                 conn, epIn, epOut, "AT+DEVCONINFO",
                 firstByteMs = DEVCONINFO_FIRST_BYTE_MS, idleMs = DEVCONINFO_IDLE_MS
             )
+            note("AT+DEVCONINFO", r)
+            if (r.gotData) anyAnswer = true
             if (r.text.isNotBlank() && !isRejected(r.text)) parts.add(devConPairCount(r.text) to r.text)
             // Whole answer (or an explicit rejection) = asking again cannot change anything.
             if (r.complete) break
@@ -489,73 +510,94 @@ class AtCommandTransport(private val context: Context) : Closeable {
             // wherever the same KEY(value) appears twice; keys only the weaker one had are kept.
             out["AT+DEVCONINFO"] = parts.sortedBy { it.first }.joinToString("\n") { it.second }
         }
-        var devRaw = out["AT+DEVCONINFO"].orEmpty()
 
-        // ---- 1b) Service-mode unlock, ONLY when the first pass had no IMEI. ----
-        // In plain MTP (no *#0808# diag mode) a lot of Samsung basebands answer DEVCONINFO fine
-        // for MODEL/SN/VER but keep IMEI/UN/PN behind a gate until the modem is kicked into
-        // service mode -- this is why "model + serial show up, IMEI stays blank" was the one
-        // symptom the retry loop above could never fix no matter how patiently it re-asked the
-        // same locked answer. The reference tool's ReadInfo does exactly this before its second
-        // DEVCONINFO call: AT+SWATD=0 (disable the AT wrapper), AT+ACTIVATE=0,0,0 (activate the
-        // engineering/service context -- the same unlock [forceBromSequence] and the custom-AT
-        // whitelist already use elsewhere in this file), a short settle if it acks, then ask
-        // DEVCONINFO again. SWATD=1 puts the wrapper back afterwards so nothing is left in an
-        // unusual state for the rest of the session.
-        if (!devConHasImei(devRaw)) {
-            // Same windows as the plain DEVCONINFO retries, or wider -- SWATD/ACTIVATE are doing
-            // real work inside the modem (switching service-mode state), not just answering a
-            // query, so they get at least as much patience as a query does, and ACTIVATE gets the
-            // same full 8 s the reference tool gives it.
-            val swatd = exchangeFull(conn, epIn, epOut, "AT+SWATD=0", firstByteMs = DEVCONINFO_FIRST_BYTE_MS, idleMs = DEVCONINFO_IDLE_MS)
-            val act = exchangeFull(conn, epIn, epOut, "AT+ACTIVATE=0,0,0", firstByteMs = 8000, idleMs = DEVCONINFO_IDLE_MS)
-            // Even stone silent on both (gotData false on each), the modem can still be mid-switch
-            // internally -- so this always settles for at least a bit, and the full 3 s whenever
-            // either command actually acked something.
-            if (act.text.contains("DDEXE", true) || act.text.contains("OK", true) || swatd.gotData || act.gotData) {
-                kotlinx.coroutines.delay(3000)
-            } else {
-                kotlinx.coroutines.delay(1200)
-            }
-            val unlocked = exchangeFull(
-                conn, epIn, epOut, "AT+DEVCONINFO",
-                firstByteMs = DEVCONINFO_FIRST_BYTE_MS, idleMs = DEVCONINFO_IDLE_MS
-            )
-            if (unlocked.text.isNotBlank() && !isRejected(unlocked.text)) {
-                // Glue it onto the earlier pass(es) the same way the retry loop above merges
-                // attempts -- keys only the earlier pass had (MODEL, VER, ...) survive even if
-                // this unlocked answer happens to omit them, the unlocked one wins wherever both
-                // have the same key since it is appended last and devConHasImei's callers / k()
-                // read KEY(value) left-to-right-last-wins via the regex scan.
-                out["AT+DEVCONINFO"] = (devRaw + "\n" + unlocked.text).trim()
-                devRaw = out["AT+DEVCONINFO"].orEmpty()
-            }
-            // Re-enable the AT wrapper so later reads/other tabs see a normal modem again.
-            exchangeFull(conn, epIn, epOut, "AT+SWATD=1", firstByteMs = 1500, idleMs = 300)
-        }
-
-        // ---- 2) Optional commands. Stop asking once the port has gone quiet twice in a row. ----
         var silent = 0
-        fun ask(cmd: String, firstByteMs: Int = 1500, idleMs: Int = 350): String {
-            if (silent >= 2) return ""
+        fun ask(cmd: String, firstByteMs: Int = 1200, idleMs: Int = 350): String {
+            // Only give up on the optional commands when NOTHING has ever answered on this port.
+            if (!anyAnswer && silent >= 2) return ""
             val r = exchangeFull(conn, epIn, epOut, cmd, firstByteMs, idleMs)
-            if (!r.gotData) silent++ else silent = 0
+            note(cmd, r)
+            if (!r.gotData) silent++ else { silent = 0; anyAnswer = true }
             if (r.text.isNotBlank() && !isRejected(r.text)) { out[cmd] = r.text; return r.text }
             return ""
         }
 
-        // Backup IMEI sources, only when DEVCONINFO did not carry one.
-        if (!devConHasImei(devRaw)) {
-            for (cmd in listOf("AT+CGSN", "AT+GSN", "AT+IMEINUM")) {
-                val reply = ask(cmd, firstByteMs = 2000, idleMs = 400)
-                if (Regex("[0-9]{14,}").containsMatchIn(reply)) break
-            }
-        }
-        if (!Regex("MN\\(\\s*[^)\\s]").containsMatchIn(devRaw)) ask("AT+CGMM")
-        ask("AT+CGMI")
-        ask("AT+CGMR")
+        fun imeiKnown(): Boolean =
+            devConHasImei(out["AT+DEVCONINFO"].orEmpty()) ||
+                Regex("(?im)^\\s*IMEI\\w*\\s*[:=]\\s*[0-9]{14,}").containsMatchIn(out["ATI"].orEmpty()) ||
+                listOf("AT+CGSN", "AT+GSN", "AT+IMEINUM").any {
+                    Regex("(?<![0-9])[0-9]{14,16}(?![0-9])").containsMatchIn(out[it].orEmpty())
+                }
+
+        // ---- 2) Commands this firmware family is known to answer, BEFORE the speculative IMEI
+        //         ones, so a phone that ignores those can never starve them. VERSNAME = Android
+        //         version, PRECONFG = CSC. ----
         ask("AT+VERSNAME=3,2,3")
         ask("AT+PRECONFG=1,0")
+
+        // ---- 3) Plain IMEI sources (no unlock, nothing changed on the phone). ----
+        // ATI is the one newer One UI builds answer with a plain "IMEI: <15 digits>" line even
+        // when DEVCONINFO keeps its IMEI(...) field empty/locked; it also carries Manufacturer,
+        // Model and Revision. The 3GPP AT+CGSN family comes right after as backup.
+        if (!imeiKnown()) ask("ATI", firstByteMs = 1500, idleMs = 400)
+        if (!imeiKnown()) {
+            var misses = 0
+            for (cmd in listOf("AT+CGSN", "AT+GSN", "AT+IMEINUM")) {
+                val reply = ask(cmd, firstByteMs = 1200, idleMs = 350)
+                if (imeiKnown()) break
+                if (reply.isBlank() && ++misses >= 2) break   // two non-answers: not implemented here
+            }
+        }
+
+        // ---- 4) Service-mode unlock, last resort, ONLY when nothing above produced an IMEI. ----
+        // Same order the Samsung service tools use (captured on a real phone): AT+SWATD=0, then
+        // AT+ACTIVATE=0,0,0 ("+ACTIVATE:0,OK"), THEN ask DEVCONINFO -- the IMEI is in that second
+        // answer. Windows are adaptive: a refusal ("+CME Error ... UNREGISTED / PROTECTED_NO_TOK",
+        // which newer firmware returns) or silence is detected within ~2 s and the whole step is
+        // skipped, so a phone that will not unlock costs seconds, not tens of seconds.
+        if (!imeiKnown() && anyAnswer) {
+            val swatd = exchangeFull(conn, epIn, epOut, "AT+SWATD=0", firstByteMs = 2000, idleMs = 400)
+            note("AT+SWATD=0", swatd)
+            val act = exchangeFull(
+                conn, epIn, epOut, "AT+ACTIVATE=0,0,0",
+                firstByteMs = if (swatd.gotData) 5000 else 2500, idleMs = 600
+            )
+            note("AT+ACTIVATE=0,0,0", act)
+            val refused = isRejected(act.text) || act.text.contains("UNREGIST", true) ||
+                act.text.contains("PROTECTED", true)
+            if (!refused && act.gotData) {
+                // Acked: the modem needs a moment to finish switching before it will talk again.
+                if (act.text.contains("DDEXE", true) || act.text.contains("OK", true)) {
+                    kotlinx.coroutines.delay(3000)
+                } else {
+                    kotlinx.coroutines.delay(1000)
+                }
+                val unlocked = exchangeFull(
+                    conn, epIn, epOut, "AT+DEVCONINFO",
+                    firstByteMs = DEVCONINFO_FIRST_BYTE_MS, idleMs = DEVCONINFO_IDLE_MS
+                )
+                note("AT+DEVCONINFO (after unlock)", unlocked)
+                if (unlocked.text.isNotBlank() && !isRejected(unlocked.text)) {
+                    // The unlocked answer is appended last, so wherever both passes carry the same
+                    // KEY(value) the later one wins in every KEY(value) scan; keys only the earlier
+                    // pass had (MN, VER, ...) survive even if this answer omits them.
+                    out["AT+DEVCONINFO"] = (out["AT+DEVCONINFO"].orEmpty() + "\n" + unlocked.text).trim()
+                }
+            }
+            // Put the AT wrapper back if the unlock command was actually heard.
+            if (swatd.gotData) {
+                note("AT+SWATD=1", exchangeFull(conn, epIn, epOut, "AT+SWATD=1", firstByteMs = 1200, idleMs = 250))
+            }
+        }
+
+        // ---- 5) Remaining identity commands. ----
+        if (!Regex("MN\\(\\s*[^)\\s]").containsMatchIn(out["AT+DEVCONINFO"].orEmpty())) ask("AT+CGMM")
+        ask("AT+CGMI")
+        ask("AT+CGMR")
+
+        // Only attach the trace when something real was read: an otherwise-empty map must stay
+        // empty so the caller still treats this interface as "did not answer" and tries the next.
+        if (out.isNotEmpty()) out["__TRACE"] = trace.toString().trimEnd()
     }
 
     /** Sends exactly one AT command the caller supplies (used by the "Custom AT Command"
