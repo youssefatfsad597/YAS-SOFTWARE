@@ -3856,26 +3856,56 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     val itf = dev.getInterface(i)
                     itf.interfaceClass == 0xFF && itf.interfaceSubclass == 0x42 && itf.interfaceProtocol == 0x01
                 }
+                // Diagnostics for the "no IMEI" message below -- only ever used when imeis is
+                // still empty after this block, so they cost nothing on a normal successful read.
+                var adbAttempted = false
+                var adbConnected = false
+                var adbSawPermissionError = false
                 if (imeis.isEmpty() && hasAdbInterface) {
                     // The modem explicitly reporting "no IMEI" (Wi-Fi only model) is a strong hint that
                     // waiting the full 20 s for a USB-debugging prompt is pointless.
                     val modemSaysNoImei = kv.containsKey("IMEI") && normalizeImeis(kv["IMEI"].orEmpty()).isEmpty()
                     val prevQuiet = quietInfoRead
                     quietInfoRead = true
+                    adbAttempted = true
                     try {
-                        if (adbClient.connect(
-                                authWaitSeconds = if (fullAdbWait) (if (modemSaysNoImei) 8 else 20) else 4,
-                                allowPermissionPrompt = fullAdbWait
-                            )
-                        ) {
-                            // Both ADB-side IMEI sources go through normalizeImeis() so an IMEISV (16
-                            // digits) is cut back to the real 15-digit IMEI, same as the modem reads.
-                            val viaService = parseParcelDigits(adbClient.shell("service call iphonesubinfo 1"))
-                                ?.let { normalizeImeis(it).firstOrNull() }
-                            val viaProp = adbClient.shell("getprop ril.imei; getprop persist.radio.imei; getprop ro.ril.oem.imei")
-                                .lines()
-                                .mapNotNull { ln -> normalizeImeis(ln).firstOrNull() }
-                                .firstOrNull()
+                        adbConnected = adbClient.connect(
+                            authWaitSeconds = if (fullAdbWait) (if (modemSaysNoImei) 8 else 20) else 4,
+                            allowPermissionPrompt = fullAdbWait
+                        )
+                        if (adbConnected) {
+                            // android.os.IPhoneSubInfo's AIDL transaction code for getImei()/getDeviceId()
+                            // is NOT stable across Android/OneUI versions -- every multi-SIM or security
+                            // method Google or Samsung inserted earlier in the interface shifts it, so
+                            // "service call iphonesubinfo 1" (the code that only ever matched old Android)
+                            // silently returns an empty, data-less Parcel on most phones built after it --
+                            // which is exactly why this fallback used to fail with nothing in the console
+                            // to explain it. Walk the whole range codes have actually shipped at (1-7),
+                            // each also tried in the slotted getImeiForSlot(int slot) shape some versions
+                            // require (one trailing i32 argument = slot 0), and stop at the first one that
+                            // actually parses into a plausible IMEI. Both ADB-side sources go through
+                            // normalizeImeis() so an IMEISV (16 digits) is cut back to the real 15-digit
+                            // IMEI, same as the modem reads.
+                            var viaService: String? = null
+                            for (code in 1..7) {
+                                if (viaService != null) break
+                                for (cmd in listOf(
+                                    "service call iphonesubinfo $code",
+                                    "service call iphonesubinfo $code i32 0"
+                                )) {
+                                    val raw = adbClient.shell(cmd)
+                                    if (raw.contains("Permission Denial", true) || raw.contains("SecurityException", true)) {
+                                        adbSawPermissionError = true
+                                    }
+                                    viaService = parseParcelDigits(raw)?.let { normalizeImeis(it).firstOrNull() }
+                                    if (viaService != null) break
+                                }
+                            }
+                            val viaProp = adbClient.shell(
+                                "getprop ril.imei; getprop ril.imei1; getprop persist.radio.imei; " +
+                                    "getprop persist.radio.imei1; getprop persist.vendor.radio.imei; " +
+                                    "getprop vendor.radio.imei1; getprop ro.ril.oem.imei; getprop gsm.imei"
+                            ).lines().mapNotNull { ln -> normalizeImeis(ln).firstOrNull() }.firstOrNull()
                             (viaService ?: viaProp)?.let { imeis.add(it) }
                         }
                     } finally {
@@ -3952,7 +3982,26 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                     continue
                 }
                 if (imeis.isEmpty() && at.isNotEmpty()) {
-                    appendLog("Read Info: the device did not report an IMEI (Wi-Fi-only models have none). Press Read Info again if this phone should have one.")
+                    val why = when {
+                        !hasAdbInterface ->
+                            "no ADB interface was exposed to fall back on, either -- " +
+                                "enable Developer options -> USB debugging and reconnect, or on Samsung dial " +
+                                "*#0808# and pick a USB mode that includes MODEM, then press Read Info again."
+                        !adbAttempted ->
+                            "the ADB fallback was skipped."
+                        !adbConnected ->
+                            "ADB did not connect in time -- if a USB debugging prompt appeared on the phone, " +
+                                "tap Allow, then press Read Info again (manual presses wait up to 20 s for it)."
+                        adbSawPermissionError ->
+                            "ADB connected but the phone's firmware refused the IMEI query with a permission " +
+                                "error -- some OneUI/Android builds block this over ADB even when authorized. " +
+                                "Try *#0808# and a USB mode that includes MODEM instead."
+                        else ->
+                            "neither the modem port nor ADB returned one -- genuinely Wi-Fi-only models have " +
+                                "no IMEI; if this phone should have one, try *#0808# and a USB mode that " +
+                                "includes MODEM."
+                    }
+                    appendLog("Read Info: the device did not report an IMEI ($why)")
                 }
                 sections.add(rows.toText())
             }
