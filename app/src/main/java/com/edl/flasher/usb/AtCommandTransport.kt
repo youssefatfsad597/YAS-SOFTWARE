@@ -489,7 +489,41 @@ class AtCommandTransport(private val context: Context) : Closeable {
             // wherever the same KEY(value) appears twice; keys only the weaker one had are kept.
             out["AT+DEVCONINFO"] = parts.sortedBy { it.first }.joinToString("\n") { it.second }
         }
-        val devRaw = out["AT+DEVCONINFO"].orEmpty()
+        var devRaw = out["AT+DEVCONINFO"].orEmpty()
+
+        // ---- 1b) Service-mode unlock, ONLY when the first pass had no IMEI. ----
+        // In plain MTP (no *#0808# diag mode) a lot of Samsung basebands answer DEVCONINFO fine
+        // for MODEL/SN/VER but keep IMEI/UN/PN behind a gate until the modem is kicked into
+        // service mode -- this is why "model + serial show up, IMEI stays blank" was the one
+        // symptom the retry loop above could never fix no matter how patiently it re-asked the
+        // same locked answer. The reference tool's ReadInfo does exactly this before its second
+        // DEVCONINFO call: AT+SWATD=0 (disable the AT wrapper), AT+ACTIVATE=0,0,0 (activate the
+        // engineering/service context -- the same unlock [forceBromSequence] and the custom-AT
+        // whitelist already use elsewhere in this file), a short settle if it acks, then ask
+        // DEVCONINFO again. SWATD=1 puts the wrapper back afterwards so nothing is left in an
+        // unusual state for the rest of the session.
+        if (!devConHasImei(devRaw)) {
+            val swatd = exchangeFull(conn, epIn, epOut, "AT+SWATD=0", firstByteMs = 1200, idleMs = 300)
+            val act = exchangeFull(conn, epIn, epOut, "AT+ACTIVATE=0,0,0", firstByteMs = 3000, idleMs = 500)
+            if (act.text.contains("DDEXE", true) || act.text.contains("OK", true) || swatd.gotData) {
+                kotlinx.coroutines.delay(3000)
+            }
+            val unlocked = exchangeFull(
+                conn, epIn, epOut, "AT+DEVCONINFO",
+                firstByteMs = DEVCONINFO_FIRST_BYTE_MS, idleMs = DEVCONINFO_IDLE_MS
+            )
+            if (unlocked.text.isNotBlank() && !isRejected(unlocked.text)) {
+                // Glue it onto the earlier pass(es) the same way the retry loop above merges
+                // attempts -- keys only the earlier pass had (MODEL, VER, ...) survive even if
+                // this unlocked answer happens to omit them, the unlocked one wins wherever both
+                // have the same key since it is appended last and devConHasImei's callers / k()
+                // read KEY(value) left-to-right-last-wins via the regex scan.
+                out["AT+DEVCONINFO"] = (devRaw + "\n" + unlocked.text).trim()
+                devRaw = out["AT+DEVCONINFO"].orEmpty()
+            }
+            // Re-enable the AT wrapper so later reads/other tabs see a normal modem again.
+            exchangeFull(conn, epIn, epOut, "AT+SWATD=1", firstByteMs = 800, idleMs = 250)
+        }
 
         // ---- 2) Optional commands. Stop asking once the port has gone quiet twice in a row. ----
         var silent = 0
