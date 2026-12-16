@@ -3904,9 +3904,24 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             val viaProp = adbClient.shell(
                                 "getprop ril.imei; getprop ril.imei1; getprop persist.radio.imei; " +
                                     "getprop persist.radio.imei1; getprop persist.vendor.radio.imei; " +
-                                    "getprop vendor.radio.imei1; getprop ro.ril.oem.imei; getprop gsm.imei"
+                                    "getprop vendor.radio.imei1; getprop ro.ril.oem.imei; getprop gsm.imei; " +
+                                    // Not every Samsung tablet SKU is Qualcomm -- the Unisoc/MediaTek
+                                    // RILs some Tab A variants ship use these prop names instead of the
+                                    // persist.radio.* convention above.
+                                    "getprop persist.vendor.radio.imei1; getprop persist.sys.imei; " +
+                                    "getprop ril.ICC_IMEI; getprop vendor.ril.IMEI"
                             ).lines().mapNotNull { ln -> normalizeImeis(ln).firstOrNull() }.firstOrNull()
-                            (viaService ?: viaProp)?.let { imeis.add(it) }
+                            // dumpsys reads the service's already-cached internal state and prints it,
+                            // rather than going through the same Binder permission check "service call"
+                            // and getprop both hit -- on firmware where that check silently succeeds with
+                            // an empty result (no exception, so adbSawPermissionError never trips), this
+                            // is the one place the real IMEI can still show up.
+                            val viaDump = (viaService ?: viaProp)?.let { null } ?: run {
+                                val dump = adbClient.shell("dumpsys iphonesubinfo")
+                                Regex("(?i)imei\\w*\\s*[:=]\\s*([0-9]{14,16})").find(dump)
+                                    ?.groupValues?.get(1)?.let { normalizeImeis(it).firstOrNull() }
+                            }
+                            (viaService ?: viaProp ?: viaDump)?.let { imeis.add(it) }
                         }
                     } finally {
                         runCatching { adbClient.close() }
@@ -4084,11 +4099,22 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         val kv = LinkedHashMap<String, String>()
         Regex("([A-Z0-9_]+)\\(([^)]*)\\)").findAll(devRaw)
             .forEach { kv[it.groupValues[1]] = it.groupValues[2].replace(Regex("\\s+"), "").trim() }
-        listOf("IMEI", "IMEI1", "IMEI2", "IMEISV").forEach { k -> normalizeImeis(kv[k].orEmpty()).forEach { found.add(it) } }
+        // IMEI_1 (underscore) is a distinct key some basebands use instead of IMEI1 -- kept
+        // separate from it rather than folded in, since regex key capture is exact-match.
+        listOf("IMEI", "IMEI1", "IMEI2", "IMEISV", "IMEIS", "IMEI_1").forEach { k ->
+            normalizeImeis(kv[k].orEmpty()).forEach { found.add(it) }
+        }
         listOf("AT+CGSN", "AT+GSN", "AT+IMEINUM").forEach { k -> imeisFromReply(at[k].orEmpty()).forEach { found.add(it) } }
         if (found.isEmpty()) {
             Regex("IMEI\\(([0-9;, ]{14,40})").findAll(at.values.joinToString("\n"))
                 .forEach { normalizeImeis(it.groupValues[1]).forEach { v -> found.add(v) } }
+        }
+        // Last resort only: some basebands' DEVCONINFO mislabels the IMEI field as SERIAL_NO
+        // outright (it's not a typo in the reference tool's own key list -- it genuinely checks
+        // this too). Only trusted once every real IMEI key above came back empty, so a normal
+        // device's actual serial number is never mistaken for an IMEI.
+        if (found.isEmpty()) {
+            normalizeImeis(kv["SERIAL_NO"].orEmpty()).forEach { found.add(it) }
         }
         return found
     }
