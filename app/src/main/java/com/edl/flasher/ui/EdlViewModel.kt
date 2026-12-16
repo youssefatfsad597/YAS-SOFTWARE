@@ -3823,8 +3823,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 val imeis = LinkedHashSet<String>()
                 imeis.addAll(extractImeis(at))
                 val modemSerial = k("SN")
-                var model = k("MN").ifBlank { v("AT+CGMM") }
-                var maker = v("AT+CGMI")
+                // ATI = "Manufacturer: ... / Model: ... / Revision: ... / IMEI: ..." (see extractImeis).
+                fun ati(label: String): String =
+                    Regex("(?im)^\\s*" + label + "\\s*:\\s*(.+?)\\s*$").find(at["ATI"].orEmpty())?.groupValues?.get(1).orEmpty()
+                var model = k("MN").ifBlank { v("AT+CGMM") }.ifBlank { ati("Model") }
+                var maker = v("AT+CGMI").ifBlank { ati("Manufacturer") }
                 var usbSerial = runCatching { dev.serialNumber }.getOrNull().orEmpty()
                 var mtpVersion = ""
 
@@ -3886,41 +3889,48 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             // actually parses into a plausible IMEI. Both ADB-side sources go through
                             // normalizeImeis() so an IMEISV (16 digits) is cut back to the real 15-digit
                             // IMEI, same as the modem reads.
-                            var viaService: String? = null
-                            for (code in 1..7) {
-                                if (viaService != null) break
-                                for (cmd in listOf(
-                                    "service call iphonesubinfo $code",
-                                    "service call iphonesubinfo $code i32 0"
-                                )) {
-                                    val raw = adbClient.shell(cmd)
-                                    if (raw.contains("Permission Denial", true) || raw.contains("SecurityException", true)) {
-                                        adbSawPermissionError = true
-                                    }
-                                    viaService = parseParcelDigits(raw)?.let { normalizeImeis(it).firstOrNull() }
-                                    if (viaService != null) break
+                            // ONE shell round trip for every source instead of ~16 separate ones (each
+                            // of those cost a full ADB exchange, which is a big part of why a read that
+                            // fell through to ADB took so long). Sections are tagged with marker lines
+                            // so each Parcel / property block is parsed on its own -- parseParcelDigits
+                            // would otherwise glue the digits of different transaction codes together.
+                            val script = buildString {
+                                for (code in 1..7) {
+                                    append("echo '#S$code'; service call iphonesubinfo $code; ")
+                                    append("echo '#T$code'; service call iphonesubinfo $code i32 0; ")
                                 }
+                                append("echo '#P'; ")
+                                append("getprop ril.imei; getprop ril.imei1; getprop persist.radio.imei; ")
+                                append("getprop persist.radio.imei1; getprop persist.vendor.radio.imei; ")
+                                append("getprop vendor.radio.imei1; getprop ro.ril.oem.imei; getprop gsm.imei; ")
+                                // Unisoc/MediaTek RILs (several Tab A SKUs are not Qualcomm) use these.
+                                append("getprop persist.vendor.radio.imei1; getprop persist.sys.imei; ")
+                                append("getprop ril.ICC_IMEI; getprop vendor.ril.IMEI; ")
+                                // dumpsys prints the service's cached state instead of going through the
+                                // Binder permission check that "service call" hits.
+                                append("echo '#D'; dumpsys iphonesubinfo 2>/dev/null")
                             }
-                            val viaProp = adbClient.shell(
-                                "getprop ril.imei; getprop ril.imei1; getprop persist.radio.imei; " +
-                                    "getprop persist.radio.imei1; getprop persist.vendor.radio.imei; " +
-                                    "getprop vendor.radio.imei1; getprop ro.ril.oem.imei; getprop gsm.imei; " +
-                                    // Not every Samsung tablet SKU is Qualcomm -- the Unisoc/MediaTek
-                                    // RILs some Tab A variants ship use these prop names instead of the
-                                    // persist.radio.* convention above.
-                                    "getprop persist.vendor.radio.imei1; getprop persist.sys.imei; " +
-                                    "getprop ril.ICC_IMEI; getprop vendor.ril.IMEI"
-                            ).lines().mapNotNull { ln -> normalizeImeis(ln).firstOrNull() }.firstOrNull()
-                            // dumpsys reads the service's already-cached internal state and prints it,
-                            // rather than going through the same Binder permission check "service call"
-                            // and getprop both hit -- on firmware where that check silently succeeds with
-                            // an empty result (no exception, so adbSawPermissionError never trips), this
-                            // is the one place the real IMEI can still show up.
-                            val viaDump = (viaService ?: viaProp)?.let { null } ?: run {
-                                val dump = adbClient.shell("dumpsys iphonesubinfo")
-                                Regex("(?i)imei\\w*\\s*[:=]\\s*([0-9]{14,16})").find(dump)
-                                    ?.groupValues?.get(1)?.let { normalizeImeis(it).firstOrNull() }
+                            val all = adbClient.shell(script, timeoutMs = 20000)
+                            if (all.contains("Permission Denial", true) || all.contains("SecurityException", true)) {
+                                adbSawPermissionError = true
                             }
+                            val propIdx = all.indexOf("#P")
+                            val dumpIdx = all.indexOf("#D")
+                            val svcText = if (propIdx >= 0) all.substring(0, propIdx) else all
+                            val propText = if (propIdx >= 0) all.substring(propIdx, if (dumpIdx > propIdx) dumpIdx else all.length) else ""
+                            val dumpText = if (dumpIdx >= 0) all.substring(dumpIdx) else ""
+
+                            var viaService: String? = null
+                            for (block in svcText.split(Regex("(?m)^#[ST]\\d+\\s*$"))) {
+                                viaService = parseParcelDigits(block)?.let { normalizeImeis(it).firstOrNull() }
+                                if (viaService != null) break
+                            }
+                            val viaProp = propText.lines()
+                                .filter { !it.startsWith("#") }
+                                .mapNotNull { ln -> normalizeImeis(ln).firstOrNull() }
+                                .firstOrNull()
+                            val viaDump = Regex("(?i)imei\\w*\\s*[:=]\\s*([0-9]{14,16})").find(dumpText)
+                                ?.groupValues?.get(1)?.let { normalizeImeis(it).firstOrNull() }
                             (viaService ?: viaProp ?: viaDump)?.let { imeis.add(it) }
                         }
                     } finally {
@@ -4017,6 +4027,10 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                                 "includes MODEM."
                     }
                     appendLog("Read Info: the device did not report an IMEI ($why)")
+                    // What the phone actually answered, command by command (with timings), so a read
+                    // that still has no IMEI explains itself instead of needing another round of guessing.
+                    val trace = at["__TRACE"].orEmpty()
+                    if (trace.isNotBlank()) appendLog("Read Info trace:\n$trace")
                 }
                 sections.add(rows.toText())
             }
@@ -4105,8 +4119,13 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             normalizeImeis(kv[k].orEmpty()).forEach { found.add(it) }
         }
         listOf("AT+CGSN", "AT+GSN", "AT+IMEINUM").forEach { k -> imeisFromReply(at[k].orEmpty()).forEach { found.add(it) } }
+        // ATI answers "IMEI: <15 digits>" as a plain line (newer One UI keeps the IMEI(...) field of
+        // DEVCONINFO empty/locked but still answers ATI), possibly one such line per SIM slot.
+        Regex("(?im)^\\s*IMEI\\w*\\s*[:=]\\s*([0-9]{14,16})").findAll(at["ATI"].orEmpty())
+            .forEach { normalizeImeis(it.groupValues[1]).forEach { v -> found.add(v) } }
         if (found.isEmpty()) {
-            Regex("IMEI\\(([0-9;, ]{14,40})").findAll(at.values.joinToString("\n"))
+            // "__"-prefixed keys are internal diagnostics (the read trace), not device replies.
+            Regex("IMEI\\(([0-9;, ]{14,40})").findAll(at.filterKeys { !it.startsWith("__") }.values.joinToString("\n"))
                 .forEach { normalizeImeis(it.groupValues[1]).forEach { v -> found.add(v) } }
         }
         // Last resort only: some basebands' DEVCONINFO mislabels the IMEI field as SERIAL_NO
