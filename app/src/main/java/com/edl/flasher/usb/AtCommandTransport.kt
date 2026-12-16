@@ -503,10 +503,19 @@ class AtCommandTransport(private val context: Context) : Closeable {
         // DEVCONINFO again. SWATD=1 puts the wrapper back afterwards so nothing is left in an
         // unusual state for the rest of the session.
         if (!devConHasImei(devRaw)) {
-            val swatd = exchangeFull(conn, epIn, epOut, "AT+SWATD=0", firstByteMs = 1200, idleMs = 300)
-            val act = exchangeFull(conn, epIn, epOut, "AT+ACTIVATE=0,0,0", firstByteMs = 3000, idleMs = 500)
-            if (act.text.contains("DDEXE", true) || act.text.contains("OK", true) || swatd.gotData) {
+            // Same windows as the plain DEVCONINFO retries, or wider -- SWATD/ACTIVATE are doing
+            // real work inside the modem (switching service-mode state), not just answering a
+            // query, so they get at least as much patience as a query does, and ACTIVATE gets the
+            // same full 8 s the reference tool gives it.
+            val swatd = exchangeFull(conn, epIn, epOut, "AT+SWATD=0", firstByteMs = DEVCONINFO_FIRST_BYTE_MS, idleMs = DEVCONINFO_IDLE_MS)
+            val act = exchangeFull(conn, epIn, epOut, "AT+ACTIVATE=0,0,0", firstByteMs = 8000, idleMs = DEVCONINFO_IDLE_MS)
+            // Even stone silent on both (gotData false on each), the modem can still be mid-switch
+            // internally -- so this always settles for at least a bit, and the full 3 s whenever
+            // either command actually acked something.
+            if (act.text.contains("DDEXE", true) || act.text.contains("OK", true) || swatd.gotData || act.gotData) {
                 kotlinx.coroutines.delay(3000)
+            } else {
+                kotlinx.coroutines.delay(1200)
             }
             val unlocked = exchangeFull(
                 conn, epIn, epOut, "AT+DEVCONINFO",
@@ -522,7 +531,7 @@ class AtCommandTransport(private val context: Context) : Closeable {
                 devRaw = out["AT+DEVCONINFO"].orEmpty()
             }
             // Re-enable the AT wrapper so later reads/other tabs see a normal modem again.
-            exchangeFull(conn, epIn, epOut, "AT+SWATD=1", firstByteMs = 800, idleMs = 250)
+            exchangeFull(conn, epIn, epOut, "AT+SWATD=1", firstByteMs = 1500, idleMs = 300)
         }
 
         // ---- 2) Optional commands. Stop asking once the port has gone quiet twice in a row. ----
