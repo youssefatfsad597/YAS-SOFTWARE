@@ -113,7 +113,10 @@ object LogSanitizer {
         r = r.replace(Regex("\\s*\\((?:ret|VID)=[^)]*\\)"), "")
         r = r.replace(Regex("\\s*(?:on )?\\bLUN \\d+"), "")
         r = r.replace(Regex("\\s*\\[[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}\\]"), "")
-        r = r.replace(Regex("\\s*0x[0-9A-Fa-f]+"), "")
+        // Strip only LONG hex tokens (16+ digits = device-unique IDs like MEIDs).
+        // Short hex (0x400, 0x5FD28, 0x40000000, 0x7fe83c09a04c) is exactly the data a
+        // technician needs to diagnose an MTK stage-2 transfer, so it stays visible.
+        r = r.replace(Regex("\\s*0x[0-9A-Fa-f]{16,}"), "")
         r = r.replace(Regex(" {2,}"), " ")
         return r.trim()
     }
