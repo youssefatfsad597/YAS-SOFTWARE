@@ -91,3 +91,75 @@ booting device to da: OK
 
 لو ظهر أي فشل تاني، انسخ اللوج كامل — السطور الجديدة بتحدد آخر خطوة نجحت بالظبط
 (BOOT-TO / قبول الطول / رقم الحزمة) فالتشخيص هيبقى مباشر.
+
+---
+
+# الجولة 2 — 2026-12-21 (مساءً) — فشل نقل stage 2 عند offset 1024
+
+## لوج الجولة الأولى بعد الإصلاح
+
+```
+[23:10:30] DA2: full region 392744 bytes, signature block 256 bytes stripped -> uploading 392488 bytes
+[23:10:31] [DA] BOOT-TO accepted -- DA asks for MEM://... (packet_length ...)
+[23:10:31] [DA] Upload: 392488 bytes in ...-byte packets
+[23:10:47] booting device to da: FAIL -- MTK USB write failed at offset 1024
+```
+
+التقدم: 392488 = 0x5FD28 بالظبط (نفس رقم TSM) — إصلاح التوقيع شغال 100%. الفشل اتنقل
+من offset 0 لـ **offset 1024**: أول حزمتين (512×2) عدوا والـ DA وقف عن القراءة بعدهم
+بالظبط. 1024 = 0x400 = حجم الـ frame الحقيقي اللي الـ DA بيقراه في المرة الواحدة.
+
+## السبب الجذري
+
+في بروتوكول XML DA v6، نقل البيانات ماشي بـ **frames متفق عليها**:
+
+```
+ack_value(length) -> OK -> [ack_value(0) -> OK -> frame(packet_length بايت) -> OK] × N -> CMD:END -> CMD:START
+```
+
+الـ DA بيقرأ **بالظبط** packet_length بايت لكل frame وبعدها بيستنى ack جديد. الأداة
+كانت بتبعت frames أكبر من اللي الـ DA بيقبله فعلاً (0x1000 بدل 0x400)، فالـ DA قرأ
+1024 بايت وقال "frame خلص" وبعت OK واستنى ack — والأداة فضلت تكتب في الـ frame
+الواحد → البافر اتملى → STALL عند 1024 بالظبط → 3 محاولات (~16 ثانية) → فشل.
+
+## التعديلات (الجولة 2)
+
+1. **`protocol/MtkDaXml.kt`**
+   - `upload()`: **إعادة مزامنة ذكية عند الـ stall** — لو الكتابة فشلت بعد N بايت:
+     probe سريع (3 ثواني) على الـ IN:
+     - رد "OK" وصل → الـ DA قفل frame بحجم N → **نتعلم الحجم الحقيقي ونكمل بيه**
+       (البايتات الباقية بتتلقط في الـ frames اللي بعدها — الستريم محسوب بالموقع).
+     - صمت → الـ DA لسه جوه الـ frame → نكمل كتابة الباقي من نفس النقطة.
+     - الاتنين بيرجعوا للحوار الطبيعي بدون إعادة إرسال أي حاجة اتاكلت.
+   - fallback الـ `packet_length` بقى **0x400** بدل 0x1000 (دليل الجهاز ده).
+   - `xsendData()` بيبلغ بعد البايتات المتباعدة فعلاً (`MtkUsbWriteException.bytesSent`).
+   - `bootTo()` بينفضخ رد DOWNLOAD-FILE كامل بالحقول (info/checksum/packet_length/source_file).
+   - `getResponse/xread/patientReadFully` بياخدوا deadline اختياري (للـ probe).
+
+2. **`usb/MtkUsbTransport.kt`**
+   - استثناء جديد `MtkUsbWriteException(bytesSent)` بيشيل عدد البايتات المتباعدة فعلاً —
+     الـ stall بقت معلومة تشخيصية مش مجرد فشل.
+
+3. **`ui/LogSanitizer.kt`**
+   - الـ hex القصيرة (0x400 / 0x5FD28 / 0x40000000...) بقت **ظاهرة** في اللوج — كانت
+     بتتغطي كلها وده كان بيخفي الـ packet_length وأرقام التشخيص. البتغطية فضلت بس
+     للـ hex الطويلة (16+ خانة = الـ IDs الفريدة زي MEID).
+
+4. **الإصدار**: versionCode 16 / versionName `4.5-X135G-DA2-Frame-Resync`.
+
+## اللوج المتوقع بعد الجولة 2
+
+```
+[DA] DOWNLOAD-FILE answer: info=2nd-DA checksum=CHK_NO packet_length=0x... source_file=MEM://0x7fe83c09a04c:0x5fd28
+[DA] Upload: 392488 bytes (0x5fd28) in 0x...-byte packets
+```
+
+ولو حصل stall (نادراً — بيتصلح أوتوماتيك):
+
+```
+[DA] Frame stall at byte 1024 of a 0x1000 frame -- probing DA state...
+[DA] DA closed a 0x400-byte frame (announced 0x1000) -- resyncing to the learned frame size.
+booting device to da: OK
+```
+
+كويس إنك تبعت اللوج كامل بعد التجربة — سطر `packet_length=` هيقولنا الرقم الحقيقي.
