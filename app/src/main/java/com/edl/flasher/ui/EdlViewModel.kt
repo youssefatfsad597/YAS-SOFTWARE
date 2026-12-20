@@ -3055,9 +3055,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         // so NO preloader file is needed. In BROM mode the preloader is not running, so
         // the cached copy saved by "Save EMI preloader from device" is booted (auth/DAA
         // respected), or the connect aborts with a clear dialog. "External preloader
-        // file" keeps the classic manual flow untouched (mtkclient parse_preloader flow:
-        // SEND_DA sig_len 0x100 + JUMP_DA, then continue the DA upload through the
-        // running preloader -- the classic SLA/DAA "Auth Bypass" path).
+        // file" boots the file ONLY on a BROM link (classic mtkclient parse_preloader
+        // flow: SEND_DA sig_len 0x100 + JUMP_DA, then continue the DA upload through
+        // the running preloader -- the classic SLA/DAA "Auth Bypass" path); on a
+        // preloader link the file is skipped automatically, because the running
+        // DAA-protected preloader rejects a pushed preloader image.
         val emiFromDevice = _uiState.value.x135gEmiMode == "device"
         if (emiFromDevice && !mtkBrom.isBrom) {
             appendLog(
@@ -3087,8 +3089,26 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             appendLog("Booting the cached EMI preloader: ${cached.name} (DAA auth respected)...")
             bootPreloaderBytes(cached.readBytes())
         } else {
+            // External preloader file mode: the file is booted ONLY on a BROM link,
+            // where no preloader is running and DRAM still needs its EMI params
+            // (mtkclient boots a preloader exclusively from BROM; on a preloader link
+            // it goes straight to the DA upload through the RUNNING preloader).
+            // On a running, DAA-protected preloader a pushed preloader image is
+            // rejected by its signature check ("Upload failed, status ..."), so the
+            // boot is skipped automatically here and the file is saved for the next
+            // BROM-mode connect.
             val preloaderUri = _uiState.value.x135gPreloaderUri
-            if (preloaderUri != null) {
+            if (!mtkBrom.isBrom) {
+                if (preloaderUri != null) {
+                    appendLog(
+                        "External preloader file skipped automatically: the device's own preloader is already " +
+                            "running (preloader mode) and a DAA-protected preloader rejects a preloader image pushed " +
+                            "via SEND_DA. The file will be booted on a BROM-mode connect (Vol+ / Vol- while plugging)."
+                    )
+                } else {
+                    appendLog("Preloader mode: the device's own preloader is already running -- no preloader file needed.")
+                }
+            } else if (preloaderUri != null) {
                 val plRaw = openInputStreamOrThrow(preloaderUri).use { it.readBytes() }
                 bootPreloaderBytes(plRaw)
             }
@@ -3124,8 +3144,9 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         if (!mtkBrom.sendDa(da1Region.startAddr, da1.size, da1Region.sigLen, da1)) {
             appendLog("Downloading DA file... [FAIL]")
             throw IllegalStateException(
-                "SEND_DA (stage 1) was rejected. If the port needs an auth file, pick it in the tab " +
-                    "(BROM mode only); SLA is handled automatically, and for locked preloaders pick the device's preloader file, then retry."
+                "SEND_DA (stage 1) was rejected by the device. On a DAA-protected preloader this means the DA " +
+                    "image signature was not accepted: use the device's own signed DA file, or connect in BROM mode " +
+                    "(Vol+ / Vol- while plugging) where the selected auth file and the automatic SLA handling apply."
             )
         }
         appendLog("Downloading DA file... [OK]")
