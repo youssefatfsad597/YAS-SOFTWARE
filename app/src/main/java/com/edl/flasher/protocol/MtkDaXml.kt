@@ -183,6 +183,23 @@ class MtkDaXml(
         return String(data, Charsets.UTF_8).trimEnd('\u0000')
     }
 
+    /** Reads one flow frame, skipping DA log frames (defensive). mtkclient keeps the DA
+     *  log on UART (log_channel=UART default) so its XML stream never interleaves log
+     *  output; if a build pushes logs over USB anyway, they arrive as extra flow frames
+     *  that would otherwise desync the dialog and poison the next command. Protocol
+     *  frames always start with OK / ERR! or are XML; anything else is logged and skipped.
+     *  Bounded so a genuinely stuck stream still surfaces as a normal timeout. */
+    private fun getResponseSkipLogs(maxSkips: Int = 8): String {
+        repeat(maxSkips) {
+            val data = getResponse()
+            val isProtocol = data.startsWith("OK") || data.startsWith("ERR!") ||
+                data.startsWith("<?xml") || data.contains("<command>") || data.isEmpty()
+            if (isProtocol) return data
+            log("[DA][LOG] ${data.take(120)}")
+        }
+        return getResponse()
+    }
+
     private fun ack() = xsend("OK\u0000")
 
     private fun ackValue(value: Int) =
@@ -198,7 +215,7 @@ class MtkDaXml(
     // ---------------------------------------------------------------------------------
 
     private fun getCommandResult(): CmdResult {
-        var data = getResponse()
+        var data = getResponseSkipLogs()
         var cmd = field(data, "command")
         if (cmd.isEmpty() && data.contains("OK@")) {
             // A bare "OK@0x..." length answer: read that many bytes inline.
@@ -279,7 +296,7 @@ class MtkDaXml(
     private fun sendCommand(xmldata: String, noack: Boolean = false): Any? {
         val cmdName = Regex("CMD:[A-Z0-9\\-]+").find(xmldata)?.value ?: "XML"
         xsend(xmldata)
-        val result = getResponse()
+        val result = getResponseSkipLogs()
         if (result == "OK") {
             if (noack) return true
             return when (val r = getCommandResult()) {
@@ -338,12 +355,18 @@ class MtkDaXml(
         append("</da>")
     }
 
+    // log_channel MUST be UART (mtkclient default, xml_cmd.py cmd_set_runtime_parameter
+    // signature). With USB the DA1 streams its log lines over the SAME USB flow channel
+    // right after accepting this command -- the X135G run proved it: SET-RUNTIME-PARAMETER
+    // was accepted (initialize_dram=NO) and the very next command timed out because the
+    // log flood desynced the XML framing. On UART the logs leave via the device's UART
+    // pins and the USB stream stays a clean XML dialog.
     private fun cmdSetRuntimeParameter(initializeDram: Boolean): String = cmd(
         "SET-RUNTIME-PARAMETER",
         "<checksum_level>NONE</checksum_level>",
         "<battery_exist>AUTO-DETECT</battery_exist>",
         "<da_log_level>INFO</da_log_level>",
-        "<log_channel>USB</log_channel>",
+        "<log_channel>UART</log_channel>",
         "<system_os>LINUX</system_os>",
         version = "1.1"
     ).replace("</da>", "<adv><initialize_dram>${if (initializeDram) "YES" else "NO"}</initialize_dram></adv></da>")
