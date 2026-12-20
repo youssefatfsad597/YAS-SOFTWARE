@@ -163,3 +163,121 @@ booting device to da: OK
 ```
 
 كويس إنك تبعت اللوج كامل بعد التجربة — سطر `packet_length=` هيقولنا الرقم الحقيقي.
+
+---
+
+# الجولة 3 — 2026-12-21 (ليلاً) — فشل عند byte 1024 رغم resync الجولة 2
+
+## لوج الجولة الثانية بعد الإصلاح
+
+```
+[23:49:18] DA2: full region 392744 bytes (0x5fe28), signature block 256 bytes stripped -> uploading 392488 bytes (0x5fd28) [mtkclient da2[:-sig_len] parity]
+[23:49:19] [DA] CMD:START received after 202 ms -- ack sent.
+[23:49:19] [DA] SET-RUNTIME-PARAMETER accepted (initialize_dram=NO).
+[23:49:19] [DA] BOOT-TO: at/jmp 0x40000000, 392488 bytes (0x5fd28)
+[23:49:19] [DA] DOWNLOAD-FILE answer: info=2nd-DA checksum=CHK_NO packet_length=0x1000 source_file=MEM://0x7fe83c09a04c:0x5fd28
+[23:49:19] [DA] Upload: 392488 bytes (0x5fd28) in 0x1000-byte packets
+[23:49:36] [DA] Frame stall at byte 1024 of a 0x1000 frame -- probing DA state...
+[23:49:36] booting device to da: FAIL -- Upload: DA aborted the transfer (ERR)
+```
+
+التقدم: كل الـ placeholders بقيت ظاهرة بالقيم الحقيقية (0x5fe28 / 0x5fd28 /
+packet_length=0x1000 / source_file كامل) — يعني إصلاحات اللوج شغالة. والرقم المعلن
+من الـ DA بقى معروف: **0x1000**، والـ DA أكل **1024 بالظبط** وبعدها ERR.
+
+## ليه resync الجولة 2 ما نجحش؟
+
+- الـ DA لما يقرأ 0x400 بيوقف القراءة ويستنى ack جديد. الأداة كانت لسه مكتبة باقي
+  الـ frame (0x1000) → **جمود ثنائي**: الهوست مكتبة والـ DA مستناه.
+- بعد ~15 ثانية الـ DA بيجه الحوار وبعت ERR. الـ probe بتاع الأداة بيشتغل بعد الـ
+  write timeout بتاع الهوست (~17 ث) — يعني *بعد* ما الـ DA بعت ERR — فمسار "تعلم
+  الحجم" (اللي محتاج OK) عمره ما اشتغل، ومسار "كمّل الكتابة" مستحيل لأن الـ DA
+  أعلن إجهاض الحوار أصلاً.
+
+## السبب الجذري المزدوج (مقارنة سطر-بسطر مع mtkclient xml_lib.py)
+
+1. **صيغة ack الطول كانت غلط**: mtkclient `ack_value()` بيصيغ
+   `f"OK@{hex(length)}\0"` — ودالة `hex()` في بايثون دايماً بتحط بادئة `0x` →
+   السلك بيستلم `OK@0x5fd28`. الأداة كانت بتبعت `OK@5fd28` (لأن
+   `Long.toHexString` من غير بادئة). ده **أول ack بقيمة في الجلسة كلها** — الـ
+   XML commands كلها كانت سليمة، وأول مكان بيكسر فيه السلك هو بالظبط قبل بدء نقل
+   الـ stage 2. لو الـ DA مش قادر يترجم الـ ack بيرجع لقيمه الداخلية الافتراضية.
+2. **حجم الفريم**: حتى مع ack سليم، الـ DA بتاع X135G أعلن 0x1000 لكن قارئ
+   البيانات عنده بيقف عند **0x400 بالضبط** (تشغيلتين، بنائين مختلفين، نفس نقطة
+   التوقف). mtkclient بيثق في الرقم المعلن — لكن السلسلة دي متجربة على أجهزة
+   تانية؛ على الجهاز ده الرقم المعلن أكبر من القارئ الفعلي.
+
+## التعديلات (الجولة 3)
+
+1. **`protocol/MtkDaXml.kt`**
+   - `ackValue()`: بيبعت `OK@0x<hex>` بالبادئة — مطابقة حرفية لـ mtkclient
+     (`ack_value` → `f"OK@{hex(v)}\0"`).
+   - `upload()`: حجم الفريم يبدأ **0x400 دايماً** — الرقم المعلن بيتقبل بس لو كان
+     ≤ 0x400 (وإلا 0x400). 0x400 مستحيل يعمل جمود: كل فريم بيتاكل بالكامل قبل
+     الـ ack اللي بعده. كلفة إضافية: 384 فريم × round-trip ≈ ~2 ثانية لـ 392KB.
+   - مسار الـ ERR في الـ probe بقى يفسّر نفسه في اللوج (frame-size deadlock) بدل
+     رسالة مجردة.
+   - سطر لوج الرفع بقى: `in 0x400-byte packets (DA announced 0x1000 -- oversized
+     for its reader)`.
+   - الـ resync فضل زي ما هو **كشبكة أمان** لو طلع القارئ أصغر من 0x400.
+
+2. **الإصدار**: versionCode 17 / versionName `4.6-X135G-Upload-Handshake`.
+
+## اللوج المتوقع بعد الجولة 3
+
+```
+[DA] DOWNLOAD-FILE answer: info=2nd-DA checksum=CHK_NO packet_length=0x1000 source_file=MEM://0x7fe83c09a04c:0x5fd28
+[DA] Upload: 392488 bytes (0x5fd28) in 0x400-byte packets (DA announced 0x1000 -- oversized for its reader)
+booting device to da: OK
+```
+
+وبعدها تدفق ما بعد الـ DA2 العادي (host-capability + hw-init + USB speed + SLA +
+GET-HW-INFO + LIFE-CYCLE). لو القارئ أصغر من 0x400 (مستبعد — الدليل بيقول 1024
+بالظبط) هتظهر سطور resync بيتعلم الحجم ويكمل. ابعت اللوج كامل بعد التجربة.
+
+---
+
+# المراجعة النهائية الكاملة (قبل تسليم الجولة 3) — 2026-12-21
+
+مراجعة سطر-بسطر لكل المسارات اللي هتشتغل مباشرة بعد نجاح الـ DA2، مقارنة بـ
+mtkclient (xml_lib.py + xml_cmd.py + storage.py + sla.py):
+
+| المسار | الحالة |
+|---|---|
+| الإطار الثنائي (magic/datatype/length + NUL المنهي للنص + طول الـ payload) | مطابق حرفياً ✓ |
+| `ack()` / `ackValue()` | مطابق حرفياً بعد إصلاح بادئة `0x` ✓ |
+| `sendCommand` / `getCommandResult` (OK → END → START + drainage) | مطابق ✓ |
+| `upload()` — مصافحة كل فريم + resync + إغلاق END/START | مطابق + 0x400 ✓ |
+| `download()` / `downloadRaw()` (القراءة للـ HW info / جدول الأقسام / READ-FLASH) | مطابق ✓ |
+| `writeFlash` (FILE-SYS-OPERATION → ack_value(length) → DOWNLOAD-FILE → upload(raw)) + padding 512 | مطابق ✓ |
+| `eraseFlash` حوار كامل | مطابق (أفضل من formatflash بتاع mtkclient اللي فيه قراءة زائدة) ✓ |
+| `erasePartition` | **اتصلّح: fallback إلى ERASE-FLASH** (mtkclient مش بيستخدم ERASE-PARTITION في XML أصلاً — وبدون fallback زرار المسح العام كان هيقع لو الـ DA رفضها) ✓ |
+| SLA: `checkSla` → `getDevInfo` (rnd/hrid/socid) → مطابقة المفتاح في DA2 → OAEP-SHA256/MGF1 → SECURITY-SET-FLASH-POLICY → upload | مطابق ✓ (بديل Transsion الثابت + الـ zero signature موجودين حرفياً) |
+| `checkLifecycle` (EMMC-CONTROL / LIFE-CYCLE-STATUS) | مطابق ✓ |
+| `getHwInfo` / `getSysProperty` / `REBOOT` (حوار كامل زي mtkclient سطر 1053) | مطابق ✓ |
+| كل نصوص أوامر XML (BOOT-TO/GET-HW-INFO/GET-DEV-FW-INFO/GET-SYS-PROPERTY/READ-PARTITION-TABLE/READ-FLASH/WRITE-FLASH/ERASE-FLASH/SET-HOST-INFO/HOST-SUPPORTED-COMMANDS/EMMC-CONTROL/CAN-HIGHER-USB-SPEED) بعناوين MEM:// السحرية | مطابقة حرفياً ✓ |
+| وحدة إزاحات READ/WRITE/ERASE-FLASH = **بايت** (mtkclient بيقسم قيم جدول الأقسام على 512 عشان يطلع سكتور — يعني الـ DA بيرجع بايتات والأداة شغالة بالبايت) | صحيح ✓ |
+| `MtkUsbTransport.write()` — ترقيم 512 بايت + عدّاد bytesSent للـ resync | صحيح ✓ |
+| القراءات الصبورة (patient read بنموذج mtkclient) + 20 ثانية لـ CMD:START | صحيح ✓ |
+
+## تحسين واحد إضافي في الجولة النهائية
+
+**`EdlViewModel.x135gErasePartition`**: بقى يعمل fallback لـ `eraseFlash` (محو
+بمدى raw) لو الـ DA رفض `ERASE-PARTITION` — نفس نمط `x135gEraseFrp` والمسح الآمن.
+الحوار بعد `ERR!UNSUPPORTED` بيتم تصفيته في `sendCommand` فإعادة المحاولة بتبدأ
+نضيفة.
+
+## أخطاء محتملة انتبه لها في اللوج الجاي (مش عيوب كود)
+
+1. **SLA مرحلة الـ DA**: لو `DA.SLA` طلع ENABLED ومفيش مفتاح مطابق للـ agent ده في
+   MtkSlaKeys، الأداة هتجرب الـ zero signature وغالباً الـ DA هيرفضها — اللوج هيقول
+   "SLA signature" بوضوح وساعتها محتاجين مفتاح Samsung DA-SLA. (لو DISABLED —
+   مش هنحتاج حاجة، وده الأرجح لأن TSM شغال عادي.)
+2. **CAN-HIGHER-USB-SPEED**: غير قاتل — لو الـ DA رفضه هيتسجل ونتخطاه.
+3. **ملف الـ DA الجديد MTK_DA_V6.bin (9.9MB)**: التقطيع per-chipset شغال ("Using DA
+   entry for HW code 0x1208") — بس لو حجم الـ DA2 region اختلف هيظهر في اللوج
+   بنفس سطر `DA2: full region ... stripped -> uploading ...` ف راجع الرقم.
+
+**الإصدار النهائي**: versionCode 17 / versionName `4.6-X135G-Upload-Handshake`
+(الملفات النهائية: `MtkDaXml.kt` + `EdlViewModel.kt` + `app/build.gradle.kts` +
+هذا المستند).
