@@ -491,17 +491,58 @@ class MtkDaXml(
     }
 
     /** Host capability + hardware init + host info (mtkclient upload_da1 tail).
-     *  Host info uses the mtkclient timestamp format (empty string -> now). */
+     *  Host info uses the mtkclient timestamp format (empty string -> now).
+     *
+     *  mtkclient calls these three send_commands WITHOUT checking their results
+     *  (xml_lib.py upload_da1: "self.setup_env(); self.setup_hw_init();
+     *  self.setup_host_info()"), and send_command itself turns dialog-level
+     *  rejections (ERR!UNSUPPORTED / CMD:END with result != OK) into a drained
+     *  False -- never an exception. So a DA that refuses any of these still ends
+     *  up with a working session. Same tolerance here: the rejection was already
+     *  drained inside sendCommand (reply read, acked, CMD:START consumed), so the
+     *  dialog is clean for the next command; log it and move on. Transport-level
+     *  failures (timeouts / disconnects, plain IOException) still propagate --
+     *  they mean the DA itself is gone, exactly like in mtkclient. */
     fun setupHost() {
-        sendCommand(cmdHostSupportedCommands())
-        sendCommand(cmdNotifyInitHw())
-        sendCommand(cmdSetHostInfo(""))
+        try {
+            sendCommand(cmdHostSupportedCommands())
+        } catch (e: DaXmlException) {
+            log("[DA] DA1 rejected HOST-SUPPORTED-COMMANDS (${e.message}) -- tolerated, non-fatal (mtkclient upload_da1 ignores this result).")
+        }
+        try {
+            sendCommand(cmdNotifyInitHw())
+        } catch (e: DaXmlException) {
+            log("[DA] DA1 rejected NOTIFY-INIT-HW (${e.message}) -- tolerated, non-fatal (mtkclient upload_da1 ignores this result).")
+        }
+        try {
+            sendCommand(cmdSetHostInfo(""))
+        } catch (e: DaXmlException) {
+            log("[DA] DA1 rejected SET-HOST-INFO (${e.message}) -- tolerated, non-fatal (mtkclient upload_da1 ignores this result).")
+        }
     }
 
-    /** host capability + hardware init AGAIN once DA2 is running (mtkclient upload_da). */
+    /** host capability + hardware init AGAIN once DA2 is running (mtkclient upload_da:
+     *  "self.setup_hw_init()" directly after boot_to, result unchecked there too).
+     *
+     *  THE X135G FIX (2026-12-21 00:41 log): the Samsung v6 agent answers the
+     *  post-transfer re-announce with plain-text ERR!UNSUPPORTED -> the tool used to
+     *  throw DaXmlException("DA does not support: HOST-SUPPORTED-COMMANDS") and abort
+     *  a transfer that had ALREADY completed. mtkclient tolerates exactly this:
+     *  send_command returns False on ERR!UNSUPPORTED after draining, and setup_hw_init
+     *  never looks at it -- the flash proceeds (speed bump -> SLA -> GET-HW-INFO all
+     *  still work). Keep the same contract: reject -> drained -> logged -> next
+     *  command; only real transport deaths (timeout/disconnect) stay fatal. */
     fun setupHwInit() {
-        sendCommand(cmdHostSupportedCommands())
-        sendCommand(cmdNotifyInitHw())
+        try {
+            sendCommand(cmdHostSupportedCommands())
+        } catch (e: DaXmlException) {
+            log("[DA] DA2 rejected HOST-SUPPORTED-COMMANDS (${e.message}) -- tolerated, non-fatal (mtkclient setup_hw_init ignores this result; the stage-2 transfer is already complete).")
+        }
+        try {
+            sendCommand(cmdNotifyInitHw())
+        } catch (e: DaXmlException) {
+            log("[DA] DA2 rejected NOTIFY-INIT-HW (${e.message}) -- tolerated, non-fatal (mtkclient setup_hw_init ignores this result).")
+        }
     }
 
     /** USB speed bump -- only sent after DA2 is up (mtkclient change_usb_speed). */
