@@ -17,8 +17,8 @@ android {
         applicationId = "com.yas.flashedl"
         minSdk = 26
         targetSdk = 34
-        versionCode = 17
-        versionName = "4.6-X135G-Upload-Handshake"
+        versionCode = 18
+        versionName = "4.7-X135G-Da2-Setup-Tolerance"
 
         externalNativeBuild {
             cmake {
