@@ -93,6 +93,9 @@ class MtkDaXml(
     var devRnd: ByteArray = ByteArray(0)
         private set
 
+    /** Budget for [patientReadFully] per read (mtkclient usbread retry window). */
+    private var readDeadlineMs: Long = 10_000L
+
     // ---------------------------------------------------------------------------------
     // Packet framing
     // ---------------------------------------------------------------------------------
@@ -126,7 +129,7 @@ class MtkDaXml(
     /** Reads one protocol-flow packet; DA log messages (DT_MESSAGE) are drained and logged. */
     private fun xread(): Int {
         while (true) {
-            val hdr = usb.readFully(12)
+            val hdr = patientReadFully(12)
             val magic = (hdr[0].toInt() and 0xFF) or ((hdr[1].toInt() and 0xFF) shl 8) or
                 ((hdr[2].toInt() and 0xFF) shl 16) or ((hdr[3].toInt() and 0xFF) shl 24)
             if (magic != MAGIC) throw DaXmlException("Wrong packet magic: 0x${magic.toLong().toString(16)}")
@@ -136,8 +139,8 @@ class MtkDaXml(
                 ((hdr[10].toInt() and 0xFF) shl 16) or ((hdr[11].toInt() and 0xFF) shl 24)
             if (datatype == DT_MESSAGE) {
                 // 16-byte header on messages: extra u32 priority, payload = length-4.
-                val prio = usb.readFully(4)
-                val msg = usb.readFully(length - 4)
+                val prio = patientReadFully(4)
+                val msg = patientReadFully(length - 4)
                 val text = String(msg, Charsets.UTF_8).trimEnd('\u0000')
                 if (text.isNotBlank()) log("[DA] ${text}")
                 continue
@@ -147,9 +150,36 @@ class MtkDaXml(
         }
     }
 
+    /**
+     * mtkclient usblib.usbread semantics: a short read/timeout does NOT abort the
+     * transfer -- the per-attempt timeout GROWS (0, 1, 2, ... up to maxtimeout) and the
+     * read is retried until the deadline. That patience is what lets mtkclient read the
+     * DA's CMD:START announcement directly after JUMP_DA while the DA is still exec'ing.
+     * A device disconnect propagates immediately so the caller can reopen the
+     * re-enumerated port (see the JUMP_DA recovery in EdlViewModel).
+     */
+    private fun patientReadFully(length: Int): ByteArray {
+        val deadline = System.currentTimeMillis() + readDeadlineMs
+        var attemptTimeoutMs = 200L
+        while (true) {
+            try {
+                return usb.readFully(length, attemptTimeoutMs.toInt())
+            } catch (e: IOException) {
+                if (e.message?.contains("disconnected", ignoreCase = true) == true) throw e
+                if (System.currentTimeMillis() >= deadline) {
+                    throw IOException(
+                        "MTK DA read timed out after ${readDeadlineMs / 1000} s " +
+                            "(patient read exhausted, mtkclient usbread semantics)"
+                    )
+                }
+                attemptTimeoutMs = minOf(attemptTimeoutMs * 2, 2000L)
+            }
+        }
+    }
+
     private fun getResponse(): String {
         val length = xread()
-        val data = usb.readFully(length)
+        val data = patientReadFully(length)
         return String(data, Charsets.UTF_8).trimEnd('\u0000')
     }
 
@@ -345,9 +375,21 @@ class MtkDaXml(
     // DA bring-up
     // ---------------------------------------------------------------------------------
 
-    /** The XML DA announces itself with a bare CMD:START right after JUMP_DA. */
-    fun expectStart() {
-        if (getCommandResult() !is CmdStart) throw DaXmlException("DA did not announce CMD:START")
+    /** The XML DA announces itself with a bare CMD:START right after JUMP_DA. The DA
+     *  needs a moment to exec, so the first read uses an extended patient-read budget
+     *  ([deadlineMs], mtkclient waits with growing timeouts the same way). */
+    fun expectStart(deadlineMs: Long = 20_000L) {
+        readDeadlineMs = deadlineMs
+        val started = System.currentTimeMillis()
+        val result = runCatching { getCommandResult() }
+        readDeadlineMs = 10_000L
+        if (result.getOrNull() !is CmdStart) {
+            val waited = (System.currentTimeMillis() - started) / 1000
+            throw DaXmlException(
+                "DA did not announce CMD:START within $waited s " +
+                    (result.exceptionOrNull()?.let { "-- ${it.message}" } ?: "-- unexpected response")
+            )
+        }
     }
 
     /** SET-RUNTIME-PARAMETER: log level / channel, dram init (mtkclient setup_env). */
