@@ -119,21 +119,32 @@ class MtkUsbTransport(
     fun write(data: ByteArray, offset: Int = 0, length: Int = data.size - offset, timeoutMs: Int = 10000) {
         val conn = connection ?: throw IOException("MTK USB connection not open")
         val out = epOut ?: throw IOException("MTK bulk OUT endpoint missing")
+        // mtkclient usblib.write(): every command/payload goes on the wire as
+        // wMaxPacketSize packets (512 B on HS), never as one huge bulkTransfer --
+        // exactly the packetization libusb produces on the PC. Each packet gets up
+        // to 3 attempts (i == 3 -> fail); a stalled endpoint gets one clear-halt
+        // rescue between attempts (superset of mtkclient, needed on Android where
+        // a STALL never self-clears). The absolute stream offset is kept in the
+        // error so a failed transfer is locatable in the log.
+        val pktsize = out.maxPacketSize
         var sent = 0
         while (sent < length) {
-            val chunk = min(USB_CHUNK_LIMIT, length - sent)
+            val chunk = min(pktsize, length - sent)
             var n = conn.bulkTransfer(out, data, offset + sent, chunk, timeoutMs)
-            if (n < 0 && isDeviceAttached()) {
+            var attempts = 1
+            val retryTimeout = min(timeoutMs, 2000)
+            while (n < 0 && attempts < 3 && isDeviceAttached()) {
                 clearHalt(out)
                 Thread.sleep(100)
-                n = conn.bulkTransfer(out, data, offset + sent, chunk, timeoutMs)
+                n = conn.bulkTransfer(out, data, offset + sent, chunk, retryTimeout)
+                attempts++
             }
             if (n < 0) {
                 if (!isDeviceAttached()) {
                     close()
                     throw IOException("MTK USB device disconnected")
                 }
-                throw IOException("MTK USB write failed at offset ${offset + sent} (ret=$n)")
+                throw IOException("MTK USB write failed at offset ${offset + sent} (ret=$n, $attempts attempts, packet=$chunk)")
             }
             sent += n
         }
