@@ -1,6 +1,7 @@
 package com.edl.flasher.protocol
 
 import com.edl.flasher.usb.MtkUsbTransport
+import com.edl.flasher.usb.MtkUsbWriteException
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -126,10 +127,24 @@ class MtkDaXml(
         usb.write(data)
     }
 
-    /** Reads one protocol-flow packet; DA log messages (DT_MESSAGE) are drained and logged. */
-    private fun xread(): Int {
+    /** Sends one raw DATA frame (header + payload) for upload(): reports how many PAYLOAD
+     *  bytes reached the device when the DA stalls mid-frame (MtkUsbWriteException.bytesSent)
+     *  so the caller can resync the frame dialog. Small ack frames keep using plain xsend. */
+    private fun xsendData(data: ByteArray) {
+        try {
+            usb.write(header(DT_PROTOCOL_FLOW, data.size))
+        } catch (e: MtkUsbWriteException) {
+            throw MtkUsbWriteException(0, "MTK USB write failed on the data-frame header", e)
+        }
+        usb.write(data)
+    }
+
+    /** Reads one protocol-flow packet; DA log messages (DT_MESSAGE) are drained and logged.
+     *  [deadlineMs] bounds the whole frame header+payload read (probeResponse uses a short
+     *  deadline to distinguish 'DA closed a short frame' from 'DA still mid-frame'). */
+    private fun xread(deadlineMs: Long = readDeadlineMs): Int {
         while (true) {
-            val hdr = patientReadFully(12)
+            val hdr = patientReadFully(12, deadlineMs)
             val magic = (hdr[0].toInt() and 0xFF) or ((hdr[1].toInt() and 0xFF) shl 8) or
                 ((hdr[2].toInt() and 0xFF) shl 16) or ((hdr[3].toInt() and 0xFF) shl 24)
             if (magic != MAGIC) throw DaXmlException("Wrong packet magic: 0x${magic.toLong().toString(16)}")
@@ -139,8 +154,8 @@ class MtkDaXml(
                 ((hdr[10].toInt() and 0xFF) shl 16) or ((hdr[11].toInt() and 0xFF) shl 24)
             if (datatype == DT_MESSAGE) {
                 // 16-byte header on messages: extra u32 priority, payload = length-4.
-                val prio = patientReadFully(4)
-                val msg = patientReadFully(length - 4)
+                val prio = patientReadFully(4, deadlineMs)
+                val msg = patientReadFully(length - 4, deadlineMs)
                 val text = String(msg, Charsets.UTF_8).trimEnd('\u0000')
                 if (text.isNotBlank()) log("[DA] ${text}")
                 continue
@@ -158,8 +173,8 @@ class MtkDaXml(
      * A device disconnect propagates immediately so the caller can reopen the
      * re-enumerated port (see the JUMP_DA recovery in EdlViewModel).
      */
-    private fun patientReadFully(length: Int): ByteArray {
-        val deadline = System.currentTimeMillis() + readDeadlineMs
+    private fun patientReadFully(length: Int, deadlineMs: Long = readDeadlineMs): ByteArray {
+        val deadline = System.currentTimeMillis() + deadlineMs
         var attemptTimeoutMs = 200L
         while (true) {
             try {
@@ -168,7 +183,7 @@ class MtkDaXml(
                 if (e.message?.contains("disconnected", ignoreCase = true) == true) throw e
                 if (System.currentTimeMillis() >= deadline) {
                     throw IOException(
-                        "MTK DA read timed out after ${readDeadlineMs / 1000} s " +
+                        "MTK DA read timed out after ${deadlineMs / 1000} s " +
                             "(patient read exhausted, mtkclient usbread semantics)"
                     )
                 }
@@ -177,10 +192,23 @@ class MtkDaXml(
         }
     }
 
-    private fun getResponse(): String {
-        val length = xread()
-        val data = patientReadFully(length)
+    private fun getResponse(deadlineMs: Long = readDeadlineMs): String {
+        val length = xread(deadlineMs)
+        val data = patientReadFully(length, deadlineMs)
         return String(data, Charsets.UTF_8).trimEnd('\u0000')
+    }
+
+    /** One short-deadline read of a pending DA flow frame -- the upload stall rescue:
+     *  a frame arriving quickly means the DA closed a SHORTER frame than announced and
+     *  is waiting for the next ack; silence means it is still mid-frame and wants the
+     *  rest of the data. Disconnects propagate (the cable is out, not a dialog issue). */
+    private fun probeResponse(deadlineMs: Long = 3000): String? {
+        return try {
+            getResponse(deadlineMs)
+        } catch (e: IOException) {
+            if (e.message?.contains("disconnected", ignoreCase = true) == true) throw e
+            null
+        }
     }
 
     /** Reads one flow frame, skipping DA log frames (defensive). mtkclient keeps the DA
@@ -260,7 +288,7 @@ class MtkDaXml(
                     checksum = field(data, "checksum"),
                     info = field(data, "info"),
                     sourceFile = field(data, "source_file"),
-                    packetLength = field(data, "packet_length").removePrefix("0x").toIntOrNull(16) ?: 0x1000
+                    packetLength = field(data, "packet_length").removePrefix("0x").toIntOrNull(16) ?: 0x400
                 )
                 ack()
                 return CmdDwn(f)
@@ -270,7 +298,7 @@ class MtkDaXml(
                     checksum = field(data, "checksum"),
                     info = field(data, "info"),
                     targetFile = field(data, "target_file"),
-                    packetLength = field(data, "packet_length").removePrefix("0x").toIntOrNull(16) ?: 0x1000
+                    packetLength = field(data, "packet_length").removePrefix("0x").toIntOrNull(16) ?: 0x400
                 )
                 ack()
                 return CmdUp(f)
@@ -487,9 +515,19 @@ class MtkDaXml(
         "<target_file>MEM://0x7fe83c338710:0x200000</target_file>"
     )
 
-    /** UPLOAD-FILE flow: stream [data] to the DA in [file.packetLength] chunks
-     *  (mtkclient xml_lib.py upload(): ack_value(length) -> OK -> per chunk
-     *  ack_value(0) -> OK -> raw frame -> OK, then CMD:END OK -> CMD:START). */
+    /** UPLOAD-FILE flow: stream [data] to the DA in frames of [DwnFile.packetLength]
+     *  (mtkclient xml_lib.py upload(): ack_value(length) -> OK -> per frame
+     *  ack_value(0) -> OK -> raw frame -> OK, then CMD:END OK -> CMD:START).
+     *
+     *  Frame-stall resync (superset of mtkclient, needed because some Samsung agents
+     *  answer BOOT-TO with a packet_length they do not actually honor -- the X135G run
+     *  stalled after exactly 1024 bytes of the first frame): when a frame write stalls
+     *  at byte N, probe the IN endpoint for ~3 s. A quick frame means the DA already
+     *  closed a N-byte frame and waits for the next ack -- adopt N as the frame size
+     *  and continue (the undelivered bytes are picked up by the following frames; the
+     *  stream is position-based). Silence means the DA is still mid-frame and wants the
+     *  rest of the announced frame -- resume writing it. Both paths rejoin the normal
+     *  per-frame ack dialog without resending anything the DA already consumed. */
     private fun upload(file: DwnFile, data: ByteArray, raw: Boolean = false) {
         val length = Regex(":0x([0-9a-fA-F]+)$").find(file.sourceFile)?.groupValues?.get(1)
             ?.toLong(16) ?: data.size.toLong()
@@ -499,26 +537,61 @@ class MtkDaXml(
             log("Upload length mismatch: DA asked for 0x${java.lang.Long.toHexString(length)}, payload is ${data.size} bytes -- using the payload size.")
         }
         val realLength = length.coerceIn(1L, data.size.toLong())
+        // mtkclient streams in the packet_length the DA announced. When the announcement
+        // is missing (or absurd) fall back to 0x400 -- the smallest frame size XML DAs
+        // accept -- instead of an optimistic 0x1000; the resync below fixes any residual
+        // mismatch after one stall.
+        val announced = file.packetLength
+        val packetLen = if (announced in 64..0x10_0000) announced else 0x400
         log("[DA] Upload: ${data.size} bytes (0x${java.lang.Long.toHexString(data.size.toLong())}) in " +
-            "0x${java.lang.Long.toHexString(file.packetLength.toLong())}-byte packets")
+            "0x${java.lang.Long.toHexString(packetLen.toLong())}-byte packets" +
+            (if (packetLen != announced) " (announced 0x${java.lang.Long.toHexString(announced.toLong())} unusable)" else ""))
         ackValue(realLength.toInt())
         var resp = getResponse()
         if (resp != "OK") throw DaXmlException("Upload: DA did not accept length ($resp)")
-        val packetLen = if (file.packetLength > 0) file.packetLength else 0x1000
         var pos = 0
-        var sent = 0L
-        while (sent < realLength) {
+        var sentTotal = 0L
+        var frameLen = packetLen
+        var resyncs = 0
+        while (sentTotal < realLength) {
             ackValue(0)
             resp = getResponse()
             if (!resp.contains("OK")) throw DaXmlException("Upload: stage ACK0 failed ($resp)")
-            val end = minOf(pos + packetLen, data.size)
+            val end = minOf(pos + frameLen, data.size)
             val chunk = data.copyOfRange(pos, end)
-            xsend(chunk)
+            try {
+                xsendData(chunk)
+            } catch (e: MtkUsbWriteException) {
+                val got = e.bytesSent
+                if (got <= 0) throw e
+                resyncs++
+                if (resyncs > 4) {
+                    throw IOException(
+                        "Upload: the DA kept stalling mid-frame after $resyncs resyncs " +
+                            "(last frame 0x${java.lang.Long.toHexString(got.toLong())} bytes) -- aborting"
+                    )
+                }
+                log("[DA] Frame stall at byte $got of a 0x${java.lang.Long.toHexString(frameLen.toLong())} frame -- probing DA state...")
+                val pending = probeResponse()
+                if (pending != null) {
+                    if (!pending.contains("OK")) {
+                        throw DaXmlException("Upload: DA aborted the transfer ($pending)")
+                    }
+                    log("[DA] DA closed a 0x${java.lang.Long.toHexString(got.toLong())}-byte frame (announced " +
+                        "0x${java.lang.Long.toHexString(frameLen.toLong())}) -- resyncing to the learned frame size.")
+                    frameLen = got
+                    pos += got
+                    sentTotal += got
+                    continue
+                }
+                log("[DA] No DA answer -- still mid-frame, resuming the remaining ${chunk.size - got} bytes.")
+                usb.write(chunk, got, chunk.size - got)
+            }
+            pos += chunk.size
+            sentTotal += chunk.size
             resp = getResponse()
-            if (!resp.contains("OK")) throw DaXmlException("Upload: chunk write failed at 0x${java.lang.Long.toHexString(sent)}")
-            pos = end
-            sent += packetLen
-            onProgress(minOf(sent, realLength), realLength)
+            if (!resp.contains("OK")) throw DaXmlException("Upload: chunk write failed at 0x${java.lang.Long.toHexString(sentTotal - chunk.size)}")
+            onProgress(minOf(sentTotal, realLength), realLength)
         }
         if (raw) ack()
         val r = getCommandResult()
@@ -546,8 +619,11 @@ class MtkDaXml(
             "${data.size} bytes (0x${java.lang.Long.toHexString(data.size.toLong())})")
         val r = sendCommand(cmdBootTo(addr, data.size))
         if (r is CmdDwn) {
-            log("[DA] BOOT-TO accepted -- DA asks for ${r.file.sourceFile} " +
-                "(packet_length 0x${java.lang.Long.toHexString(r.file.packetLength.toLong())})")
+            // Full answer fields in the log: packet_length is the single most diagnostic
+            // number of the whole stage-2 transfer, so it must stay visible.
+            log("[DA] DOWNLOAD-FILE answer: info=${r.file.info} checksum=${r.file.checksum} " +
+                "packet_length=0x${java.lang.Long.toHexString(r.file.packetLength.toLong())} " +
+                "source_file=${r.file.sourceFile}")
             upload(r.file, data, raw = false)
         } else throw DaXmlException("BOOT-TO: expected DOWNLOAD-FILE response")
     }
