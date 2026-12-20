@@ -3484,7 +3484,16 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             val da = x135gEnsureDa()
             val part = x135gPartitionOrThrow(name)
             appendLog("Erasing '${part.name}' (${formatBytes(part.sizeBytes)})...")
-            da.erasePartition(part.name)
+            // ERASE-PARTITION is not in mtkclient's XML flow (it only speaks range-based
+            // ERASE-FLASH), so a rejection here must not kill the op: fall back to the raw
+            // range erase -- the same pattern x135gEraseFrp and the safe-erase path use.
+            // sendCommand drains the ERR!UNSUPPORTED sequence first, so the retry starts
+            // on a clean dialog.
+            runCatching { da.erasePartition(part.name) }
+                .onFailure {
+                    appendLog("ERASE-PARTITION rejected (${it.message}) -- retrying with a raw range erase...")
+                    da.eraseFlash(da.storage.partType, part.startByte, part.sizeBytes)
+                }
             appendLog("Operation completed successfully.")
         }
     }
