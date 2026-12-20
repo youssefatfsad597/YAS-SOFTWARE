@@ -11,6 +11,13 @@ import java.io.Closeable
 import java.io.IOException
 import kotlin.math.min
 
+/** Thrown when a bulk OUT write stalls: [bytesSent] is how many bytes of THIS call's
+ *  buffer the device actually consumed before it stopped reading. The XML DA upload
+ *  uses that number to resync the frame dialog (see MtkDaXml.upload) -- a partial
+ *  write is diagnostic gold, not a dead connection. */
+class MtkUsbWriteException(val bytesSent: Int, message: String, cause: Throwable? = null) :
+    IOException(message, cause)
+
 /** USB transport for MediaTek BROM / Preloader ("MTK USB Port") devices.
  *
  *  MediaTek boot-rom exposes VID 0x0E8D PID 0x0003 (BROM) and the preloader exposes
@@ -144,7 +151,11 @@ class MtkUsbTransport(
                     close()
                     throw IOException("MTK USB device disconnected")
                 }
-                throw IOException("MTK USB write failed at offset ${offset + sent} (ret=$n, $attempts attempts, packet=$chunk)")
+                throw MtkUsbWriteException(
+                    offset + sent,
+                    "MTK USB write failed at byte ${offset + sent}: the DA stopped accepting data " +
+                        "(packet=$chunk, $attempts attempts)"
+                )
             }
             sent += n
         }
