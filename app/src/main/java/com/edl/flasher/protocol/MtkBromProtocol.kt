@@ -331,12 +331,28 @@ class MtkBromProtocol(
         return false
     }
 
-    /** SEND_AUTH (0xE2) with a user-supplied DAA auth file (e.g. auth_sv5.auth). */
+    /** SEND_AUTH (0xE2) with a user-supplied DAA auth file (e.g. auth_sv5.auth).
+     *  BROM-ONLY command: mtkclient uploads the auth file exclusively on a BROM link
+     *  (Library/mtk_preloader.py init(): "config.auth is not None and config.is_brom
+     *  and target_config.daa"). Preloaders do not implement 0xE2 -- they never answer
+     *  it, which used to stall the link for the full USB read timeout and desync the
+     *  stream ("The device stopped responding"). In preloader mode the running
+     *  preloader verifies the DA signature itself, so the auth file is not needed. */
     fun sendAuth(auth: ByteArray): Boolean {
+        if (!isBrom) {
+            log("Preloader mode: SEND_AUTH is a BROM-only command -- the auth file is not needed (the running preloader verifies the DA itself). Skipped automatically.")
+            return true
+        }
         var data = auth
         if (data.size % 2 != 0) data += byteArrayOf(0)
         val checksum = xor16Checksum(data)
-        if (!echo(byteArrayOf(CMD_SEND_AUTH.toByte()))) throw BromException("SEND_AUTH: no echo")
+        // Short first-answer timeout: a port that does not implement 0xE2 must fail
+        // fast with a clear error instead of stalling for the full read timeout.
+        write(byteArrayOf(CMD_SEND_AUTH.toByte()))
+        val echo = runCatching { usb.readFully(1, 1500) }.getOrNull()
+        if (echo == null || echo[0] != CMD_SEND_AUTH.toByte()) {
+            throw BromException("SEND_AUTH: the device did not answer the auth command -- this port does not accept auth files (mtkclient only uploads them in BROM mode).")
+        }
         write(intToBytesBe(data.size))
         val echoLen = rdwordBe()
         if (echoLen != data.size) throw BromException("SEND_AUTH: length echo mismatch")
@@ -411,11 +427,18 @@ class MtkBromProtocol(
         if (!echoDword(sigLen)) throw BromException("SEND_DA: sig_len echo failed")
         val status = rwordBe()
         if (status == STATUS_SLA_REQUIRED) {
-            log("Device requires SLA authentication -- trying known keys...")
-            if (!slaChallenge()) return false
-            // mtkclient send_da: after a successful SLA challenge the parameters are
-            // already accepted -- the upload CONTINUES on the same command (status = 0),
-            // it is NOT re-issued from SEND_DA.
+            if (isBrom) {
+                log("Device requires SLA authentication -- trying known keys...")
+                if (!slaChallenge()) return false
+                // mtkclient send_da: after a successful SLA challenge the parameters are
+                // already accepted -- the upload CONTINUES on the same command (status = 0),
+                // it is NOT re-issued from SEND_DA.
+                return uploadBody(daData, checksum, zlpEvery0x2000 = true, settleMs = 120)
+            }
+            // mtkclient send_da calls handle_sla(isbrom=is_brom) and handle_sla is a no-op
+            // on a preloader link -- the preloader handles SLA itself, so the upload simply
+            // continues (a preloader that rejects the DA fails the upload with a status).
+            log("SLA demanded on the preloader link -- continuing the upload (preloader handles SLA itself).")
             return uploadBody(daData, checksum, zlpEvery0x2000 = true, settleMs = 120)
         }
         if (status !in 0..0xFF) {

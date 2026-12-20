@@ -611,8 +611,19 @@ class MtkDaXml(
         val r = getCommandResult()
         if (r !is CmdUp) throw DaXmlException("READ-FLASH: unexpected response")
         downloadRaw(r.file, out, length)
-        val end = getCommandResult()
-        if (end !is CmdStart) throw DaXmlException("READ-FLASH: no START after transfer")
+        // End of transfer: the agent closes with CMD:END (result OK) followed by
+        // CMD:START -- but some agents go straight to CMD:START. Accept both orders
+        // (the same tolerance GET-HW-INFO / READ-PARTITION-TABLE already have), so a
+        // successful read is never reported as a failure.
+        when (val end = getCommandResult()) {
+            is CmdEnd -> {
+                if (end.result != "OK") throw DaXmlException(end.message ?: end.result)
+                ack()
+                if (getCommandResult() !is CmdStart) throw DaXmlException("READ-FLASH: no START after transfer")
+            }
+            is CmdStart -> return
+            else -> throw DaXmlException("READ-FLASH: unexpected end-of-transfer response")
+        }
     }
 
     /** WRITE-FLASH at a raw offset inside [partType]; pads the tail to 512 bytes. */
