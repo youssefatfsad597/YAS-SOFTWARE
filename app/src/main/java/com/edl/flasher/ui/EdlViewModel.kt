@@ -3136,9 +3136,22 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 " (${chipName(entry.hwCode) ?: "unknown chip"})"
         )
         val da1 = daFile.extractDa1(entry, daRaw)
-        val da2 = daFile.extractDa2(entry, daRaw)
+        // mtkclient upload_da1 (xml_lib.py): da2 is uploaded WITHOUT the trailing
+        // signature block -- self.daconfig.da2 = da2[:-da2sig_len]. The running DA1
+        // validates stage 2 against its own embedded all-in-one signature; pushing
+        // the signature bytes on top makes the transfer size mismatch the DA1's
+        // expectation and the agent stops reading (the "MTK USB write failed at
+        // offset 0" failure on this X135G). The stripped size is also exactly what
+        // the working reference tool streams: "Download 2nd DA(5fd28)".
+        val da2Full = daFile.extractDa2(entry, daRaw)
+        val da2 = daFile.extractDa2Image(entry, daRaw)
         val da1Region = entry.regions[1]
         val da2Region = entry.regions[2]
+        appendLog(
+            "DA2: full region ${da2Full.size} bytes (0x${java.lang.Long.toHexString(da2Full.size.toLong())}), " +
+                "signature block ${da2Region.sigLen} bytes stripped -> uploading ${da2.size} bytes " +
+                "(0x${java.lang.Long.toHexString(da2.size.toLong())}) [mtkclient da2[:-sig_len] parity]"
+        )
 
         appendLog("Uploading DA stage 1 (${da1.size} bytes) to 0x${da1Region.startAddr.toString(16).uppercase()}...")
         if (!mtkBrom.sendDa(da1Region.startAddr, da1.size, da1Region.sigLen, da1)) {
@@ -3230,6 +3243,12 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             da.bumpUsbSpeed()
         } catch (e: Exception) {
             appendLog("booting device to da: FAIL -- ${e.message ?: "error"}")
+            appendLog(
+                "Context: stage-1 XML session was alive (CMD:START + SET-RUNTIME-PARAMETER + host setup " +
+                    "succeeded) and the failure happened during the stage-2 BOOT-TO transfer " +
+                    "(${da2.size} bytes -> 0x${da2Region.startAddr.toString(16).uppercase()}). " +
+                    "Retry once with a fresh cable plug before diagnosing further."
+            )
             throw e
         }
         appendLog("booting device to da: OK")
@@ -3243,6 +3262,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             storageLine(hw) +
                 if (hw.cid.isNotEmpty()) " | Flash ID: ${hw.cid.take(32)} ${cidAscii(hw.cid)}" else ""
         )
+        // mtkclient upload_da tail: reinit(True) re-reads GET-HW-INFO, then
+        // check_lifecycle() queries EMMC-CONTROL / LIFE-CYCLE-STATUS. Both are
+        // read-only; the lifecycle probe is informational only (UFS agents may
+        // not implement EMMC-CONTROL -- the result is never fatal here).
+        runCatching { da.checkLifecycle() }
+            .onSuccess { healthy ->
+                appendLog(if (healthy) "Life cycle status: OK" else "Life cycle status: not reported (non-fatal)")
+            }
+            .onFailure { appendLog("Life cycle status: probe skipped (${it.message ?: "unsupported"})") }
 
         val parts = da.readPartitionTable()
         appendLog("Partition table : OK [${parts.size}]")
