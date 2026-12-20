@@ -3233,20 +3233,25 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+        var bringUpPhase = "stage-1 host setup (HOST-SUPPORTED-COMMANDS / NOTIFY-INIT-HW / SET-HOST-INFO)"
         try {
             da.setupHost()
+            bringUpPhase = "stage-2 BOOT-TO transfer (${da2.size} bytes -> 0x${da2Region.startAddr.toString(16).uppercase()})"
             appendLog("Uploading DA stage 2 (${da2.size} bytes) to 0x${da2Region.startAddr.toString(16).uppercase()}...")
             da.bootTo(da2Region.startAddr, da2)
-            // mtkclient upload_da tail: host-capability + hw-init again on the live DA2,
-            // then the USB speed bump, then SLA handling.
+            appendLog("[DA] Stage 2 transferred and accepted (CMD:END OK + CMD:START) -- successfully booted to stage 2.")
+            // mtkclient upload_da tail: host-capability + hw-init re-announce on the live
+            // DA2 (dialog-level rejections are tolerated inside MtkDaXml -- the Samsung
+            // v6 agent answers ERR!UNSUPPORTED here), then the USB speed bump, then SLA.
+            bringUpPhase = "post-transfer DA2 setup re-announce (HOST-SUPPORTED-COMMANDS / NOTIFY-INIT-HW)"
             da.setupHwInit()
+            bringUpPhase = "USB speed negotiation (CAN-HIGHER-USB-SPEED)"
             da.bumpUsbSpeed()
         } catch (e: Exception) {
             appendLog("booting device to da: FAIL -- ${e.message ?: "error"}")
             appendLog(
-                "Context: stage-1 XML session was alive (CMD:START + SET-RUNTIME-PARAMETER + host setup " +
-                    "succeeded) and the failure happened during the stage-2 BOOT-TO transfer " +
-                    "(${da2.size} bytes -> 0x${da2Region.startAddr.toString(16).uppercase()}). " +
+                "Context: stage-1 XML session was alive (CMD:START + SET-RUNTIME-PARAMETER accepted) and the " +
+                    "failure happened in: $bringUpPhase. " +
                     "Retry once with a fresh cable plug before diagnosing further."
             )
             throw e
