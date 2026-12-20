@@ -3161,8 +3161,28 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             setTaskProgress(if (total > 0) done.toFloat() / total else 0f)
         }
         val da = MtkDaXml(mtkTransport, ::appendLog, progress)
+        // mtkclient upload_da1: after JUMP_DA the XML DA1 announces itself with a bare
+        // CMD:START on the SAME port, and mtkclient's usbread keeps retrying with growing
+        // timeouts while the DA execs. On some devices the DA re-initializes USB first
+        // (re-enumeration with the same PID), which kills the stale handle -- so on any
+        // bring-up hiccup close the handle, wait for the port to settle/reappear, reopen
+        // and continue the XML session (same reopen pattern as the preloader exec).
         try {
+            appendLog("DA stage 1 is exec'ing -- waiting for its CMD:START announcement...")
             da.expectStart()
+        } catch (first: Exception) {
+            appendLog(
+                "Stage-1 bring-up interrupted after JUMP_DA (${first.message ?: "error"}) -- " +
+                    "waiting for the DA port to settle / re-enumerate..."
+            )
+            runCatching { mtkTransport.close() }
+            val dev = x135gWaitForDevice(15_000L)
+            if (!mtkTransport.ensurePermission(dev)) throw IllegalStateException("USB permission denied for the re-enumerated DA port.")
+            if (!mtkTransport.open(dev)) throw IllegalStateException("Could not reopen the MTK USB interface (busy).")
+            appendLog("DA port reopened: ${describeUsb(dev)} -- continuing the XML DA session.")
+            da.expectStart()
+        }
+        try {
             da.setupEnv()
             da.setupHost()
             appendLog("Uploading DA stage 2 (${da2.size} bytes) to 0x${da2Region.startAddr.toString(16).uppercase()}...")
