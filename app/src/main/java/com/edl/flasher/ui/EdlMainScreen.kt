@@ -2205,7 +2205,7 @@ private fun X135GTab(
                 enabled = !state.isBusy
             )
             YASButton(
-                text = if (state.x135gSlaBypass) "SLA BYPASS: ON (try payload first, keys on rejection)" else "SLA BYPASS: OFF",
+                text = "SLA BYPASS: AUTOMATIC (keys first, retry on rejection)",
                 onClick = { onToggleSlaBypass(!state.x135gSlaBypass) },
                 modifier = Modifier.fillMaxWidth(),
                 style = BtnStyle.Ghost,

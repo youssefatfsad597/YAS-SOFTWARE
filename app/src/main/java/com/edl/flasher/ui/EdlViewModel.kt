@@ -2882,14 +2882,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         appendLog("X135G preloader file set: $name (it boots before the DA on the next Connect)")
     }
 
-    /** SLA BYPASS toggle: skips the proactive BROM SLA challenge (0xE3) and goes straight
-     *  to the payload; SEND_DA itself still retries the embedded key database when the
-     *  device answers 0x1D0D (SLA error), exactly like mtkclient's flow. */
+    /** SLA BYPASS toggle (kept for the existing UI button -- the connect flow itself is
+     *  now fully automatic in BOTH switch states: BROM runs the key database first and
+     *  the DA upload retries on 0x1D0D; preloader mode skips the proactive challenge and
+     *  relies on the same automatic retry). The switch only changes the log wording. */
     fun setX135gSlaBypass(enabled: Boolean) {
         _uiState.update { it.copy(x135gSlaBypass = enabled) }
         appendLog(
-            if (enabled) "X135G SLA BYPASS enabled: the connect will try the payload first and only use the key database if the device rejects it."
-            else "X135G SLA BYPASS disabled: back to the normal challenge-then-payload order."
+            if (enabled) "X135G SLA BYPASS: automatic (key database + payload retry on rejection -- nothing to configure)."
+            else "X135G SLA BYPASS: automatic (the connect decides by itself; this switch no longer changes the flow)."
         )
     }
 
@@ -2967,7 +2968,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         if (!mtkBrom.handshake()) {
             throw IllegalStateException(
                 "Handshake with the running preloader failed. Disconnect, power off, " +
-                    "reconnect and retry (keep SLA BYPASS on)."
+                    "reconnect and retry (SLA handling is automatic)."
             )
         }
         mtkBrom.resetState()
@@ -3005,35 +3006,45 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { mtkBrom.getSocId() }
 
         if (mtkBrom.targetConfig.sla) {
-            if (_uiState.value.x135gSlaBypass) {
-                // SLA BYPASS: skip the proactive challenge. sendDa() still falls back to the
-                // full embedded key database when the device answers 0x1D0D, so nothing is
-                // lost by trying the payload first -- this is mtkclient's lazy order.
-                appendLog("SLA is enabled -- SLA BYPASS: trying the payload first (key database still retried on rejection).")
-            } else {
-                appendLog("SLA is enabled -- trying the built-in key database...")
-                if (!mtkBrom.slaChallenge()) {
-                    throw IllegalStateException(
-                        "SLA authentication failed: none of the built-in keys unlocked this device. " +
-                            "Enable SLA BYPASS in the tab, pick the device's preloader file, and retry."
-                    )
+            // SLA handling is FULLY AUTOMATIC (mtkclient order): on a BROM link the
+            // embedded key database runs first; if no key matches, the DA upload below
+            // still retries SLA automatically when the device answers 0x1D0D -- nothing
+            // for the technician to decide. On a preloader link the proactive challenge
+            // is skipped (mtkclient handle_sla is a no-op there) and the same automatic
+            // retry covers the upload.
+            if (mtkBrom.isBrom) {
+                appendLog("SLA is enabled -- automatic SLA bypass: trying the built-in key database...")
+                if (mtkBrom.slaChallenge()) {
+                    appendLog("SLA bypass OK -- the device accepted the authentication.")
+                } else {
+                    appendLog("SLA: no built-in key unlocked it from here -- continuing anyway; the DA upload retries SLA automatically if the device demands it.")
                 }
+            } else {
+                appendLog("SLA flag is set in preloader mode -- proactive challenge skipped automatically (the DA upload handles SLA if the device demands it).")
             }
         }
         if (mtkBrom.targetConfig.daa) {
-            val authUri = _uiState.value.x135gAuthUri
-            if (authUri != null) {
-                appendLog("Auth file: ${queryDisplayName(authUri) ?: authUri.lastPathSegment ?: "auth file"}")
-            }
             appendLog("DAA: True -- Device is protected!")
-            if (authUri == null) {
-                appendLog("WARNING: DAA is enabled and no auth file is selected. If the DA upload is rejected, pick the device's auth file in the tab and reconnect.")
+            if (!mtkBrom.isBrom) {
+                // SEND_AUTH (0xE2) is a BROM-only command: preloaders never answer it and
+                // the link would stall. The running preloader verifies the DA signature
+                // itself, so the auth file is not needed here (mtkclient gates the auth
+                // upload on is_brom exactly the same way).
+                appendLog("Preloader mode: the auth file is not needed (SEND_AUTH is BROM-only; the running preloader verifies the DA itself). Skipped automatically.")
             } else {
-                appendLog("DAA is enabled -- uploading the selected auth file...")
-                val authBytes = openInputStreamOrThrow(authUri).use { it.readBytes() }
-                if (!mtkBrom.sendAuth(authBytes)) {
-                    appendLog("booting device to da: FAIL")
-                    throw IllegalStateException("The auth file was rejected by the device.")
+                val authUri = _uiState.value.x135gAuthUri
+                if (authUri != null) {
+                    appendLog("Auth file: ${queryDisplayName(authUri) ?: authUri.lastPathSegment ?: "auth file"}")
+                }
+                if (authUri == null) {
+                    appendLog("WARNING: DAA is enabled and no auth file is selected. If the DA upload is rejected, pick the device's auth file in the tab and reconnect.")
+                } else {
+                    appendLog("DAA is enabled -- uploading the selected auth file...")
+                    val authBytes = openInputStreamOrThrow(authUri).use { it.readBytes() }
+                    if (!mtkBrom.sendAuth(authBytes)) {
+                        appendLog("booting device to da: FAIL")
+                        throw IllegalStateException("The auth file was rejected by the device.")
+                    }
                 }
             }
         }
@@ -3113,8 +3124,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         if (!mtkBrom.sendDa(da1Region.startAddr, da1.size, da1Region.sigLen, da1)) {
             appendLog("Downloading DA file... [FAIL]")
             throw IllegalStateException(
-                "SEND_DA (stage 1) was rejected. If the port needs an auth file, pick it in the tab; " +
-                    "for SLA/DAA-locked devices enable SLA BYPASS and pick the device's preloader file, then retry."
+                "SEND_DA (stage 1) was rejected. If the port needs an auth file, pick it in the tab " +
+                    "(BROM mode only); SLA is handled automatically, and for locked preloaders pick the device's preloader file, then retry."
             )
         }
         appendLog("Downloading DA file... [OK]")
@@ -3145,12 +3156,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         }
         appendLog("booting device to da: OK")
 
+        // mtkclient upload_da order: DA-stage SLA first, GET-HW-INFO after -- an agent
+        // with DA.SLA enabled refuses further commands until the signature is accepted.
+        da.handleDaSla(da2)
+
         val hw = da.getHwInfo()
         appendLog(
             storageLine(hw) +
                 if (hw.cid.isNotEmpty()) " | Flash ID: ${hw.cid.take(32)} ${cidAscii(hw.cid)}" else ""
         )
-        da.handleDaSla(da2)
 
         val parts = da.readPartitionTable()
         appendLog("Partition table : OK [${parts.size}]")
