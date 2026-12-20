@@ -230,8 +230,13 @@ class MtkDaXml(
 
     private fun ack() = xsend("OK\u0000")
 
+    /** OK@<value> ack (mtkclient ack_value: f"OK@{hex(value)}\0"). Python hex() always
+     *  emits the 0x prefix and the DA's length parser expects it -- a bare OK@5fd28 is
+     *  not a hex literal for the agent, which then falls back to its internal defaults
+     *  (frame size etc.). This is the FIRST value-carrying ack of the whole session, so
+     *  a wrong format here desyncs the stage-2 upload exactly at its start. */
     private fun ackValue(value: Int) =
-        xsend("OK@" + java.lang.Long.toHexString(value.toLong()) + "\u0000")
+        xsend("OK@0x" + java.lang.Long.toHexString(value.toLong()) + "\u0000")
 
     private fun field(data: String, name: String): String {
         val m = Regex("<$name>(.*?)</$name>", RegexOption.DOT_MATCHES_ALL).find(data) ?: return ""
@@ -515,19 +520,29 @@ class MtkDaXml(
         "<target_file>MEM://0x7fe83c338710:0x200000</target_file>"
     )
 
-    /** UPLOAD-FILE flow: stream [data] to the DA in frames of [DwnFile.packetLength]
+    /** UPLOAD-FILE flow: stream [data] to the DA in 0x400-byte frames
      *  (mtkclient xml_lib.py upload(): ack_value(length) -> OK -> per frame
      *  ack_value(0) -> OK -> raw frame -> OK, then CMD:END OK -> CMD:START).
      *
-     *  Frame-stall resync (superset of mtkclient, needed because some Samsung agents
-     *  answer BOOT-TO with a packet_length they do not actually honor -- the X135G run
-     *  stalled after exactly 1024 bytes of the first frame): when a frame write stalls
-     *  at byte N, probe the IN endpoint for ~3 s. A quick frame means the DA already
-     *  closed a N-byte frame and waits for the next ack -- adopt N as the frame size
-     *  and continue (the undelivered bytes are picked up by the following frames; the
-     *  stream is position-based). Silence means the DA is still mid-frame and wants the
-     *  rest of the announced frame -- resume writing it. Both paths rejoin the normal
-     *  per-frame ack dialog without resending anything the DA already consumed. */
+     *  Frame size 0x400, NOT the packet_length the DA announced: the X135G agent
+     *  answers BOOT-TO with packet_length=0x1000 but its data-frame reader stops
+     *  draining after exactly 0x400 (1024) payload bytes -- two device runs, two
+     *  builds, identical stall point -- then waits ~15 s for the next per-frame ack
+     *  and aborts the dialog with ERR while the host is still blocked writing the
+     *  rest of the oversized frame. 0x400 is the XML DA's classic chunk size, aligns
+     *  1:1 with that reader, and cannot deadlock; the extra round-trips cost ~2 s
+     *  for a 392 KB stage 2.
+     *
+     *  Frame-stall resync (superset of mtkclient, kept as a safety net for a pickier
+     *  agent): when a frame write stalls at byte N, probe the IN endpoint for ~3 s.
+     *  A quick frame means the DA already closed a N-byte frame and waits for the
+     *  next ack -- adopt N as the frame size and continue (the undelivered bytes are
+     *  picked up by the following frames; the stream is position-based). Silence
+     *  means the DA is still mid-frame and wants the rest of the announced frame --
+     *  resume writing it. An ERR answer means the DA already aborted the dialog
+     *  (frame-size deadlock) -- reported verbatim. Both rescue paths rejoin the
+     *  normal per-frame ack dialog without resending anything the DA already
+     *  consumed. */
     private fun upload(file: DwnFile, data: ByteArray, raw: Boolean = false) {
         val length = Regex(":0x([0-9a-fA-F]+)$").find(file.sourceFile)?.groupValues?.get(1)
             ?.toLong(16) ?: data.size.toLong()
@@ -537,15 +552,15 @@ class MtkDaXml(
             log("Upload length mismatch: DA asked for 0x${java.lang.Long.toHexString(length)}, payload is ${data.size} bytes -- using the payload size.")
         }
         val realLength = length.coerceIn(1L, data.size.toLong())
-        // mtkclient streams in the packet_length the DA announced. When the announcement
-        // is missing (or absurd) fall back to 0x400 -- the smallest frame size XML DAs
-        // accept -- instead of an optimistic 0x1000; the resync below fixes any residual
-        // mismatch after one stall.
+        // mtkclient streams in the packet_length the DA announced; the X135G agent
+        // announces 0x1000 but its reader only takes 0x400 (see the doc above), so the
+        // announcement is trusted only inside the proven-safe range and otherwise
+        // replaced by 0x400. The resync below adapts to anything smaller.
         val announced = file.packetLength
-        val packetLen = if (announced in 64..0x10_0000) announced else 0x400
+        val packetLen = if (announced in 64..0x400) announced else 0x400
         log("[DA] Upload: ${data.size} bytes (0x${java.lang.Long.toHexString(data.size.toLong())}) in " +
             "0x${java.lang.Long.toHexString(packetLen.toLong())}-byte packets" +
-            (if (packetLen != announced) " (announced 0x${java.lang.Long.toHexString(announced.toLong())} unusable)" else ""))
+            (if (packetLen != announced) " (DA announced 0x${java.lang.Long.toHexString(announced.toLong())} -- oversized for its reader)" else ""))
         ackValue(realLength.toInt())
         var resp = getResponse()
         if (resp != "OK") throw DaXmlException("Upload: DA did not accept length ($resp)")
@@ -575,6 +590,8 @@ class MtkDaXml(
                 val pending = probeResponse()
                 if (pending != null) {
                     if (!pending.contains("OK")) {
+                        log("[DA] DA answered '$pending' to the probe -- it already aborted the dialog " +
+                            "(frame-size deadlock: its reader stopped before the announced frame was complete).")
                         throw DaXmlException("Upload: DA aborted the transfer ($pending)")
                     }
                     log("[DA] DA closed a 0x${java.lang.Long.toHexString(got.toLong())}-byte frame (announced " +
