@@ -281,3 +281,103 @@ mtkclient (xml_lib.py + xml_cmd.py + storage.py + sla.py):
 **الإصدار النهائي**: versionCode 17 / versionName `4.6-X135G-Upload-Handshake`
 (الملفات النهائية: `MtkDaXml.kt` + `EdlViewModel.kt` + `app/build.gradle.kts` +
 هذا المستند).
+
+---
+
+# الجولة 4 — 2026-12-21 (بعد منتصف الليل) — "DA does not support: HOST-SUPPORTED-COMMANDS"
+
+## لوج الجولة الثالثة بعد الإصلاح
+
+```
+[00:41:03] DA2: full region 392744 bytes (0x5fe28), signature block 256 bytes stripped -> uploading 392488 bytes (0x5fd28) [mtkclient da2[:-sig_len] parity]
+[00:41:03] DA file: MTK_DA_v6_2026-05-22 16:53:11 (XML mode: true)
+[00:41:04] [DA] CMD:START received after 191 ms -- ack sent.
+[00:41:04] [DA] SET-RUNTIME-PARAMETER accepted (initialize_dram=NO).
+[00:41:04] [DA] BOOT-TO: at/jmp 0x40000000, 392488 bytes (0x5fd28)
+[00:41:04] [DA] DOWNLOAD-FILE answer: info=2nd-DA checksum=CHK_NO packet_length=0x1000 source_file=MEM://0x7fe83c09a04c:0x5fd28
+[00:41:04] [DA] Upload: 392488 bytes (0x5fd28) in 0x400-byte packets (DA announced 0x1000 -- oversized for its reader)
+[00:41:05] booting device to da: FAIL -- DA does not support: HOST-SUPPORTED-COMMANDS
+```
+
+التقدم الكبير أولاً: **نقل الـ stage 2 اكتمل بنجاح هذه المرة** — لا stall ولا
+"Frame stall" ولا "MTK USB write failed" ولا "DA aborted the transfer". يعني
+إصلاحات الجولات 1-3 كلها اشتغلت ومثبتة على الجهاز: تجريد التوقيع (0x5FD28)،
+صيغة ack `OK@0x...`، وفريمات 0x400. والـ DA1 قفل النقل بنفسه (CMD:END OK +
+CMD:START) وبدأ DA2 فعلًا.
+
+الفشل اتنقل لخطوة **بعد** اكتمال النقل مباشرة — والرسالة انكشفت بنفسها لأن نص
+الاستثناء في `sendCommand` بيتكوّن من اسم الأمر اللي الأداة بعتته فعلاً
+(`xmldata.substringAfter("CMD:")...`)، فالظهور النصي لـ "HOST-SUPPORTED-COMMANDS"
+مؤكد إن الأمر المرفوض هو إعادة إعلان الـ host-capability على جهة DA2.
+
+## السبب الجذري — مقارنة سطر-بسطر مع mtkclient
+
+بعد نجاح `boot_to` في `upload_da`، بعت mtkclient نفس الخطوتين للأداة الحية:
+`setup_hw_init()` — يعني `CMD:HOST-SUPPORTED-COMMANDS` + `CMD:NOTIFY-INIT-HW`
+تانياً على DA2. الفرق الجوهري في التعامل مع الرد:
+
+- **mtkclient** (`xml_lib.py` → `send_command` سطر ~188-220): لما الـ DA يرد بالنص
+  الصريح `ERR!UNSUPPORTED` بيصفي الحوار (يقرأ الرد، ack، يقرأ CMD:START) ويرجّع
+  **False عادي — مش استثناء**. والمستدعي `setup_hw_init()` (سطر 323-327)
+  **بيتجاهل نتيجة الأمرين خالص**:
+  ```python
+  def setup_hw_init(self):
+      self.send_command(self.cmd.cmd_host_supported_commands(...))   # النتيجة متتجاهَلة
+      self.send_command(self.cmd.cmd_notify_init_hw())               # النتيجة متتجاهَلة
+      return True
+  ```
+  نفس التسامح موجود في `change_usb_speed` (`if not resp: return False`) و
+  `get_sys_property` (بتعليق صريح: "DA answered ERR!UNSUPPORTED (send_command
+  already drained END/START)" → يرجّع None).
+- **الأداة** (`MtkDaXml.kt` → `sendCommand`): التصفيف كان حرفيًّا مطابق، لكن بعده
+  بيرمي `DaXmlException("DA does not support: ...")` — فاستثناء قاتل قفل جلسة
+  كانت ناجحة بالكامل.
+- **الوكيل Samsung بتاع X135G**: بيعبّر عن عدم دعم أمر إعادة الإعلان ده على جهة
+  DA2 برد النصي السريع `ERR!UNSUPPORTED` (التوقيت 00:41:04 → 00:41:05 يثبت إن
+  الرد جه فورًا مش timeout). ده سلوك سليم من وكيل بناء أحدث — الأمر ده اختياري
+  في البروتوكول، ولهذا mtkclient أصلاً مش بيبص على نتيجته.
+
+الخلاصة: نقل الـ stage 2 كان خلص، وDA2 كان شغال — والأداة قفلت الجلسة بسبب أمر
+شكلي mtkclient نفسه بيعتبره "جرّب، وقولني ردّ، ومهمّش".
+
+## التعديلات (الجولة 4)
+
+1. **`protocol/MtkDaXml.kt`**
+   - `setupHost()` (DA1) و `setupHwInit()` (DA2): كل أمر بقى متغلف بـ try/catch
+     على `DaXmlException` **فقط** — الرفض على مستوى الحوار (ERR!UNSUPPORTED أو
+     CMD:END غير OK) بيتسجل في اللوج بسطر واضح ويكمل عادي (تطابق حرفي مع
+     "النتيجة متتجاهَلة" عند mtkclient). أخطاء النقل الحقيقية (timeout /
+     disconnect — IOException عادي) فضلت قاتلة، زي mtkclient بالظبط.
+   - **ملحوظة مهمة**: `sendCommand` نفسه متغيرش — لسه بيرمي الاستثناء بعد
+     التصفيف. فالـ ERASE-PARTITION fallback في `EdlViewModel` (`runCatching {
+     da.erasePartition(...) }` → `eraseFlash`) شغال زي ما هو، ومسارات
+     CAN-HIGHER-USB-SPEED و SLA و checkLifecycle كلها زي ما هي.
+
+2. **`ui/EdlViewModel.kt`**
+   - متغير `bringUpPhase` بيتتبع المرحلة الحالية (stage-1 host setup / stage-2
+     BOOT-TO transfer / post-transfer DA2 re-announce / USB speed) — رسالة الـ
+     Context بقى فيها المرحلة الفعلية بدل رسالة ثابتة كانت بتقول "أثناء النقل"
+     وده كان غلط في الحالة دي.
+   - سطر جديد بعد نجاح النقل: `[DA] Stage 2 transferred and accepted (CMD:END
+     OK + CMD:START) -- successfully booted to stage 2.` (نفس لحظة سطر mtkclient
+     "Successfully booted to stage 2").
+
+3. **الإصدار**: versionCode 18 / versionName `4.7-X135G-Da2-Setup-Tolerance`.
+
+## اللوج المتوقع بعد الجولة 4
+
+```
+[DA] BOOT-TO: at/jmp 0x40000000, 392488 bytes (0x5fd28)
+[DA] DOWNLOAD-FILE answer: info=2nd-DA checksum=CHK_NO packet_length=0x1000 source_file=MEM://0x7fe83c09a04c:0x5fd28
+[DA] Upload: 392488 bytes (0x5fd28) in 0x400-byte packets (DA announced 0x1000 -- oversized for its reader)
+[DA] Stage 2 transferred and accepted (CMD:END OK + CMD:START) -- successfully booted to stage 2.
+[DA] DA2 rejected HOST-SUPPORTED-COMMANDS (DA does not support: HOST-SUPPORTED-COMMANDS) -- tolerated, non-fatal (...)
+booting device to da: OK
+```
+
+(وربما سطر مشابه لـ NOTIFY-INIT-HW لو الوكيل رفضه هو كمان — عادي ومتوقع.)
+
+وبعدها تدفق ما بعد DA2 العادي: CAN-HIGHER-USB-SPEED (لو اترفض برضه هيتسجل ويتعدى)
+→ SLA PROP / DA.SLA (لو DISABLED هيتعدى تلقائيًّا) → GET-HW-INFO (نوع الفلاش
+UFS/EMMC + block size + الـ CID) → جدول الأقسام [N] → Device Info. أي فشل جديد
+بعد كده هيظهر بمرحلة واضحة في سطر Context المحدث — ابعت اللوج كامل.
