@@ -408,7 +408,12 @@ class MtkBromProtocol(
         Thread.sleep(settleMs)
         val checksum = rwordBe()
         val status = rwordBe()
-        if (status !in 0..0xFF) throw BromException("Upload failed, status 0x${status.toString(16)}")
+        if (status !in 0..0xFF) {
+            throw BromException(
+                "Upload failed -- the device rejected the image (signature/auth check returned status " +
+                    "0x${status.toString(16)})."
+            )
+        }
         if (checksum != expectedChecksum && checksum != 0) {
             log("Warning: loader checksum echo differs from host checksum (mtkclient treats this as non-fatal).")
         }
