@@ -277,13 +277,17 @@ class MtkDaXml(
      *  With noack=true returns right after the DA's first "OK" (caller parses the rest).
      *  Returns the intermediate result object for commands that answer with DwnFile etc. */
     private fun sendCommand(xmldata: String, noack: Boolean = false): Any? {
+        val cmdName = Regex("CMD:[A-Z0-9\\-]+").find(xmldata)?.value ?: "XML"
         xsend(xmldata)
         val result = getResponse()
         if (result == "OK") {
             if (noack) return true
             return when (val r = getCommandResult()) {
                 is CmdEnd -> {
-                    if (r.result != "OK") throw DaXmlException(r.message ?: r.result)
+                    if (r.result != "OK") {
+                        log("[DA] $cmdName ended with: ${r.message ?: r.result}")
+                        throw DaXmlException(r.message ?: r.result)
+                    }
                     ack()
                     when (val s = getCommandResult()) {
                         is CmdStart -> true
@@ -304,6 +308,22 @@ class MtkDaXml(
         throw DaXmlException("Unexpected DA response: ${result.take(120)}")
     }
 
+    /**
+     * Best-effort drain of bytes the DA pushed while we were not reading (e.g. a late
+     * reply to a command that timed out). Returns whatever arrived; logged by the caller
+     * because a late reply is diagnostic gold -- it means the DA1 is alive but slow.
+     */
+    fun drainPending(maxWaitMs: Long = 1500): ByteArray {
+        val bos = ByteArrayOutputStream()
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val chunk = usb.readAvailable(0x1000, 200)
+            if (chunk.isEmpty()) break
+            bos.write(chunk)
+        }
+        return bos.toByteArray()
+    }
+
     // ---------------------------------------------------------------------------------
     // XML command builders (mtkclient xml_cmd.py)
     // ---------------------------------------------------------------------------------
@@ -318,7 +338,7 @@ class MtkDaXml(
         append("</da>")
     }
 
-    private fun cmdSetRuntimeParameter(): String = cmd(
+    private fun cmdSetRuntimeParameter(initializeDram: Boolean): String = cmd(
         "SET-RUNTIME-PARAMETER",
         "<checksum_level>NONE</checksum_level>",
         "<battery_exist>AUTO-DETECT</battery_exist>",
@@ -326,7 +346,7 @@ class MtkDaXml(
         "<log_channel>USB</log_channel>",
         "<system_os>LINUX</system_os>",
         version = "1.1"
-    ).replace("</da>", "<adv><initialize_dram>YES</initialize_dram></adv></da>")
+    ).replace("</da>", "<adv><initialize_dram>${if (initializeDram) "YES" else "NO"}</initialize_dram></adv></da>")
 
     private fun cmdHostSupportedCommands(): String = cmd(
         "HOST-SUPPORTED-COMMANDS",
@@ -334,7 +354,14 @@ class MtkDaXml(
     )
 
     private fun cmdNotifyInitHw() = cmd("NOTIFY-INIT-HW")
-    private fun cmdSetHostInfo(info: String) = cmd("SET-HOST-INFO", "<info>$info</info>")
+    /** mtkclient sends a timestamp ("%Y%m%dT%H%M%S") -- keep the same format for parity. */
+    private fun cmdSetHostInfo(info: String) = cmd(
+        "SET-HOST-INFO",
+        "<info>" + (info.ifEmpty {
+            java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss", java.util.Locale.US)
+                .format(java.util.Date())
+        }) + "</info>"
+    )
     private fun cmdBootTo(addr: Int, length: Int) = cmd(
         "BOOT-TO",
         "<at_address>0x${java.lang.Long.toHexString(addr.toLong() and 0xFFFFFFFFL)}</at_address>",
@@ -390,18 +417,26 @@ class MtkDaXml(
                     (result.exceptionOrNull()?.let { "-- ${it.message}" } ?: "-- unexpected response")
             )
         }
+        log("[DA] CMD:START received after ${System.currentTimeMillis() - started} ms -- ack sent.")
     }
 
-    /** SET-RUNTIME-PARAMETER: log level / channel, dram init (mtkclient setup_env). */
-    fun setupEnv() {
-        sendCommand(cmdSetRuntimeParameter())
+    /** SET-RUNTIME-PARAMETER: log level / channel + the DRAM-init flag (mtkclient
+     *  setup_env sends initialize_dram=YES unconditionally -- correct on a BROM link
+     *  where the DA must bring DRAM up from its own EMI table). On a preloader link
+     *  DRAM is ALREADY initialized and live: the X135G DA1 (verified from the actual
+     *  loader image, which carries the full LPDDR4 init code and the XML node
+     *  da/adv/initialize_dram) stalls right here when told to re-initialize live
+     *  DRAM, so the flag must be NO there. */
+    fun setupEnv(initializeDram: Boolean = true) {
+        sendCommand(cmdSetRuntimeParameter(initializeDram))
     }
 
-    /** Host capability + hardware init + host info (mtkclient upload_da1 tail). */
+    /** Host capability + hardware init + host info (mtkclient upload_da1 tail).
+     *  Host info uses the mtkclient timestamp format (empty string -> now). */
     fun setupHost() {
         sendCommand(cmdHostSupportedCommands())
         sendCommand(cmdNotifyInitHw())
-        sendCommand(cmdSetHostInfo("YAS-SOFTWARE"))
+        sendCommand(cmdSetHostInfo(""))
     }
 
     /** host capability + hardware init AGAIN once DA2 is running (mtkclient upload_da). */
