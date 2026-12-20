@@ -3170,6 +3170,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         try {
             appendLog("DA stage 1 is exec'ing -- waiting for its CMD:START announcement...")
             da.expectStart()
+            appendLog("[DA] CMD:START received and acked -- the XML DA session is alive.")
         } catch (first: Exception) {
             appendLog(
                 "Stage-1 bring-up interrupted after JUMP_DA (${first.message ?: "error"}) -- " +
@@ -3181,9 +3182,45 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             if (!mtkTransport.open(dev)) throw IllegalStateException("Could not reopen the MTK USB interface (busy).")
             appendLog("DA port reopened: ${describeUsb(dev)} -- continuing the XML DA session.")
             da.expectStart()
+            appendLog("[DA] CMD:START received and acked -- the XML DA session is alive.")
+        }
+        // SET-RUNTIME-PARAMETER carries the initialize_dram flag. mtkclient hardcodes
+        // YES (correct on a BROM link where the DA must bring DRAM up). On a preloader
+        // link the device's OWN preloader already initialized live LPDDR4, and the
+        // X135G DA1 -- verified from the actual loader image, which embeds the full
+        // LPDDR4 init code and parses da/adv/initialize_dram -- stalls exactly here
+        // when told to re-initialize live DRAM. So start with the flag that matches
+        // the boot mode; if the DA stays silent, drain and try the other variant once.
+        var initDram = mtkBrom.isBrom
+        try {
+            da.setupEnv(initDram)
+            appendLog("[DA] SET-RUNTIME-PARAMETER accepted (initialize_dram=${if (initDram) "YES" else "NO"}).")
+        } catch (e: Exception) {
+            appendLog(
+                "No response with initialize_dram=${if (initDram) "YES" else "NO"} " +
+                    "(${e.message ?: "error"}) -- draining and trying the ${if (initDram) "NO" else "YES"} variant..."
+            )
+            val drained = runCatching { da.drainPending() }.getOrDefault(ByteArray(0))
+            if (drained.isNotEmpty()) {
+                appendLog(
+                    "[DA] late reply drained (${drained.size} bytes): " +
+                        String(drained, Charsets.UTF_8).trimEnd('\u0000').take(160)
+                )
+            }
+            initDram = !initDram
+            try {
+                da.setupEnv(initDram)
+                appendLog("[DA] SET-RUNTIME-PARAMETER accepted with the alternate variant (initialize_dram=${if (initDram) "YES" else "NO"}).")
+            } catch (e2: Exception) {
+                throw IllegalStateException(
+                    "The DA stage 1 acknowledged CMD:START but stays silent for XML commands " +
+                        "(both initialize_dram variants tried: ${e2.message ?: "no response"}). " +
+                        "Retry in the other boot mode -- BROM: hold Vol+ / Vol- while plugging (auth + preloader " +
+                        "files selected); preloader: press no button while plugging -- and share this log."
+                )
+            }
         }
         try {
-            da.setupEnv()
             da.setupHost()
             appendLog("Uploading DA stage 2 (${da2.size} bytes) to 0x${da2Region.startAddr.toString(16).uppercase()}...")
             da.bootTo(da2Region.startAddr, da2)
