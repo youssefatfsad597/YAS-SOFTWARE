@@ -32,7 +32,13 @@ class MtkDaFile private constructor(
         val startAddr: Int,
         val startOffset: Int,
         val sigLen: Int
-    )
+    ) {
+        /** Size of the DA image WITHOUT the trailing signature block -- what mtkclient
+         *  uploads for the XML BOOT-TO stage (daconfig.da2 = da2[:-m_sig_len]). For the
+         *  X135G loader: m_len=0x5FE28, sig_len=0x100 -> image 0x5FD28 bytes, exactly
+         *  the "Download 2nd DA(5fd28)" size the reference tools put on the wire. */
+        val imageLen: Int get() = len - sigLen
+    }
 
     data class Entry(
         val hwCode: Int,
@@ -69,12 +75,32 @@ class MtkDaFile private constructor(
         return raw.copyOfRange(r.buf, r.buf + r.len)
     }
 
-    /** Reads DA2 bytes (region[2]) from the raw loader file. */
+    /** Reads the FULL DA2 bytes (region[2], including the trailing signature block)
+     *  from the raw loader file. Kept for inspection/backup purposes only. */
     fun extractDa2(entry: Entry, raw: ByteArray): ByteArray {
         val r = entry.regions[2]
         val end = r.buf.toLong() + r.len.toLong()
         if (r.buf < 0 || end > raw.size) throw DaFileException("DA2 region out of file bounds")
         return raw.copyOfRange(r.buf, r.buf + r.len)
+    }
+
+    /** Reads the DA2 IMAGE (region[2] minus the trailing m_sig_len signature block)
+     *  -- the exact payload mtkclient uploads via XML BOOT-TO:
+     *      mtkclient/Library/DA/xmlflash/xml_lib.py (upload_da1):
+     *          self.daconfig.da2 = da2[:-da2sig_len]
+     *  The running DA1 verifies the stage-2 image against its own embedded all-in-one
+     *  signature; sending the extra signature block on top makes the size mismatch
+     *  the DA1's expectation and the agent halts mid-transfer (the "MTK USB write
+     *  failed at offset 0" failure). Reference tools (TSM log) upload the stripped
+     *  image: "Download 2nd DA(5fd28)" == m_len(0x5FE28) - sig_len(0x100) == 0x5FD28. */
+    fun extractDa2Image(entry: Entry, raw: ByteArray): ByteArray {
+        val r = entry.regions[2]
+        val end = r.buf.toLong() + r.len.toLong()
+        if (r.buf < 0 || end > raw.size) throw DaFileException("DA2 region out of file bounds")
+        if (r.sigLen < 0 || r.sigLen > r.len) {
+            throw DaFileException("DA2 sig_len out of range (len=0x${r.len.toString(16)}, sig=0x${r.sigLen.toString(16)})")
+        }
+        return raw.copyOfRange(r.buf, r.buf + r.imageLen)
     }
 
     companion object {

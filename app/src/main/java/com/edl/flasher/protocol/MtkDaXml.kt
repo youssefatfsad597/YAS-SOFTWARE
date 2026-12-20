@@ -385,16 +385,19 @@ class MtkDaXml(
                 .format(java.util.Date())
         }) + "</info>"
     )
+    /** BOOT-TO (mtkclient xml_cmd.py cmd_boot_to): at/jmp address + the host-side
+     *  buffer URI. The DA only parses the LENGTH out of the echoed source_file;
+     *  0x7fe83c09a04c is mtkclient's verbatim host-offset placeholder. */
     private fun cmdBootTo(addr: Int, length: Int) = cmd(
         "BOOT-TO",
         "<at_address>0x${java.lang.Long.toHexString(addr.toLong() and 0xFFFFFFFFL)}</at_address>",
         "<jmp_address>0x${java.lang.Long.toHexString(addr.toLong() and 0xFFFFFFFFL)}</jmp_address>",
-        "<source_file>MEM://0x${java.lang.Long.toHexString(addr.toLong() and 0xFFFFFFFFL)}:0x${java.lang.Long.toHexString(length.toLong())}</source_file>"
+        "<source_file>MEM://0x7fe83c09a04c:0x${java.lang.Long.toHexString(length.toLong())}</source_file>"
     )
-    private fun cmdGetHwInfo() = cmd("GET-HW-INFO", "<target_file>MEM://0x8000000:0x200000</target_file>")
+    private fun cmdGetHwInfo() = cmd("GET-HW-INFO", "<target_file>MEM://0x7fe83c138700:0x200000</target_file>")
     private fun cmdGetDevInfo() = cmd("SECURITY-GET-DEV-FW-INFO", "<target_file>MEM://0x8000000:0x100000</target_file>")
-    private fun cmdGetSysProperty(key: String) = cmd("GET-SYS-PROPERTY", "<key>$key</key>", "<target_file>MEM://0x8000000:0x200000</target_file>")
-    private fun cmdReadPartitionTable() = cmd("READ-PARTITION-TABLE", "<target_file>MEM://0x8000000:0x200000</target_file>")
+    private fun cmdGetSysProperty(key: String) = cmd("GET-SYS-PROPERTY", "<key>$key</key>", "<target_file>MEM://0x7fe83c138700:0x200000</target_file>")
+    private fun cmdReadPartitionTable() = cmd("READ-PARTITION-TABLE", "<target_file>MEM://0x7fe83c538720:0x200000</target_file>")
     private fun cmdReadFlash(partType: String, offset: Long, length: Long) = cmd(
         "READ-FLASH",
         "<partition>$partType</partition>",
@@ -475,9 +478,18 @@ class MtkDaXml(
     }
 
     private fun cmdCanHigherUsbSpeed() =
-        cmd("CAN-HIGHER-USB-SPEED", "<target_file>MEM://0x8000000:0x40</target_file>")
+        cmd("CAN-HIGHER-USB-SPEED", "<target_file>MEM://0x7fe8463ed240:0x40</target_file>")
 
-    /** UPLOAD-FILE flow: stream [data] to the DA in [file.packetLength] chunks. */
+    /** EMMC-CONTROL (mtkclient cmd_emmc_control; used by check_lifecycle). */
+    private fun cmdEmmcControl(function: String) = cmd(
+        "EMMC-CONTROL",
+        "<function>$function</function>",
+        "<target_file>MEM://0x7fe83c338710:0x200000</target_file>"
+    )
+
+    /** UPLOAD-FILE flow: stream [data] to the DA in [file.packetLength] chunks
+     *  (mtkclient xml_lib.py upload(): ack_value(length) -> OK -> per chunk
+     *  ack_value(0) -> OK -> raw frame -> OK, then CMD:END OK -> CMD:START). */
     private fun upload(file: DwnFile, data: ByteArray, raw: Boolean = false) {
         val length = Regex(":0x([0-9a-fA-F]+)$").find(file.sourceFile)?.groupValues?.get(1)
             ?.toLong(16) ?: data.size.toLong()
@@ -487,6 +499,8 @@ class MtkDaXml(
             log("Upload length mismatch: DA asked for 0x${java.lang.Long.toHexString(length)}, payload is ${data.size} bytes -- using the payload size.")
         }
         val realLength = length.coerceIn(1L, data.size.toLong())
+        log("[DA] Upload: ${data.size} bytes (0x${java.lang.Long.toHexString(data.size.toLong())}) in " +
+            "0x${java.lang.Long.toHexString(file.packetLength.toLong())}-byte packets")
         ackValue(realLength.toInt())
         var resp = getResponse()
         if (resp != "OK") throw DaXmlException("Upload: DA did not accept length ($resp)")
@@ -521,11 +535,47 @@ class MtkDaXml(
         }
     }
 
-    /** BOOT-TO: upload + jump into DA2 (the big stage-2 agent living in DRAM). */
+    /** BOOT-TO: upload + jump into DA2 (the big stage-2 agent living in DRAM).
+     *  Verbatim mtkclient boot_to (xml_lib.py): the command is answered with
+     *  CMD:DOWNLOAD-FILE whose source_file the DA echoes back verbatim -- including
+     *  mtkclient's host-side buffer placeholder 0x7fe83c09a04c. upload() parses the
+     *  transfer length out of that echoed URI, so the URI format must round-trip
+     *  exactly like mtkclient's: MEM://<host_offset>:<length>. */
     fun bootTo(addr: Int, data: ByteArray) {
+        log("[DA] BOOT-TO: at/jmp 0x${java.lang.Long.toHexString(addr.toLong() and 0xFFFFFFFFL)}, " +
+            "${data.size} bytes (0x${java.lang.Long.toHexString(data.size.toLong())})")
         val r = sendCommand(cmdBootTo(addr, data.size))
-        if (r is CmdDwn) upload(r.file, data, raw = false)
-        else throw DaXmlException("BOOT-TO: expected DOWNLOAD-FILE response")
+        if (r is CmdDwn) {
+            log("[DA] BOOT-TO accepted -- DA asks for ${r.file.sourceFile} " +
+                "(packet_length 0x${java.lang.Long.toHexString(r.file.packetLength.toLong())})")
+            upload(r.file, data, raw = false)
+        } else throw DaXmlException("BOOT-TO: expected DOWNLOAD-FILE response")
+    }
+
+    /** EMMC-CONTROL / LIFE-CYCLE-STATUS (mtkclient check_lifecycle, upload_da tail).
+     *  Read-only; agents without EMMC-CONTROL (this is a UFS device) answer
+     *  ERR!UNSUPPORTED or a plain CMD:END -- both are non-fatal here. */
+    fun checkLifecycle(): Boolean {
+        return try {
+            sendCommand(cmdEmmcControl("LIFE-CYCLE-STATUS"), noack = true)
+            val r = getCommandResult()
+            if (r !is CmdUp) {
+                if (r is CmdEnd) {
+                    ack()
+                    runCatching { getCommandResult() }
+                }
+                return false
+            }
+            val data = download(r.file)
+            val end = getCommandResult()
+            ack()
+            if (end is CmdEnd && end.result == "OK" && getCommandResult() is CmdStart) {
+                data.contentEquals(byteArrayOf(0x4F, 0x4B, 0x00)) // "OK\0" == healthy life cycle
+            } else false
+        } catch (e: Exception) {
+            log("[DA] LIFE-CYCLE-STATUS not supported by this agent (non-fatal).")
+            false
+        }
     }
 
     // ---------------------------------------------------------------------------------
