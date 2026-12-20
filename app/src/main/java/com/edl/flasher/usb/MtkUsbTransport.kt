@@ -157,7 +157,13 @@ class MtkUsbTransport(
         val conn = connection ?: throw IOException("MTK USB connection not open")
         val inp = epIn ?: throw IOException("MTK bulk IN endpoint missing")
         val buffer = ByteArray(min(USB_CHUNK_LIMIT, maxLength))
-        val n = conn.bulkTransfer(inp, buffer, buffer.size, timeoutMs)
+        var n = conn.bulkTransfer(inp, buffer, buffer.size, timeoutMs)
+        if (n < 0 && isDeviceAttached()) {
+            // libusb-style stall recovery: the bulk-IN endpoint can halt while the loader
+            // hands the USB stack over (preloader -> DA exec). One clear-halt + retry.
+            clearHalt(inp)
+            n = conn.bulkTransfer(inp, buffer, buffer.size, timeoutMs)
+        }
         if (n < 0) {
             if (!isDeviceAttached()) {
                 close()
