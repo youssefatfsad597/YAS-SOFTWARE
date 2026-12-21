@@ -3436,15 +3436,20 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         appendLog("X135G ready: ${parts.size} partitions read. FRP / format / read / write are available now.")
     }
 
-    /** "- Storage : LU0: 4.00MB | LU1: 4.00MB | LU2: 59.59GB" (UFS) or the eMMC equivalent. */
+    /** "- Storage : LU0: 4.00MB | LU1: 4.00MB | LU2: 59.59GB | Sector: 4096B" (UFS) or the
+     *  eMMC equivalent. GET-HW-INFO already returns the real on-device logical sector size
+     *  in hw.blockSize (MtkDaXml.getHwInfo, field "block_size") -- it was being read but
+     *  never surfaced in the log. This is required to confirm before any future GPT-rebuild
+     *  write (512 vs 4096-byte sectors changes every LBA in a rebuilt table). */
     private fun storageLine(hw: MtkDaXml.StorageInfo): String {
         val b1 = if (hw.boot1Size > 0) formatBytes(hw.boot1Size) else "n/a"
         val b2 = if (hw.boot2Size > 0) formatBytes(hw.boot2Size) else "n/a"
         val user = if (hw.userSize > 0) formatBytes(hw.userSize) else "n/a"
+        val sector = " | Sector: ${hw.blockSize}B"
         return when {
-            hw.type.equals("UFS", true) -> "- Storage : LU0: $b1 | LU1: $b2 | LU2: $user"
-            hw.type.equals("EMMC", true) -> "- Storage : BOOT1: $b1 | BOOT2: $b2 | USER: $user"
-            else -> "- Storage : ${hw.type} | USER: $user"
+            hw.type.equals("UFS", true) -> "- Storage : LU0: $b1 | LU1: $b2 | LU2: $user$sector"
+            hw.type.equals("EMMC", true) -> "- Storage : BOOT1: $b1 | BOOT2: $b2 | USER: $user$sector"
+            else -> "- Storage : ${hw.type} | USER: $user$sector"
         }
     }
 
@@ -3498,13 +3503,22 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
      *  presence report for the partitions the service gates touch. Zero writes. */
     private fun verifyGate2(da: MtkDaXml, parts: List<MtkPartition>) {
         val user = da.storage.userSize
-        val primary = da.readFlash(da.storage.partType, 0, 34L * 512)
-        val winStart = MtkGptVerify.backupWindowStart(user)
-        val backup = if (user > 33L * 512) {
+        // Real on-device logical sector size (GET-HW-INFO's block_size, UFS floor 4096B
+        // per JEDEC) -- MtkGptVerify used to hardcode 512, which parses both the primary
+        // and backup headers at the wrong byte offset on this UFS device and reports a
+        // false "signature missing" even when the on-flash GPT is intact.
+        val sectorSize = da.storage.blockSize.takeIf { it > 0 } ?: 512L
+        appendLog("GPT verification : using sector size ${sectorSize}B (from GET-HW-INFO)")
+        val primary = da.readFlash(da.storage.partType, 0, 34L * sectorSize)
+        val winStart = MtkGptVerify.backupWindowStart(user, sectorSize)
+        val backup = if (user > 33L * sectorSize) {
             da.readFlash(da.storage.partType, winStart, user - winStart)
         } else ByteArray(0)
-        MtkGptVerify.verify(primary, backup, MtkGptVerify.backupHeaderOffset(user) - winStart, parts, user)
-            .forEach { appendLog(it) }
+        MtkGptVerify.verify(
+            primary, backup,
+            MtkGptVerify.backupHeaderOffset(user, sectorSize) - winStart,
+            parts, user, sectorSize
+        ).forEach { appendLog(it) }
         val wanted = listOf("frp", "misc", "userdata", "para", "ro")
         appendLog(
             "Gate targets : " + wanted.joinToString(" | ") { n ->
