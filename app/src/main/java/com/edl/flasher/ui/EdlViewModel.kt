@@ -3516,7 +3516,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         } else ByteArray(0)
         MtkGptVerify.verify(
             primary, backup,
-            MtkGptVerify.backupHeaderOffset(user, sectorSize) - winStart,
+            winStart,
             parts, user, sectorSize
         ).forEach { appendLog(it) }
         val wanted = listOf("frp", "misc", "userdata", "para", "ro")
