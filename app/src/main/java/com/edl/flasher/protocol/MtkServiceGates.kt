@@ -185,12 +185,19 @@ object MtkGptVerify {
     fun verify(
         rawPrimary: ByteArray,
         rawBackup: ByteArray,
-        backupHeaderOffsetInRaw: Long,
+        backupWindowStartAbs: Long,
         partitions: List<MtkPartition>,
         userSize: Long,
         sectorSize: Long = 512L
     ): List<String> {
         val lines = mutableListOf<String>()
+        // Everything below that locates bytes inside rawBackup is derived from this one
+        // absolute (whole-disk) offset, so every offset stays in the same unit. The
+        // previous version took a second, already-window-relative offset as a separate
+        // parameter and mixed it with an absolute one (entriesStartLba * LBA) when
+        // locating the entry array -- harmless while the backup header never parsed
+        // (the old hardcoded 512 LBA), but wrong the moment it did.
+        val backupHeaderOffsetInRaw = userSize - sectorSize - backupWindowStartAbs
         // Was hardcoded to 512 -- wrong for every UFS device (JEDEC floors UFS logical
         // blocks at 4096B; this device's own GET-HW-INFO must be asked for the real value,
         // see MtkDaXml.getHwInfo). A wrong LBA here means the primary/backup headers are
@@ -217,7 +224,7 @@ object MtkGptVerify {
 
         // --- 3) cross-check entry arrays, only when both headers parsed ---
         if (primary != null && backup != null) {
-            val eOff = (backup.entriesStartLba * LBA - backupHeaderOffsetInRaw).toInt()
+            val eOff = (backup.entriesStartLba * LBA - backupWindowStartAbs).toInt()
             val eLen = backup.entryCount * backup.entrySize
             if (backup.entryCount != primary.entryCount) {
                 lines.add("GPT check: backup entry count ${backup.entryCount} != primary ${primary.entryCount} [FAILED]")
