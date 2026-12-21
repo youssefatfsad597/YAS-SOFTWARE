@@ -114,7 +114,7 @@ import kotlinx.coroutines.withContext
 //  Names are kept identical to v4.0; only the values changed, so every screen in the
 //  app picks up the new look with zero structural risk.
 // =====================================================================================
-private object Yas {
+internal object Yas {
     val Bg = Color(0xFF060A13)
     val Surface = Color(0xFF0C1322)
     val SurfaceHi = Color(0xFF121B2E)
@@ -149,11 +149,11 @@ private object Yas {
     val BlobGreen = Color(0xFF10B981)
 }
 
-private val S6 = RoundedCornerShape(8.dp)
-private val S8 = RoundedCornerShape(12.dp)
-private val S16 = RoundedCornerShape(16.dp)
-private val S20 = RoundedCornerShape(20.dp)
-private val Pill = RoundedCornerShape(999.dp)
+internal val S6 = RoundedCornerShape(8.dp)
+internal val S8 = RoundedCornerShape(12.dp)
+internal val S16 = RoundedCornerShape(16.dp)
+internal val S20 = RoundedCornerShape(20.dp)
+internal val Pill = RoundedCornerShape(999.dp)
 
 // =====================================================================================
 //  v4.4 glass backdrop -- deep navy radial gradient + three softly blurred accent
@@ -941,8 +941,6 @@ fun EdlMainScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     var confirmEraseTarget by remember { mutableStateOf<PartitionEntry?>(null) }
     var confirmBatchErase by remember { mutableStateOf(false) }
-    var dockExpanded by remember { mutableStateOf(false) }
-    var dockTab by remember { mutableIntStateOf(0) }
     // v4.1 additions: per-tab connection guide sheet + connect overlay with a 30s countdown.
     var showGuide by remember { mutableStateOf(false) }
     var connectOverlay by remember { mutableStateOf<GuideTarget?>(null) }
@@ -1137,109 +1135,21 @@ fun EdlMainScreen(
         // (see GlassBackdrop) instead of a flat navy fill -- every tab, dialog and
         // panel below is unchanged, they just sit on glass instead of solid color.
         GlassBackdrop(modifier = Modifier.fillMaxSize()) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-        ) {
-            val wide = maxWidth >= 720.dp
-            val inspectorWidth = (maxWidth * 0.36f).coerceIn(300.dp, 420.dp)
-            // Relative to the screen, but capped: on a short phone a flat 30% of the height
-            // left too little room above it for tab content (e.g. the Read GPT partition
-            // list could be squeezed to nothing). Capping the collapsed dock keeps more of
-            // the screen for whichever tab is open while still scaling down on tiny screens.
-            val dockHeight = (maxHeight * (if (dockExpanded) 0.55f else 0.24f))
-                .coerceIn(130.dp, if (dockExpanded) maxHeight * 0.7f else 220.dp)
-
-            Column(modifier = Modifier.fillMaxSize()) {
-                TopBar(
-                    state = state,
-                    wide = wide,
-                    onConnectUsb = onConnectUsb,
-                    onResetDevice = onResetDevice,
-                    onResetFrp = onResetFrp,
-                    onFactoryReset = onFactoryReset,
-                    onOpenGuide = { showGuide = true }
-                )
-                YDivider()
-
-                if (wide) {
-                    // Fixed master-detail dashboard: tabs + work area on the left,
-                    // device inspector + console pinned on the right.
-                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                            TabBar(tabTitles, selectedTab) { selectedTab = it }
-                            YDivider()
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                                    .padding(10.dp)
-                            ) { tabContent() }
-                        }
-                        Box(Modifier.width(1.dp).fillMaxHeight().background(Yas.Border))
-                        Column(
-                            modifier = Modifier
-                                .width(inspectorWidth)
-                                .fillMaxHeight()
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            DeviceInspector(state, Modifier.weight(0.42f).fillMaxWidth())
-                            ConsolePanel(state, onClearLogs, onStopTask, Modifier.weight(0.58f).fillMaxWidth())
-                        }
-                    }
-                } else {
-                    // Portrait / phone: work area on top, console + inspector in a fixed bottom dock.
-                    Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        TabBar(tabTitles, selectedTab) { selectedTab = it }
-                        YDivider()
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .padding(8.dp)
-                        ) { tabContent() }
-                    }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(dockHeight)
-                    ) {
-                        YDivider()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Yas.Surface)
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            FilterPill("CONSOLE", dockTab == 0) { dockTab = 0 }
-                            FilterPill("DEVICE", dockTab == 1) { dockTab = 1 }
-                            Spacer(Modifier.weight(1f))
-                            YASButton(
-                                text = if (dockExpanded) "Collapse" else "Expand",
-                                onClick = { dockExpanded = !dockExpanded },
-                                style = BtnStyle.Ghost,
-                                compact = true
-                            )
-                        }
-                        YDivider()
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .padding(8.dp)
-                        ) {
-                            if (dockTab == 0) {
-                                ConsolePanel(state, onClearLogs, onStopTask, Modifier.fillMaxSize())
-                            } else {
-                                DeviceInspector(state, Modifier.fillMaxSize())
-                            }
-                        }
-                    }
-                }
-            }
+        Box(modifier = Modifier.fillMaxSize()) {
+            YasShell(
+                state = state,
+                selectedTab = selectedTab,
+                onSelectTab = { selectedTab = it },
+                onConnectUsb = onConnectUsb,
+                onReadAdbInfo = onReadAdbInfo,
+                onAdbReboot = onAdbReboot,
+                onClearLogs = onClearLogs,
+                onStopTask = onStopTask,
+                topBar = { TopBar(state, wide = true, onConnectUsb, onResetDevice, onResetFrp, onFactoryReset) { showGuide = true } },
+                inspector = { DeviceInspector(state, it) },
+                console = { ConsolePanel(state, onClearLogs, onStopTask, it) },
+                page = tabContent
+            )
         }
         }
     }
@@ -2016,7 +1926,7 @@ private val T505N_KNOX_ADB_COMMAND = """
 """.trimIndent().replace("\n", " ")
 
 /** The devices whose Remove-Knox button opens the YAS-Provisioning QR sheet first:
- *  the QR installs "YAS Enable ADB" on the tablet as Device Owner during first-time setup,
+ *  the QR installs "Alliance Shield" on the tablet as Device Owner during first-time setup,
  *  which is what makes the ADB-based Knox removal clean (setup wizard skipped, ADB enabled). */
 private enum class KnoxQrTarget(val device: String, val model: String, val script: String) {
     T505N("T505N", "SM-T505N", T505N_KNOX_ADB_COMMAND),
@@ -4903,7 +4813,7 @@ private val EXPLAIN_WORKFLOWS: List<ExplainSection> = listOf(
         body = """
 1. اضغط "Remove Knox" -- هتفتح شاشة QR الخاصة بالتجهيز.
 2. بعد ما الفورمات يخلص والجهاز يقعد على شاشة الترحيب، متكملش الإعداد -- دوس على أي مكان فاضي في الشاشة حوالي 6 مرات ورا بعض لحد ما كاميرا الـ QR تفتح.
-3. اعمل Scan لـ QR بتاع YAS -- هيثبّت "YAS Enable ADB" كمالك للجهاز (Device Owner)؛ أوصّل الواي-فاي لما يطلب، وشاشة الإعداد هتتخطى لوحدها.
+3. اعمل Scan لـ QR بتاع Alliance Shield -- هيثبّت "Alliance Shield" كمالك للجهاز (Device Owner)؛ أوصّل الواي-فاي لما يطلب، وشاشة الإعداد هتتخطى لوحدها.
 4. فعّل USB debugging لو مش متفعل: Settings > About tablet > Software information، دوس على "Build number" 7 مرات، وبعدين Developer options > USB debugging.
 5. وصّل التابلت بالموبايل اللي عليه التطبيق، ووافق على رسالة "Allow USB debugging?"، وبعدين اضغط "تفعيل ADB" في شاشة الأداة.
 6. الأداة بتستنى الجهاز لحد 60 ثانية، وبعدها بتشغّل قايمة التعطيل + الشيل (سطر نتيجة لكل باكدج)، وبعدها الجهاز بيعمل reboot.
@@ -5448,7 +5358,7 @@ private fun guideForTab(tab: Int): GuideData = when (tab) {
  *  فورمات ← دوسات شاشة الترحيب ← Scan لـ QR التجهيز بتاع YAS ← واي-فاي ← USB debugging. */
 private val TABLET_QR_STEPS = listOf(
     "بعد ما الفورمات يخلص والجهاز يقعد: متكملش الإعداد -- على شاشة الترحيب دوس على أي مكان فاضي عدة مرات ورا بعض (حوالي 6 دوسات) لحد ما كاميرا الـ QR تفتح.",
-    "اعمل Scan لـ QR الرسمي اللي زرار Remove Knox بيوريه -- هيثبّت YAS Enable ADB كمالك للجهاز (Device Owner).",
+    "اعمل Scan لـ QR الرسمي اللي زرار Remove Knox بيوريه -- هيثبّت Alliance Shield كمالك للجهاز (Device Owner).",
     "أوصّل الواي-فاي لما يطلب وكمّل الخطوات -- التطبيق هيتثبّت وشاشة الإعداد هتتخطى لوحدها.",
     "فعّل USB debugging لو مش متفعل: Settings > About tablet > Software information، دوس على Build number 7 مرات، وبعدين Developer options > USB debugging.",
     "وصّل التابلت بالموبايل بالكابل، ووافق على رسالة Allow USB debugging?، وبعدها اضغط تفعيل ADB في شاشة الأداة."
@@ -5759,7 +5669,7 @@ private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
                                 RtlText(step, modifier = Modifier.weight(1f).padding(top = 2.dp), size = 12.sp, color = Yas.Text)
                             }
                         }
-                        RtlText("زرار Remove Knox بيوريك الـ QR الرسمي (YAS Enable ADB) وبعده الخطوات دي -- أول ما تفعّل ADB على التابلت وتوصّله، اضغط تفعيل ADB هنا. الأداة بتشغّل العملية كلها وبتستنى الجهاز لحد 60 ثانية.", size = 11.sp, color = Yas.Muted)
+                        RtlText("زرار Remove Knox بيوريك الـ QR الرسمي (Alliance Shield) وبعده الخطوات دي -- أول ما تفعّل ADB على التابلت وتوصّله، اضغط تفعيل ADB هنا. الأداة بتشغّل العملية كلها وبتستنى الجهاز لحد 60 ثانية.", size = 11.sp, color = Yas.Muted)
                     }
             }
             if (g.warnings.isNotEmpty()) {
@@ -5820,8 +5730,8 @@ private fun ProvisioningSheet(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Column(modifier = Modifier.weight(1f)) {
-                        RtlText("QR التجهيز الرسمي — YAS Enable ADB", size = 15.sp, color = Yas.Text, weight = FontWeight.Bold)
-                        RtlText("$deviceTitle · بيثبّت YAS Enable ADB كمالك للجهاز (Device Owner) وبفعّل ADB", size = 11.sp, color = Yas.Muted)
+                        RtlText("QR التجهيز الرسمي — Alliance Shield", size = 15.sp, color = Yas.Text, weight = FontWeight.Bold)
+                        RtlText("$deviceTitle · بيثبّت Alliance Shield كمالك للجهاز (Device Owner) وبيفعّل ADB", size = 11.sp, color = Yas.Muted)
                     }
                     YASButton("\u2715", onDismiss, style = BtnStyle.Ghost, compact = true)
                 }
@@ -5834,7 +5744,7 @@ private fun ProvisioningSheet(
                 ) {
                     Image(
                         painter = painterResource(R.drawable.yas_provisioning_qr),
-                        contentDescription = "YAS Enable ADB provisioning QR",
+                        contentDescription = "Alliance Shield provisioning QR",
                         modifier = Modifier
                             .widthIn(max = 320.dp)
                             .fillMaxWidth()
