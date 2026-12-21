@@ -17,8 +17,8 @@ android {
         applicationId = "com.yas.flashedl"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
-        versionName = "4.9.1-X135G-Scatter-XML-Feature-Fix"
+        versionCode = 23
+        versionName = "4.9.3-X135G-GPT-Sector-Size-Fix"
 
         externalNativeBuild {
             cmake {
