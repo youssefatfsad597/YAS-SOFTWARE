@@ -718,7 +718,8 @@ class MtkDaXml(
 
     /** GET-HW-INFO: storage type (EMMC/UFS), block size, sizes, CID. */
     fun getHwInfo(): StorageInfo {
-        val r = sendCommand(cmdGetHwInfo(), noack = true)
+        sendCommand(cmdGetHwInfo(), noack = true)
+        val r = getCommandResult()
         if (r !is CmdUp) throw DaXmlException("GET-HW-INFO: unexpected response")
         val data = String(download(r.file), Charsets.UTF_8)
         val end = getCommandResult()
