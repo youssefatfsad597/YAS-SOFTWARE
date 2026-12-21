@@ -1,6 +1,10 @@
 package com.edl.flasher.protocol
 
 import java.io.IOException
+import java.io.StringReader
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
+import org.xml.sax.InputSource
 
 /**
  * Parses an MTK "Android_scatter" layout file: the human-readable (YAML-flavoured, but
@@ -64,8 +68,75 @@ object MtkScatterFile {
         }
     }
 
+    /** Entry point: MTK ships scatter data in two unrelated serialisations that carry the
+     *  exact same fields (platform / storage_type / partition_index / partition_name /
+     *  linear_start_addr / partition_size / region / is_reserved) --
+     *   1) the flat "- storage_type:" / "- partition_index:" text form handled below, and
+     *   2) a tag-based XML form (<root><storage_type name="UFS"><partition_index name="...">
+     *      <partition_name>...</partition_name>...). Sniff the first non-blank character to
+     *      pick the right reader; both converge on the same [ParseResult]. */
     @Throws(ScatterException::class)
     fun parse(text: String): ParseResult {
+        val sniff = text.trimStart()
+        return if (sniff.startsWith("<?xml", ignoreCase = true) || sniff.startsWith("<root", ignoreCase = true)) {
+            parseXml(text)
+        } else {
+            parseFlat(text)
+        }
+    }
+
+    @Throws(ScatterException::class)
+    private fun parseXml(text: String): ParseResult {
+        val doc = try {
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = false
+                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+            }
+            factory.newDocumentBuilder().parse(InputSource(StringReader(text)))
+        } catch (e: Exception) {
+            throw ScatterException("Scatter XML could not be parsed: ${e.message}")
+        }
+
+        val platform = doc.getElementsByTagName("platform").item(0)?.textContent?.trim().orEmpty()
+        val emmc = mutableListOf<ScatterPartition>()
+        val ufs = mutableListOf<ScatterPartition>()
+
+        val storageNodes = doc.getElementsByTagName("storage_type")
+        for (i in 0 until storageNodes.length) {
+            val storageEl = storageNodes.item(i) as? Element ?: continue
+            val section = (storageEl.getAttribute("name") ?: "").trim().uppercase()
+            if (section != "EMMC" && section != "UFS") continue
+
+            val children = storageEl.childNodes
+            for (j in 0 until children.length) {
+                val node = children.item(j)
+                if (node !is Element || node.tagName != "partition_index") continue
+
+                val name = node.getElementsByTagName("partition_name").item(0)?.textContent?.trim().orEmpty()
+                val start = parseHex(node.getElementsByTagName("linear_start_addr").item(0)?.textContent.orEmpty())
+                val size = parseHex(node.getElementsByTagName("partition_size").item(0)?.textContent.orEmpty())
+                val region = node.getElementsByTagName("region").item(0)?.textContent?.trim().orEmpty()
+                val reserved = node.getElementsByTagName("is_reserved").item(0)?.textContent
+                    ?.trim()?.equals("true", ignoreCase = true) == true
+
+                if (name.isNotBlank() && start != null && size != null && size > 0 && !reserved) {
+                    val entry = ScatterPartition(name, start, size, region)
+                    if (section == "EMMC") emmc.add(entry) else ufs.add(entry)
+                }
+            }
+        }
+
+        if (emmc.isEmpty() && ufs.isEmpty()) {
+            throw ScatterException(
+                "No partitions parsed from the scatter XML -- expected <storage_type name=\"EMMC|UFS\"> " +
+                    "blocks each containing <partition_index> entries with partition_name/linear_start_addr/partition_size."
+            )
+        }
+        return ParseResult(platform, emmc, ufs)
+    }
+
+    @Throws(ScatterException::class)
+    private fun parseFlat(text: String): ParseResult {
         var platform = ""
         var section = "" // "EMMC" | "UFS" | "" (not inside a storage_type block yet)
         val emmc = mutableListOf<ScatterPartition>()
