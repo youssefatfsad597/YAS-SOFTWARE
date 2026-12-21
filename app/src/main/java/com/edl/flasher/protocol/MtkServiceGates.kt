@@ -268,6 +268,67 @@ object MtkGptVerify {
         return lines
     }
 
+    /** Decodes the real partition entry array (name + extent) out of a raw GPT window that
+     *  [parseHeader] has already validated (signature + header CRC checked by the caller).
+     *  This is what [verify] itself never did -- it only pulled entryCount/entrySize/entriesCrc
+     *  out of the header to check the CRC, then threw the bytes away. The entries are right
+     *  there in the same buffer, so no extra flash read is needed.
+     *
+     *  [raw] the buffer containing the header at [headerOffset] (primary: the 0-offset window
+     *  read by the caller; backup: the window starting at backupWindowStart).
+     *  [rawWindowStartAbs] the absolute (whole-disk) byte offset that raw[0] corresponds to
+     *  (0 for the primary window; backupWindowStart(...) for the backup window) -- entries
+     *  are addressed by an absolute LBA in the header, so this converts it back into an
+     *  index into [raw].
+     *  Returns an empty list if the header at [headerOffset] doesn't parse cleanly; callers
+     *  should fall back to the DA-reported list (or try the backup window) in that case. */
+    fun decodeEntries(
+        raw: ByteArray,
+        headerOffset: Int,
+        rawWindowStartAbs: Long,
+        sectorSize: Long
+    ): List<MtkPartition> {
+        if (headerOffset < 0 || headerOffset + 92 > raw.size) return emptyList()
+        if (String(raw, headerOffset, 8, Charsets.US_ASCII) != "EFI PART") return emptyList()
+
+        val entryCount = u32(raw, headerOffset + 80)
+        val entrySize = u32(raw, headerOffset + 84)
+        val entriesStartLba = u64(raw, headerOffset + 72)
+        if (entryCount <= 0 || entryCount > 512 || entrySize < 128) return emptyList()
+
+        val entriesOffset = (entriesStartLba * sectorSize - rawWindowStartAbs).toInt()
+        if (entriesOffset < 0) return emptyList()
+
+        val result = mutableListOf<MtkPartition>()
+        for (i in 0 until entryCount) {
+            val base = entriesOffset + i * entrySize
+            if (base + entrySize > raw.size) break
+
+            // Unused entry: type GUID is all-zero (UEFI spec) -- skip, not a real partition.
+            val typeGuidLow = u64(raw, base)
+            val typeGuidHigh = u64(raw, base + 8)
+            if (typeGuidLow == 0L && typeGuidHigh == 0L) continue
+
+            val firstLba = u64(raw, base + 32)
+            val lastLba = u64(raw, base + 40)
+            if (lastLba < firstLba) continue
+
+            val nameBytes = ByteArray(72)
+            System.arraycopy(raw, base + 56, nameBytes, 0, 72)
+            val name = String(nameBytes, Charsets.UTF_16LE).substringBefore('\u0000').trim()
+            if (name.isEmpty()) continue
+
+            result.add(
+                MtkPartition(
+                    name = name,
+                    startByte = firstLba * sectorSize,
+                    sizeBytes = (lastLba - firstLba + 1) * sectorSize
+                )
+            )
+        }
+        return result
+    }
+
     /** Offset (in bytes) of the backup GPT header: the last LBA of the user area. */
     fun backupHeaderOffset(userSize: Long, sectorSize: Long = 512L): Long = userSize - sectorSize
 
