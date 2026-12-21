@@ -3,14 +3,16 @@ plugins {
     id("org.jetbrains.kotlin.android") version "1.9.24" apply false
 }
 
-// Aliyun mirrors first (same artifacts, no HTTP 429 rate limiting); originals stay as fallback.
+// Canonical repos first -- same fix as settings.gradle.kts, same reason: the CI runner
+// is Azure centralus, Aliyun buys nothing there and a flaky 502 from it aborts the whole
+// classpath resolution instead of falling through. Aliyun stays as last-resort fallback.
 buildscript {
     repositories {
-        maven("https://maven.aliyun.com/repository/gradle-plugin")
-        maven("https://maven.aliyun.com/repository/google")
-        maven("https://maven.aliyun.com/repository/central")
         google()
         mavenCentral()
         gradlePluginPortal()
+        maven("https://maven.aliyun.com/repository/gradle-plugin")
+        maven("https://maven.aliyun.com/repository/google")
+        maven("https://maven.aliyun.com/repository/central")
     }
 }
