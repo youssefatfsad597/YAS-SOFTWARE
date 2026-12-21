@@ -3375,8 +3375,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         // verifyGate2 / MtkGptVerify.verify never throw for a bad GPT -- every check reports
         // its own OK/FAILED line below. This catch is only for a real transport failure while
         // reading the raw primary/backup windows (readFlash IOException), not for GPT content.
-        runCatching { verifyGate2(da, parts) }
+        // Its return value is the REAL partition list (decoded from the raw GPT entries),
+        // which is what the UI should show -- not the DA's possibly-truncated `parts`.
+        val fullParts = runCatching { verifyGate2(da, parts) }
             .onFailure { appendLog("GPT verification : could not read the raw GPT windows -- ${it.message}") }
+            .getOrDefault(parts)
 
         // Read-only device-info pass (same order the reference tools show):
         // 1) SLA PROP straight from the agent -- DISABLED means no SLA gate is active.
@@ -3386,7 +3389,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 (if (slaProp != null && slaProp.contains("DISABLED", true)) "  (معطل)" else "")
         )
         // 2) Android build properties read from build.prop data on the flash (read-only).
-        val props = runCatching { da.readDeviceProps(parts) }.getOrElse {
+        val props = runCatching { da.readDeviceProps(fullParts) }.getOrElse {
             appendLog("Reading Device Info : failed -- ${it.message ?: "read error"}")
             emptyMap()
         }
@@ -3400,7 +3403,7 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         mtkDa = da
         mtkDaFile = daFile
         mtkDaRaw = daRaw
-        mtkPartitions = parts
+        mtkPartitions = fullParts
         mtkLastProps = props
         val info = buildString {
             append(mtkBrom.describe())
@@ -3429,11 +3432,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 x135gDaReady = true,
                 x135gHwCode = mtkBrom.hwCode,
                 x135gInfoText = info,
-                x135gPartitions = parts,
+                x135gPartitions = fullParts,
                 x135gSelectedPartition = ""
             )
         }
-        appendLog("X135G ready: ${parts.size} partitions read. FRP / format / read / write are available now.")
+        appendLog("X135G ready: ${fullParts.size} partitions read. FRP / format / read / write are available now.")
     }
 
     /** "- Storage : LU0: 4.00MB | LU1: 4.00MB | LU2: 59.59GB | Sector: 4096B" (UFS) or the
@@ -3500,8 +3503,15 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Gate 2 -- read-only GPT sanity verification (primary header parse + CRC, backup
      *  header parse + entry-array match, every extent inside the user area) plus the
-     *  presence report for the partitions the service gates touch. Zero writes. */
-    private fun verifyGate2(da: MtkDaXml, parts: List<MtkPartition>) {
+     *  presence report for the partitions the service gates touch. Zero writes.
+     *
+     *  Returns the full, real partition list: decoded straight from the raw, CRC-validated
+     *  GPT entry array (primary preferred, backup as fallback), NOT the DA's READ-PARTITION-
+     *  TABLE answer -- some agents (the Samsung X135G one included) reply to that command
+     *  with a short, fixed list regardless of what's actually on the disk, which is why the
+     *  UI used to get stuck at "2 partitions" while "GPT check: entries=64 OK" sat right above
+     *  it in the same log. [parts] (the DA's list) is only the last-resort fallback now. */
+    private fun verifyGate2(da: MtkDaXml, parts: List<MtkPartition>): List<MtkPartition> {
         val user = da.storage.userSize
         // Real on-device logical sector size (GET-HW-INFO's block_size, UFS floor 4096B
         // per JEDEC) -- MtkGptVerify used to hardcode 512, which parses both the primary
@@ -3519,12 +3529,25 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
             winStart,
             parts, user, sectorSize
         ).forEach { appendLog(it) }
+
+        // Decode the entries ourselves: primary window starts at absolute byte 0, header at
+        // LBA1 (= sectorSize); backup window starts at winStart, header at backupHeaderOffset.
+        val fromPrimary = MtkGptVerify.decodeEntries(primary, sectorSize.toInt(), 0L, sectorSize)
+        val full = fromPrimary.ifEmpty {
+            val backupHeaderOff = (MtkGptVerify.backupHeaderOffset(user, sectorSize) - winStart).toInt()
+            MtkGptVerify.decodeEntries(backup, backupHeaderOff, winStart, sectorSize)
+        }.ifEmpty { parts }
+        if (full !== parts) {
+            appendLog("GPT entries decoded from raw table : ${full.size} real partitions (DA reported ${parts.size})")
+        }
+
         val wanted = listOf("frp", "misc", "userdata", "para", "ro")
         appendLog(
             "Gate targets : " + wanted.joinToString(" | ") { n ->
-                "$n ${if (parts.any { it.name.equals(n, true) }) "OK" else "MISSING"}"
+                "$n ${if (full.any { it.name.equals(n, true) }) "OK" else "MISSING"}"
             }
         )
+        return full
     }
 
     private fun x135gDaOrThrow(): MtkDaXml =
