@@ -276,9 +276,27 @@ class MtkDaXml(
         if (cmd == "CMD:PROGRESS-REPORT") {
             ack()
             var msg = ""
+            // Each getResponse() call is bounded on its own (readDeadlineMs per read), but
+            // this loop had NO overall bound: a DA stuck in an error state can keep sending
+            // valid, well-formed progress lines forever without ever reaching "OK!EOT" --
+            // every individual read succeeds, so the old loop never threw and span forever.
+            // From the user's side that is indistinguishable from the whole app freezing
+            // (isBusy stays true, no error ever surfaces, Stop is the only way out) exactly
+            // when a flash write goes wrong mid-transfer. Bound BOTH the wall-clock time and
+            // the iteration count so a stuck PROGRESS-REPORT dialog always ends as a clear,
+            // catchable error instead of an infinite hang.
+            val progressDeadline = System.currentTimeMillis() + 60_000L
+            var progressReads = 0
             while (msg != "OK!EOT") {
+                if (System.currentTimeMillis() >= progressDeadline || progressReads >= 2000) {
+                    throw DaXmlException(
+                        "PROGRESS-REPORT never reached OK!EOT after $progressReads messages -- " +
+                            "the DA appears stuck (likely a failed/partial write). Aborting instead of hanging."
+                    )
+                }
                 msg = getResponse()
                 ack()
+                progressReads++
             }
             data = getResponse()
             cmd = field(data, "command")

@@ -32,19 +32,36 @@ data class BcbInfo(
 
 object MtkBcb {
     const val SIZE = 2048
-    private const val OFF_COMMAND = 8       // modern: after magic[8]
-    private const val OFF_STATUS = 40
-    private const val OFF_RECOVERY = 72
-    private const val OFF_STAGE = 840
+    // Standard AOSP bootloader_message (bootionic/bootloader_message.h):
+    //   char command[32]; char status[32]; char recovery[768]; char stage[32]; char reserved[1184];
+    // There is NO magic prefix in the real struct -- command starts at offset 0. The previous
+    // build() here inserted an invented 8-byte "BOOT-" magic and pushed every field 8 bytes
+    // later; the preloader/recovery on a plain-AOSP device (X135G / MT6789 included) reads
+    // `command` at offset 0, so it never saw "boot-recovery" at all -- Format silently did
+    // nothing to the real boot path even though the write+read-back verify passed (it was
+    // only verifying against itself, at the wrong offset). Fixed to the real, standard layout.
+    private const val OFF_COMMAND = 0
+    private const val OFF_STATUS = 32
+    private const val OFF_RECOVERY = 64
+    private const val OFF_STAGE = 832
     private const val LEN_COMMAND = 32
     private const val LEN_STATUS = 32
     private const val LEN_RECOVERY = 768
     private const val LEN_STAGE = 32
-    private val MAGIC = "BOOT-".toByteArray(Charsets.US_ASCII) + ByteArray(3)
+    // Legacy/vendor layout some OEM recoveries (and older versions of this tool) use instead:
+    // an 8-byte "BOOT-" magic before the command. Kept for parse()/detection only -- never
+    // written by build() -- so Read BCB can still recognise and display a misc block a device
+    // or a previous Format run left in that shape.
+    private val LEGACY_MAGIC = "BOOT-".toByteArray(Charsets.US_ASCII) + ByteArray(3)
+    private const val LEGACY_OFF_COMMAND = 8
+    private const val LEGACY_OFF_STATUS = 40
+    private const val LEGACY_OFF_RECOVERY = 72
+    private const val LEGACY_OFF_STAGE = 840
 
+    /** Builds a STANDARD AOSP bootloader_message (command at offset 0, no magic) -- the
+     *  layout the device's own recovery/preloader actually parses. */
     fun build(command: String, recoveryPayload: String = ""): ByteArray {
         val img = ByteArray(SIZE)
-        System.arraycopy(MAGIC, 0, img, 0, MAGIC.size)
         put(img, OFF_COMMAND, command, LEN_COMMAND)
         put(img, OFF_RECOVERY, recoveryPayload, LEN_RECOVERY)
         return img
@@ -58,31 +75,36 @@ object MtkBcb {
     fun presetRecovery(): Pair<String, String> =
         "boot-recovery" to "recovery\n"
 
-    /** Parses a raw 2 KB misc block; recognises the modern (magic first) and the legacy
-     *  (command at offset 0) layouts. Returns null when the block carries neither. */
+    /** Parses a raw 2 KB misc block: tries the standard AOSP layout (command at offset 0)
+     *  first -- that is what build() now writes and what almost every device's own
+     *  recovery reads -- and falls back to the legacy magic-prefixed layout only when
+     *  offset 0 is not a plausible command string, so a block left by an older run of
+     *  this tool (or a vendor recovery that really does use that layout) still parses.
+     *  Returns null when neither layout looks like a real bootloader_message. */
     fun parse(block: ByteArray): BcbInfo? {
         if (block.size < SIZE) return null
-        val magicOk = block[0] == MAGIC[0] && block[1] == MAGIC[1] &&
-            block[2] == MAGIC[2] && block[3] == MAGIC[3] && block[4] == MAGIC[4]
-        return if (magicOk) {
-            BcbInfo(
-                variant = "AOSP (magic BOOT-)",
-                command = readStr(block, OFF_COMMAND, LEN_COMMAND),
+        val standard = readStr(block, OFF_COMMAND, LEN_COMMAND)
+        if (standard.isNotEmpty() && standard[0].isLetterOrDigit()) {
+            return BcbInfo(
+                variant = "AOSP standard (command @0)",
+                command = standard,
                 status = readStr(block, OFF_STATUS, LEN_STATUS),
                 recovery = readStr(block, OFF_RECOVERY, LEN_RECOVERY),
                 stage = readStr(block, OFF_STAGE, LEN_STAGE)
             )
-        } else {
-            val legacy = readStr(block, 0, LEN_COMMAND)
-            if (legacy.isEmpty() || !legacy[0].isLetterOrDigit()) null
-            else BcbInfo(
-                variant = "legacy (command at 0)",
-                command = legacy,
-                status = readStr(block, LEN_COMMAND, LEN_STATUS),
-                recovery = readStr(block, OFF_RECOVERY, LEN_RECOVERY),
-                stage = readStr(block, OFF_STAGE, LEN_STAGE)
+        }
+        val magicOk = block[0] == LEGACY_MAGIC[0] && block[1] == LEGACY_MAGIC[1] &&
+            block[2] == LEGACY_MAGIC[2] && block[3] == LEGACY_MAGIC[3] && block[4] == LEGACY_MAGIC[4]
+        if (magicOk) {
+            return BcbInfo(
+                variant = "legacy (magic BOOT- + command @8)",
+                command = readStr(block, LEGACY_OFF_COMMAND, LEN_COMMAND),
+                status = readStr(block, LEGACY_OFF_STATUS, LEN_STATUS),
+                recovery = readStr(block, LEGACY_OFF_RECOVERY, LEN_RECOVERY),
+                stage = readStr(block, LEGACY_OFF_STAGE, LEN_STAGE)
             )
         }
+        return null
     }
 
     private fun put(img: ByteArray, off: Int, s: String, max: Int) {
