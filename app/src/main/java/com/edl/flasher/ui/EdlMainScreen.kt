@@ -20,9 +20,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.blur
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -133,10 +135,71 @@ private object Yas {
     val TextSoft = Color(0xFFCBD5E1)
     val Muted = Color(0xFF64748B)
     val Idle = Color(0xFF94A3B8)
+
+    // v4.4 "glass" redesign tokens -- translucent surfaces that sit on top of the
+    // blurred radial backdrop (GlassBackdrop) instead of a flat navy fill, plus the
+    // soft out-of-focus accent blobs used behind every screen.
+    val GlassFill = Color(0x0DFFFFFF)       // rgba(255,255,255,.05)
+    val GlassFillStrong = Color(0x1AFFFFFF) // rgba(255,255,255,.10)
+    val GlassBorder = Color(0x1AFFFFFF)     // rgba(255,255,255,.10)
+    val GlassBorderSoft = Color(0x0FFFFFFF) // rgba(255,255,255,.06)
+    val BlobCyan = Color(0xFF22D3EE)
+    val BlobSky = Color(0xFF0EA5E9)
+    val BlobViolet = Color(0xFF7C3AED)
+    val BlobGreen = Color(0xFF10B981)
 }
 
 private val S6 = RoundedCornerShape(8.dp)
 private val S8 = RoundedCornerShape(12.dp)
+private val S16 = RoundedCornerShape(16.dp)
+private val S20 = RoundedCornerShape(20.dp)
+private val Pill = RoundedCornerShape(999.dp)
+
+// =====================================================================================
+//  v4.4 glass backdrop -- deep navy radial gradient + three softly blurred accent
+//  blobs, matching the "Redesign Concept" artboards (Main / Devices / Odin / Console /
+//  Read GPT). Purely decorative: drawn once behind the whole app, every existing
+//  screen and dialog keeps working unchanged on top of it.
+// =====================================================================================
+
+@Composable
+private fun GlassBackdrop(modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(Color(0xFF121B36), Color(0xFF070A14), Color(0xFF03050A))
+                )
+            )
+    ) {
+        Box(
+            Modifier
+                .size(260.dp)
+                .offset(x = (-70).dp, y = (-90).dp)
+                .align(Alignment.TopEnd)
+                .blur(80.dp)
+                .background(Yas.BlobCyan.copy(alpha = 0.30f), CircleShape)
+        )
+        Box(
+            Modifier
+                .size(230.dp)
+                .offset(x = (-90).dp, y = 260.dp)
+                .align(Alignment.TopStart)
+                .blur(80.dp)
+                .background(Yas.BlobViolet.copy(alpha = 0.22f), CircleShape)
+        )
+        Box(
+            Modifier
+                .size(220.dp)
+                .offset(x = 60.dp, y = (-60).dp)
+                .align(Alignment.BottomEnd)
+                .blur(90.dp)
+                .background(Yas.BlobGreen.copy(alpha = 0.14f), CircleShape)
+        )
+        content()
+    }
+}
 
 // =====================================================================================
 //  Reusable building blocks
@@ -185,12 +248,16 @@ private fun YASCard(
     trailing: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    // v4.4 glass card: a translucent white fill over the blurred backdrop (not a
+    // solid navy panel) with a soft border, matching the redesign concept's cards.
+    // "elevated" cards additionally pick up a faint accent glow, same as the
+    // connected-device card highlight in the concept.
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(if (elevated) Yas.SurfaceHi else Yas.Surface, S8)
-            .border(1.dp, Yas.Border, S8)
-            .padding(12.dp),
+            .background(if (elevated) Yas.GlassFillStrong else Yas.GlassFill, S16)
+            .border(1.dp, if (elevated) Yas.Primary.copy(alpha = 0.45f) else Yas.GlassBorder, S16)
+            .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         if (title != null || trailing != null) {
@@ -263,11 +330,13 @@ private fun StatusBadge(
     modifier: Modifier = Modifier,
     pulsing: Boolean = false
 ) {
+    // v4.4: fully-rounded glass pill (was a small rounded-rect chip), matching the
+    // "Connected" status pill in the redesign concept.
     Row(
         modifier = modifier
-            .background(color.copy(alpha = 0.12f), S6)
-            .border(1.dp, color.copy(alpha = 0.35f), S6)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .background(color.copy(alpha = 0.14f), Pill)
+            .border(1.dp, color.copy(alpha = 0.40f), Pill)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -787,6 +856,11 @@ fun EdlMainScreen(
     onX135gBackupToCache: (String) -> Unit,
     onX135gEraseRaw: (String) -> Unit,
     onX135gPickRawImage: (String) -> Unit,
+    onX135gTogglePartitionSelection: (String) -> Unit,
+    onX135gSelectAllPartitions: (List<String>) -> Unit,
+    onX135gClearPartitionSelection: () -> Unit,
+    onX135gEraseSelectedPartitions: () -> Unit,
+    onX135gBackupSelectedPartitions: () -> Unit,
     onToggleEmbeddedFirmware: (Boolean) -> Unit,
     onForceBrom: () -> Unit,
     onFixHandshake: () -> Unit,
@@ -957,7 +1031,12 @@ fun EdlMainScreen(
                 onWriteBcb = onX135gWriteBcb,
                 onBackupToCache = onX135gBackupToCache,
                 onEraseRaw = onX135gEraseRaw,
-                onPickRawImage = onX135gPickRawImage
+                onPickRawImage = onX135gPickRawImage,
+                onTogglePartitionSelection = onX135gTogglePartitionSelection,
+                onSelectAllPartitions = onX135gSelectAllPartitions,
+                onClearPartitionSelection = onX135gClearPartitionSelection,
+                onEraseSelectedPartitions = onX135gEraseSelectedPartitions,
+                onBackupSelectedPartitions = onX135gBackupSelectedPartitions
             )
             2 -> T505NTab(
                 state = state,
@@ -1054,10 +1133,13 @@ fun EdlMainScreen(
 
     // Technical UI: hex / LBA / tables must never be mirrored, whatever the device language is.
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        // v4.4: deep radial gradient + blurred accent blobs behind the whole app
+        // (see GlassBackdrop) instead of a flat navy fill -- every tab, dialog and
+        // panel below is unchanged, they just sit on glass instead of solid color.
+        GlassBackdrop(modifier = Modifier.fillMaxSize()) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Yas.Bg)
         ) {
             val wide = maxWidth >= 720.dp
             val inspectorWidth = (maxWidth * 0.36f).coerceIn(300.dp, 420.dp)
@@ -1158,6 +1240,7 @@ fun EdlMainScreen(
                     }
                 }
             }
+        }
         }
     }
 
@@ -1354,7 +1437,7 @@ private fun TopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Yas.Surface)
+                .background(Yas.GlassFill)
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -1384,7 +1467,7 @@ private fun TopBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Yas.Surface)
+                .background(Yas.GlassFill)
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -1417,10 +1500,12 @@ private fun TopBar(
 @Composable
 private fun TabBar(titles: List<String>, selected: Int, onSelect: (Int) -> Unit) {
     // v4.1 pill-style tabs: the active tab is a filled chip, inactive ones stay quiet.
+    // v4.4: pill-shaped tabs on a glass strip instead of a solid navy bar, same as
+    // the segmented control in the redesign concept.
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Yas.Surface)
+            .background(Yas.GlassFill)
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1429,9 +1514,9 @@ private fun TabBar(titles: List<String>, selected: Int, onSelect: (Int) -> Unit)
             val sel = index == selected
             Row(
                 modifier = Modifier
-                    .clip(S6)
-                    .background(if (sel) Yas.Primary.copy(alpha = 0.18f) else Color.Transparent)
-                    .border(1.dp, if (sel) Yas.Primary.copy(alpha = 0.65f) else Color.Transparent, S6)
+                    .clip(Pill)
+                    .background(if (sel) Yas.GlassFillStrong else Color.Transparent)
+                    .border(1.dp, if (sel) Yas.Primary.copy(alpha = 0.65f) else Color.Transparent, Pill)
                     .clickable(role = Role.Tab) { onSelect(index) }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -2057,13 +2142,30 @@ private fun X135GTab(
     onWriteBcb: (String, String) -> Unit,
     onBackupToCache: (String) -> Unit,
     onEraseRaw: (String) -> Unit,
-    onPickRawImage: (String) -> Unit
+    onPickRawImage: (String) -> Unit,
+    onTogglePartitionSelection: (String) -> Unit,
+    onSelectAllPartitions: (List<String>) -> Unit,
+    onClearPartitionSelection: () -> Unit,
+    onEraseSelectedPartitions: () -> Unit,
+    onBackupSelectedPartitions: () -> Unit
 ) {
     var confirmErase by remember { mutableStateOf<String?>(null) }
+    var confirmEraseSelected by remember { mutableStateOf(false) }
     var confirmFrp by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
     var showRawParts by remember { mutableStateOf(false) }
+    // Advanced inputs (Auth / Preloader / SLA / EMI / GPT-recovery scatter) are needed only
+    // for specific recovery scenarios, not every connect -- tucked under one collapsible
+    // section so the primary flow is just: DA file -> Connect -> Partitions -> Service.
+    var advancedExpanded by remember { mutableStateOf(false) }
+    var partitionQuery by remember { mutableStateOf("") }
     val selected = state.x135gSelectedPartition
+    val filteredParts = remember(state.x135gPartitions, partitionQuery) {
+        if (partitionQuery.isBlank()) state.x135gPartitions
+        else state.x135gPartitions.filter { it.name.contains(partitionQuery, ignoreCase = true) }
+    }
+    val allPartsSelected = filteredParts.isNotEmpty() &&
+        filteredParts.all { it.name in state.x135gSelectedPartitions }
 
     // Gate 0 -- BROM-mode fallback: the device's own preloader is not running and no
     // cached/external preloader exists; explain the two ways out.
@@ -2121,6 +2223,20 @@ private fun X135GTab(
                 }
             },
             onDismiss = { confirmErase = null }
+        )
+    }
+    if (confirmEraseSelected) {
+        YASConfirmDialog(
+            title = "Erase ${state.x135gSelectedPartitions.size} selected partition(s)?",
+            message = "Erases every checked MTK partition (${state.x135gSelectedPartitions.sorted().joinToString(", ")}). This cannot be undone.",
+            confirmText = "Erase now",
+            danger = true,
+            risk = "Erasing a partition is permanent -- back up the ones you need with Backup Selected or Read to file first.",
+            onConfirm = {
+                confirmEraseSelected = false
+                onEraseSelectedPartitions()
+            },
+            onDismiss = { confirmEraseSelected = false }
         )
     }
     if (confirmFrp) {
@@ -2192,58 +2308,6 @@ private fun X135GTab(
                 enabled = !state.isBusy
             )
             YASButton(
-                text = state.x135gAuthName,
-                onClick = onPickAuth,
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Ghost,
-                compact = true,
-                enabled = !state.isBusy
-            )
-            YASButton(
-                text = state.x135gPreloaderName,
-                onClick = onPickPreloader,
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Ghost,
-                compact = true,
-                enabled = !state.isBusy
-            )
-            YASButton(
-                text = "SLA BYPASS: AUTOMATIC (keys first, retry on rejection)",
-                onClick = { onToggleSlaBypass(!state.x135gSlaBypass) },
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Ghost,
-                compact = true,
-                enabled = !state.isBusy
-            )
-            // Gate 0 -- connection mode: the device's own (EMI) preloader vs an external file.
-            YASButton(
-                text = if (state.x135gEmiMode == "device") "EMI PRELOADER: FROM DEVICE (no file needed)" else "EMI PRELOADER: EXTERNAL FILE",
-                onClick = { onSetEmiMode(if (state.x135gEmiMode == "device") "file" else "device") },
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Ghost,
-                compact = true,
-                enabled = !state.isBusy
-            )
-            YASButton(
-                text = "Save EMI preloader from device",
-                onClick = onSaveEmiPreloader,
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Secondary,
-                compact = true,
-                enabled = state.x135gDaReady && !state.isBusy
-            )
-            if (state.x135gEmiInfoText.isNotBlank()) {
-                YText(state.x135gEmiInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
-            }
-            YASButton(
-                text = "Show cache folder",
-                onClick = onShowCacheFolder,
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Ghost,
-                compact = true,
-                enabled = !state.isBusy
-            )
-            YASButton(
                 text = if (state.x135gConnected) "Re-connect" else "Connect (Preloader)",
                 onClick = onConnectWithGuide ?: onConnect,
                 modifier = Modifier.fillMaxWidth(),
@@ -2254,33 +2318,170 @@ private fun X135GTab(
             if (state.x135gInfoText.isNotBlank()) {
                 YText(state.x135gInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
             }
+            YDivider()
+            // Advanced: Auth key / manual preloader / SLA bypass wording / EMI mode & cache /
+            // scatter-based GPT recovery -- only needed for specific recovery scenarios, so
+            // they are collapsed by default instead of cluttering the main DA -> Connect flow.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button) { advancedExpanded = !advancedExpanded }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                YText(
+                    "Advanced (Auth \u00B7 Preloader \u00B7 SLA \u00B7 EMI \u00B7 GPT recovery)",
+                    size = 11.sp,
+                    weight = FontWeight.SemiBold,
+                    color = Yas.TextSoft
+                )
+                YText(if (advancedExpanded) "\u25B2" else "\u25BC", size = 11.sp, color = Yas.Muted)
+            }
+            if (advancedExpanded) {
+                YASButton(
+                    text = state.x135gAuthName,
+                    onClick = onPickAuth,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = BtnStyle.Ghost,
+                    compact = true,
+                    enabled = !state.isBusy
+                )
+                YASButton(
+                    text = state.x135gPreloaderName,
+                    onClick = onPickPreloader,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = BtnStyle.Ghost,
+                    compact = true,
+                    enabled = !state.isBusy
+                )
+                YASButton(
+                    text = "SLA BYPASS: AUTOMATIC (keys first, retry on rejection)",
+                    onClick = { onToggleSlaBypass(!state.x135gSlaBypass) },
+                    modifier = Modifier.fillMaxWidth(),
+                    style = BtnStyle.Ghost,
+                    compact = true,
+                    enabled = !state.isBusy
+                )
+                // Gate 0 -- connection mode: the device's own (EMI) preloader vs an external file.
+                YASButton(
+                    text = if (state.x135gEmiMode == "device") "EMI PRELOADER: FROM DEVICE (no file needed)" else "EMI PRELOADER: EXTERNAL FILE",
+                    onClick = { onSetEmiMode(if (state.x135gEmiMode == "device") "file" else "device") },
+                    modifier = Modifier.fillMaxWidth(),
+                    style = BtnStyle.Ghost,
+                    compact = true,
+                    enabled = !state.isBusy
+                )
+                YASButton(
+                    text = "Save EMI preloader from device",
+                    onClick = onSaveEmiPreloader,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = BtnStyle.Secondary,
+                    compact = true,
+                    enabled = state.x135gDaReady && !state.isBusy
+                )
+                if (state.x135gEmiInfoText.isNotBlank()) {
+                    YText(state.x135gEmiInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
+                }
+                YASButton(
+                    text = "Show cache folder",
+                    onClick = onShowCacheFolder,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = BtnStyle.Ghost,
+                    compact = true,
+                    enabled = !state.isBusy
+                )
+                YDivider()
+                YText(
+                    "GPT Recovery (manual) \u00B7 load an Android_scatter file for THIS exact model " +
+                        "to cross-check or, later, rebuild a dead partition table. Read-only: loading " +
+                        "it writes nothing by itself -- use it only after Connect shows a \"GPT check\" " +
+                        "line reporting the primary and/or backup table as FAILED.",
+                    size = 10.sp,
+                    color = Yas.Muted
+                )
+                YASButton(
+                    text = state.x135gScatterName,
+                    onClick = onPickScatter,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = BtnStyle.Ghost,
+                    compact = true,
+                    enabled = !state.isBusy
+                )
+                if (state.x135gScatterInfoText.isNotBlank()) {
+                    YText(state.x135gScatterInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
+                }
+            }
         }
 
         YASCard(
             title = "Partitions",
-            subtitle = if (state.x135gPartitions.isEmpty()) "Read partition table first" else "Tap a partition, then pick an action"
+            subtitle = if (state.x135gPartitions.isEmpty()) "Read partition table first" else "Tick partitions to batch Erase/Backup \u00B7 tap a row to pick one for Read/Write"
         ) {
             if (state.x135gPartitions.isEmpty()) {
                 YText("No partition table yet -- connect the device first.", size = 11.sp, color = Yas.Muted)
             } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    YASTextField(
+                        value = partitionQuery,
+                        onValueChange = { partitionQuery = it },
+                        placeholder = "Search partitions",
+                        modifier = Modifier.weight(1f)
+                    )
+                    YText("${filteredParts.size} / ${state.x135gPartitions.size}", size = 11.sp, mono = true, color = Yas.Muted)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    YASCheck(
+                        checked = allPartsSelected,
+                        onChange = {
+                            if (allPartsSelected) onClearPartitionSelection()
+                            else onSelectAllPartitions(filteredParts.map { it.name })
+                        },
+                        enabled = filteredParts.isNotEmpty() && !state.isBusy
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    YText("Select all", size = 11.sp, color = Yas.Muted, modifier = Modifier.weight(1f))
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 260.dp)
+                        .heightIn(max = 320.dp)
                         .verticalScroll(rememberScrollState())
                         .background(Yas.Bg, S6)
                         .border(1.dp, Yas.Border, S6)
                 ) {
-                    state.x135gPartitions.forEach { part ->
+                    if (filteredParts.isEmpty()) {
+                        YText(
+                            "No partitions match.",
+                            size = 11.sp,
+                            color = Yas.Muted,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                    filteredParts.forEach { part ->
                         val isSel = part.name == selected
+                        val isChecked = part.name in state.x135gSelectedPartitions
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(if (isSel) Yas.SurfaceHi else Color.Transparent)
                                 .clickable(role = Role.Button) { onSelectPartition(part.name) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            YASCheck(
+                                checked = isChecked,
+                                onChange = { onTogglePartitionSelection(part.name) },
+                                enabled = !state.isBusy
+                            )
+                            Spacer(Modifier.width(6.dp))
                             YText(part.name, size = 11.sp, mono = true, modifier = Modifier.weight(1f))
                             YText("0x${java.lang.Long.toHexString(part.startByte)}", size = 10.sp, mono = true, color = Yas.Muted)
                             Spacer(Modifier.width(8.dp))
@@ -2296,48 +2497,73 @@ private fun X135GTab(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     YASButton(
-                        "Read to file",
+                        if (selected.isBlank()) "Read to file" else "Read '$selected' to file",
                         { if (selected.isNotBlank()) onReadPartition(selected) },
                         style = BtnStyle.Secondary,
                         enabled = selected.isNotBlank() && state.x135gDaReady && !state.isBusy
                     )
                     YASButton(
-                        "Write image",
+                        if (selected.isBlank()) "Write image" else "Write image to '$selected'",
                         { if (selected.isNotBlank()) onWritePartition(selected) },
                         style = BtnStyle.Secondary,
                         enabled = selected.isNotBlank() && state.x135gDaReady && !state.isBusy
                     )
                     YASButton(
-                        "Erase",
+                        "Erase '$selected'".takeIf { selected.isNotBlank() } ?: "Erase",
                         { if (selected.isNotBlank()) confirmErase = selected },
                         style = BtnStyle.DangerSoft,
                         enabled = selected.isNotBlank() && state.x135gDaReady && !state.isBusy
                     )
                 }
-            }
-        }
-
-        YASCard(
-            title = "GPT Recovery (manual)",
-            subtitle = "Gate 2 \u00B7 load an Android_scatter file for THIS exact model to cross-check or, later, rebuild a dead partition table"
-        ) {
-            YText(
-                "Read-only input: loading a scatter file writes nothing by itself. Use it only " +
-                    "after a Connect shows \"GPT check\" lines reporting the primary and/or backup " +
-                    "table as FAILED.",
-                size = 10.sp,
-                color = Yas.Muted
-            )
-            YASButton(
-                text = state.x135gScatterName,
-                onClick = onPickScatter,
-                modifier = Modifier.fillMaxWidth(),
-                style = BtnStyle.Ghost,
-                compact = true,
-                enabled = !state.isBusy
-            )
-            if (state.x135gScatterInfoText.isNotBlank()) {
-                YText(state.x135gScatterInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
+                if (state.x135gSelectedPartitions.isNotEmpty()) {
+                    YDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Yas.SurfaceHi)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        YText(
+                            "${state.x135gSelectedPartitions.size} ticked",
+                            size = 11.sp,
+                            mono = true,
+                            weight = FontWeight.SemiBold,
+                            color = Yas.SkyText,
+                            maxLines = 1
+                        )
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            YASButton(
+                                "Deselect",
+                                onClearPartitionSelection,
+                                style = BtnStyle.Secondary,
+                                compact = true,
+                                enabled = !state.isBusy
+                            )
+                            YASButton(
+                                "Backup Selected (${state.x135gSelectedPartitions.size})",
+                                onBackupSelectedPartitions,
+                                style = BtnStyle.Secondary,
+                                compact = true,
+                                enabled = state.x135gDaReady && !state.isBusy
+                            )
+                            YASButton(
+                                "Erase Selected (${state.x135gSelectedPartitions.size})",
+                                { confirmEraseSelected = true },
+                                style = BtnStyle.Danger,
+                                compact = true,
+                                enabled = state.x135gDaReady && !state.isBusy
+                            )
+                        }
+                    }
+                }
             }
         }
 

@@ -87,6 +87,10 @@ data class EdlUiState(
     val x135gHwCode: Int = 0,
     val x135gPartitions: List<MtkPartition> = emptyList(),
     val x135gSelectedPartition: String = "",
+    // Multi-select checkboxes for the Partitions list (Erase Selected / Backup Selected).
+    // Independent of x135gSelectedPartition, which stays the single "tap a row" target
+    // that Read-to-file / Write-image use (those two need exactly one source/destination).
+    val x135gSelectedPartitions: Set<String> = emptySet(),
     val x135gDaUri: Uri? = null,
     val x135gDaName: String = "DA File (v6 XML): Not Selected",
     // Result of validating the picked DA file (v6-only gate) -- rendered as a dialog.
@@ -2989,6 +2993,80 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(x135gSelectedPartition = name) }
     }
 
+    // ==============================================================================
+    // X135G multi-select (checkboxes) -- Erase Selected / Backup Selected. Mirrors the
+    // same selectedPartKeys pattern the Qualcomm "Read GPT" tab already uses.
+    // ==============================================================================
+
+    fun x135gTogglePartitionSelection(name: String) {
+        _uiState.update { current ->
+            val set = current.x135gSelectedPartitions
+            current.copy(x135gSelectedPartitions = if (name in set) set - name else set + name)
+        }
+    }
+
+    fun x135gSelectAllPartitions(names: List<String>) {
+        _uiState.update { it.copy(x135gSelectedPartitions = names.toSet()) }
+    }
+
+    fun x135gClearPartitionSelection() {
+        _uiState.update { it.copy(x135gSelectedPartitions = emptySet()) }
+    }
+
+    /** Erases every checked partition, one at a time, with the same ERASE-PARTITION ->
+     *  raw-range-erase fallback [x135gErasePartition] uses -- a rejection on one partition
+     *  never aborts the rest of the batch. */
+    fun x135gEraseSelectedPartitions() {
+        val targets = _uiState.value.x135gSelectedPartitions.toList()
+        if (targets.isEmpty()) {
+            appendLog("No X135G partitions selected to erase.")
+            return
+        }
+        runTask("X135G: Erasing ${targets.size} selected partition(s)") {
+            requireOperationAuthorized("erase_partition")
+            val da = x135gEnsureDa()
+            targets.forEachIndexed { idx, name ->
+                val part = x135gPartitionOrThrow(name)
+                appendLog("[${idx + 1}/${targets.size}] Erasing '${part.name}' (${formatBytes(part.sizeBytes)})...")
+                runCatching { da.erasePartition(part.name) }
+                    .onFailure {
+                        appendLog("ERASE-PARTITION rejected (${it.message}) -- retrying with a raw range erase...")
+                        da.eraseFlash(da.storage.partType, part.startByte, part.sizeBytes)
+                    }
+                _uiState.update { it.copy(progress = (idx + 1).toFloat() / targets.size.toFloat()) }
+            }
+            _uiState.update { it.copy(x135gSelectedPartitions = emptySet()) }
+            appendLog("Operation completed successfully.")
+        }
+    }
+
+    /** Backs up every checked partition's first 64 KB to the app cache (same bounded head
+     *  backup [x135gBackupPartitionToCache] does for one partition at a time). */
+    fun x135gBackupSelectedToCache() {
+        val targets = _uiState.value.x135gSelectedPartitions.toList()
+        if (targets.isEmpty()) {
+            appendLog("No X135G partitions selected to back up.")
+            return
+        }
+        runTask("X135G: Backing up ${targets.size} selected partition(s)") {
+            val da = x135gEnsureDa()
+            val modelTag = (mtkLastProps["model"] ?: "mtk").replace(Regex("[^A-Za-z0-9._-]"), "_")
+            var lastPath = ""
+            targets.forEachIndexed { idx, name ->
+                val part = x135gPartitionOrThrow(name)
+                val len = minOf(part.sizeBytes, 64L * 1024)
+                appendLog("[${idx + 1}/${targets.size}] Backing up the first ${formatBytes(len)} of '${part.name}'...")
+                val data = da.readFlash(da.storage.partType, part.startByte, len)
+                val f = File(mtkCacheDir(), "${modelTag}_${part.name}_head_${System.currentTimeMillis()}.bin")
+                f.writeBytes(data)
+                lastPath = f.absolutePath
+                _uiState.update { it.copy(progress = (idx + 1).toFloat() / targets.size.toFloat()) }
+            }
+            appendLog("Backup saved to: ${mtkCacheDir().absolutePath}")
+            _uiState.update { it.copy(x135gEmiSavedPath = lastPath) }
+        }
+    }
+
     fun x135gConnect() {
         runTask("X135G: Connect (MTK BROM/Preloader)") {
             requireOperationAuthorized("boot_firehose_read_gpt")
@@ -3433,7 +3511,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 x135gHwCode = mtkBrom.hwCode,
                 x135gInfoText = info,
                 x135gPartitions = fullParts,
-                x135gSelectedPartition = ""
+                x135gSelectedPartition = "",
+                x135gSelectedPartitions = emptySet()
             )
         }
         appendLog("X135G ready: ${fullParts.size} partitions read. FRP / format / read / write are available now.")
@@ -3927,7 +4006,8 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                 x135gConnected = false,
                 x135gDaReady = false,
                 x135gPartitions = emptyList(),
-                x135gSelectedPartition = ""
+                x135gSelectedPartition = "",
+                x135gSelectedPartitions = emptySet()
             )
         }
         runCatching { mtkTransport.close() }
