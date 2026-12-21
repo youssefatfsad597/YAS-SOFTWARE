@@ -187,10 +187,17 @@ object MtkGptVerify {
         rawBackup: ByteArray,
         backupHeaderOffsetInRaw: Long,
         partitions: List<MtkPartition>,
-        userSize: Long
+        userSize: Long,
+        sectorSize: Long = 512L
     ): List<String> {
         val lines = mutableListOf<String>()
-        val LBA = 512
+        // Was hardcoded to 512 -- wrong for every UFS device (JEDEC floors UFS logical
+        // blocks at 4096B; this device's own GET-HW-INFO must be asked for the real value,
+        // see MtkDaXml.getHwInfo). A wrong LBA here means the primary/backup headers are
+        // parsed at the wrong byte offset -- EFI PART sits a few KB away from where this
+        // code was looking -- which reads as "signature missing" even when the on-flash
+        // GPT is completely healthy.
+        val LBA = sectorSize.toInt()
 
         // --- 1) primary header (independent -- failure here does not block the backup check) ---
         val primary = if (rawPrimary.size < 3 * LBA) {
@@ -255,9 +262,9 @@ object MtkGptVerify {
     }
 
     /** Offset (in bytes) of the backup GPT header: the last LBA of the user area. */
-    fun backupHeaderOffset(userSize: Long): Long = userSize - 512
+    fun backupHeaderOffset(userSize: Long, sectorSize: Long = 512L): Long = userSize - sectorSize
 
     /** Byte offset the backup entry array starts at, relative to the 33-LBA window that
-     *  ends at the backup header (window start = userSize - 33*512). */
-    fun backupWindowStart(userSize: Long): Long = userSize - 33L * 512
+     *  ends at the backup header (window start = userSize - 33*sectorSize). */
+    fun backupWindowStart(userSize: Long, sectorSize: Long = 512L): Long = userSize - 33L * sectorSize
 }

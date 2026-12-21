@@ -731,7 +731,13 @@ class MtkDaXml(
         if (!ok) throw DaXmlException("GET-HW-INFO: END not OK")
         if (getCommandResult() !is CmdStart) throw DaXmlException("GET-HW-INFO: no START")
         val type = field(data, "storage")
-        val block = field(data, "block_size").removePrefix("0x").toLongOrNull(16) ?: 512L
+        // Fallback only applies when the DA's own response omits block_size outright.
+        // JEDEC UFS (JESD220E, Unit Descriptor bLogicalBlockSize) floors the logical block
+        // size at 0x0C -> 2^12 = 4096 bytes; a real UFS device cannot report 512. eMMC has
+        // no such floor and is 512 almost universally. A blanket 512 fallback was therefore
+        // silently wrong for every UFS device whenever this field was absent.
+        val block = field(data, "block_size").removePrefix("0x").toLongOrNull(16)
+            ?: if (type.equals("UFS", true)) 4096L else 512L
         val info = if (type.equals("EMMC", true)) {
             StorageInfo(
                 type = "EMMC",
