@@ -17,8 +17,8 @@ android {
         applicationId = "com.yas.flashedl"
         minSdk = 26
         targetSdk = 34
-        versionCode = 25
-        versionName = "4.9.5-Glass-UI-Redesign"
+        versionCode = 26
+        versionName = "4.9.6-Exact-Glass-Shell"
 
         externalNativeBuild {
             cmake {
