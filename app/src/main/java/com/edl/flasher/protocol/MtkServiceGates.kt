@@ -103,9 +103,16 @@ object MtkBcb {
  * parsed partition list; the verifier re-reads the RAW GPT (primary header + entry array
  * from LBA 0..33 and the backup header + entry array from the last LBAs) and checks:
  *   1) the primary header parses (signature + header CRC32),
- *   2) the backup header parses AND its entry array CRC / count match the primary,
- *   3) every partition extent sits inside the reported user-area size.
- * Zero writes -- everything goes through MtkDaXml.readFlash.
+ *   2) the backup header parses (signature + header CRC32) -- checked INDEPENDENTLY of (1),
+ *      because a dead primary is exactly the case where knowing the backup is alive matters
+ *      most (it is what makes a safe "restore primary from backup" possible instead of having
+ *      to rebuild the table from a scatter file and an assumed sector size),
+ *   3) when both parse, the backup entry array CRC / count must match the primary,
+ *   4) every partition extent sits inside the reported user-area size.
+ * Zero writes -- everything goes through MtkDaXml.readFlash. Never throws: every check
+ * reports its own OK/FAILED line, and the caller decides overall pass/fail by scanning the
+ * returned lines for "FAILED" (this is what lets a primary-GPT failure still show the backup
+ * result instead of aborting before it is read).
  */
 object MtkGptVerify {
 
@@ -127,7 +134,54 @@ object MtkGptVerify {
         return v
     }
 
-    /** The three checks above; returns the log lines. Throws GptException on a hard FAIL. */
+    private data class HeaderInfo(
+        val entryCount: Int,
+        val entrySize: Int,
+        val entriesCrc: Int,
+        val entriesStartLba: Long,
+        val lastUsable: Long
+    )
+
+    /** Parses+validates one GPT header (signature + header CRC32) at [off] inside [raw].
+     *  Returns the parsed fields on success, or null (with the reason appended to [lines])
+     *  on failure -- never throws, so the caller can still run the other, independent check. */
+    private fun parseHeader(raw: ByteArray, off: Int, label: String, lines: MutableList<String>): HeaderInfo? {
+        if (off < 0 || off + 92 > raw.size) {
+            lines.add("GPT check: $label header FAILED -- read window too short for a header at this offset")
+            return null
+        }
+        val sig = String(raw, off, 8, Charsets.US_ASCII)
+        if (sig != "EFI PART") {
+            lines.add("GPT check: $label header FAILED -- signature missing (found \"${sig.take(8)}\")")
+            return null
+        }
+        val hdrSize = u32(raw, off + 12)
+        if (hdrSize < 92 || off + hdrSize > raw.size) {
+            lines.add("GPT check: $label header FAILED -- declared header size 0x${hdrSize.toString(16)} out of range")
+            return null
+        }
+        val storedCrc = u32(raw, off + 16)
+        val tmp = raw.copyOf()
+        for (i in 0 until 4) tmp[off + 16 + i] = 0
+        if (crc32(tmp, off, hdrSize) != storedCrc) {
+            lines.add("GPT check: $label header FAILED -- header CRC mismatch (signature present, header itself is damaged)")
+            return null
+        }
+        val info = HeaderInfo(
+            entryCount = u32(raw, off + 80),
+            entrySize = u32(raw, off + 84),
+            entriesCrc = u32(raw, off + 88),
+            entriesStartLba = u64(raw, off + 72),
+            lastUsable = u64(raw, off + 48)
+        )
+        lines.add("GPT check: $label header OK [entries=${info.entryCount} x ${info.entrySize}B]")
+        return info
+    }
+
+    /** Runs all checks; never throws. Scan the returned lines for "FAILED" to tell whether
+     *  anything is actually wrong -- a FAILED primary with an OK backup means the table is
+     *  recoverable by copying the backup back over the primary location; FAILED on both means
+     *  the table has to be rebuilt from a matching scatter file (and a confirmed sector size). */
     fun verify(
         rawPrimary: ByteArray,
         rawBackup: ByteArray,
@@ -138,57 +192,61 @@ object MtkGptVerify {
         val lines = mutableListOf<String>()
         val LBA = 512
 
-        // --- 1) primary header ---
-        if (rawPrimary.size < 3 * LBA) throw GptException("primary GPT read too short (${rawPrimary.size} B)")
-        val sig = String(rawPrimary, LBA, 8, Charsets.US_ASCII)
-        if (sig != "EFI PART") throw GptException("primary GPT signature missing (found \"${sig.take(8)}\")")
-        val hdrSize = u32(rawPrimary, LBA + 12)
-        val storedHdrCrc = u32(rawPrimary, LBA + 16)
-        val tmp = rawPrimary.copyOf()
-        for (i in 0 until 4) tmp[LBA + 16 + i] = 0
-        val calcHdrCrc = crc32(tmp, LBA, hdrSize)
-        if (calcHdrCrc != storedHdrCrc) throw GptException("primary GPT header CRC mismatch")
-        val entryCount = u32(rawPrimary, LBA + 80)
-        val entrySize = u32(rawPrimary, LBA + 84)
-        val entriesCrc = u32(rawPrimary, LBA + 88)
-        val entriesStartLba = u64(rawPrimary, LBA + 72)
-        val lastUsable = u64(rawPrimary, LBA + 48)
-        lines.add("GPT check: primary header OK [entries=$entryCount x ${entrySize}B]")
-
-        // --- 2) backup header ---
-        if (userSize <= 0) {
-            lines.add("GPT check: backup header SKIPPED (user-area size not reported)")
+        // --- 1) primary header (independent -- failure here does not block the backup check) ---
+        val primary = if (rawPrimary.size < 3 * LBA) {
+            lines.add("GPT check: primary header FAILED -- read too short (${rawPrimary.size} B)")
+            null
         } else {
-            val bhOff = backupHeaderOffsetInRaw.toInt()
-            if (bhOff < 0 || bhOff + 92 > rawBackup.size) throw GptException("backup header outside the read window")
-            val bSig = String(rawBackup, bhOff, 8, Charsets.US_ASCII)
-            if (bSig != "EFI PART") throw GptException("backup GPT signature missing")
-            val bHdrSize = u32(rawBackup, bhOff + 12)
-            val bStoredCrc = u32(rawBackup, bhOff + 16)
-            val bTmp = rawBackup.copyOf()
-            for (i in 0 until 4) bTmp[bhOff + 16 + i] = 0
-            if (crc32(bTmp, bhOff, bHdrSize) != bStoredCrc) throw GptException("backup GPT header CRC mismatch")
-            val bEntriesStartLba = u64(rawBackup, bhOff + 72)
-            val bEntryCount = u32(rawBackup, bhOff + 80)
-            val bEntriesCrc = u32(rawBackup, bhOff + 88)
-            val eOff = (bEntriesStartLba * LBA - backupHeaderOffsetInRaw).toInt()
-            val eLen = bEntryCount * entrySize
-            if (eOff < 0 || eOff + eLen > rawBackup.size) throw GptException("backup entry array outside the read window")
-            if (bEntryCount != entryCount) throw GptException("backup entry count $bEntryCount != primary $entryCount")
-            val bCalc = crc32(rawBackup, eOff, eLen)
-            if (bCalc != bEntriesCrc || bCalc != entriesCrc) throw GptException("backup entry-array CRC does not match the primary")
-            lines.add("GPT check: backup header matches primary [OK]")
+            parseHeader(rawPrimary, LBA, "primary", lines)
         }
 
-        // --- 3) extents ---
-        if (userSize > 0) {
-            val limit = if (lastUsable in 1 until Long.MAX_VALUE / LBA) (lastUsable + 1) * LBA else userSize
+        // --- 2) backup header (independent -- always attempted, even if primary failed) ---
+        val backup = if (userSize <= 0) {
+            lines.add("GPT check: backup header SKIPPED (user-area size not reported)")
+            null
+        } else {
+            parseHeader(rawBackup, backupHeaderOffsetInRaw.toInt(), "backup", lines)
+        }
+
+        // --- 3) cross-check entry arrays, only when both headers parsed ---
+        if (primary != null && backup != null) {
+            val eOff = (backup.entriesStartLba * LBA - backupHeaderOffsetInRaw).toInt()
+            val eLen = backup.entryCount * backup.entrySize
+            if (backup.entryCount != primary.entryCount) {
+                lines.add("GPT check: backup entry count ${backup.entryCount} != primary ${primary.entryCount} [FAILED]")
+            } else if (eOff < 0 || eOff + eLen > rawBackup.size) {
+                lines.add("GPT check: backup entry array outside the read window [FAILED]")
+            } else {
+                val bCalc = crc32(rawBackup, eOff, eLen)
+                if (bCalc != backup.entriesCrc || bCalc != primary.entriesCrc) {
+                    lines.add("GPT check: backup entry-array CRC does not match the primary [FAILED]")
+                } else {
+                    lines.add("GPT check: backup header and entries match the primary [OK]")
+                }
+            }
+        } else if (primary == null && backup != null) {
+            lines.add(
+                "GPT check: primary is dead but the BACKUP is intact [OK] -- recoverable: restore " +
+                    "the primary by copying the backup header+entries back to LBA 1 (recompute the " +
+                    "primary-specific fields: this/alternate LBA swapped, entries at LBA 2)."
+            )
+        } else if (primary == null && backup == null) {
+            lines.add(
+                "GPT check: BOTH primary and backup are gone [FAILED] -- the table can only be rebuilt " +
+                    "from a matching scatter file; confirm the real UFS logical sector size first."
+            )
+        }
+
+        // --- 4) extents (uses whichever header parsed; prefers the primary) ---
+        val usable = primary ?: backup
+        if (userSize > 0 && usable != null) {
+            val limit = if (usable.lastUsable in 1 until Long.MAX_VALUE / LBA) (usable.lastUsable + 1) * LBA else userSize
             val bad = partitions.filter { it.startByte < 0 || it.endByte > minOf(limit, userSize) }
             if (bad.isEmpty()) {
                 lines.add("GPT check: all ${partitions.size} extents inside the user area [OK]")
             } else {
-                throw GptException(
-                    "extents outside the user area: " +
+                lines.add(
+                    "GPT check: extents outside the user area [FAILED] -- " +
                         bad.take(5).joinToString { "${it.name} (0x${java.lang.Long.toHexString(it.startByte)}+${it.sizeBytes})" }
                 )
             }
