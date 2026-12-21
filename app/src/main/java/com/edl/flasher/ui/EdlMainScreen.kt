@@ -767,6 +767,7 @@ fun EdlMainScreen(
     onX135gPickDa: () -> Unit,
     onX135gPickAuth: () -> Unit,
     onX135gPickPreloader: () -> Unit,
+    onX135gPickScatter: () -> Unit,
     onX135gToggleSlaBypass: (Boolean) -> Unit,
     onX135gSelectPartition: (String) -> Unit,
     onX135gReadPartition: (String) -> Unit,
@@ -938,6 +939,7 @@ fun EdlMainScreen(
                 onPickDa = onX135gPickDa,
                 onPickAuth = onX135gPickAuth,
                 onPickPreloader = onX135gPickPreloader,
+                onPickScatter = onX135gPickScatter,
                 onToggleSlaBypass = onX135gToggleSlaBypass,
                 onSelectPartition = onX135gSelectPartition,
                 onReadPartition = onX135gReadPartition,
@@ -2037,6 +2039,7 @@ private fun X135GTab(
     onPickDa: () -> Unit,
     onPickAuth: () -> Unit,
     onPickPreloader: () -> Unit,
+    onPickScatter: () -> Unit,
     onToggleSlaBypass: (Boolean) -> Unit,
     onSelectPartition: (String) -> Unit,
     onReadPartition: (String) -> Unit,
@@ -2311,6 +2314,30 @@ private fun X135GTab(
                         enabled = selected.isNotBlank() && state.x135gDaReady && !state.isBusy
                     )
                 }
+            }
+        }
+
+        YASCard(
+            title = "GPT Recovery (manual)",
+            subtitle = "Gate 2 \u00B7 load an Android_scatter file for THIS exact model to cross-check or, later, rebuild a dead partition table"
+        ) {
+            YText(
+                "Read-only input: loading a scatter file writes nothing by itself. Use it only " +
+                    "after a Connect shows \"GPT check\" lines reporting the primary and/or backup " +
+                    "table as FAILED.",
+                size = 10.sp,
+                color = Yas.Muted
+            )
+            YASButton(
+                text = state.x135gScatterName,
+                onClick = onPickScatter,
+                modifier = Modifier.fillMaxWidth(),
+                style = BtnStyle.Ghost,
+                compact = true,
+                enabled = !state.isBusy
+            )
+            if (state.x135gScatterInfoText.isNotBlank()) {
+                YText(state.x135gScatterInfoText, size = 11.sp, mono = true, color = Yas.TextSoft)
             }
         }
 

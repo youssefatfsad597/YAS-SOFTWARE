@@ -99,6 +99,14 @@ data class EdlUiState(
     val x135gPreloaderUri: Uri? = null,
     val x135gPreloaderName: String = "Preloader File (optional): Not Selected",
     val x135gSlaBypass: Boolean = false,
+    // Manual GPT-recovery input (Gate 2): an Android_scatter.txt for the SAME model, used
+    // only to cross-check / later reconstruct the partition layout when the device's own
+    // primary+backup GPT are both gone. Read-only input -- loading it writes nothing by
+    // itself. x135gScatterInfoText carries the parse summary + the device cross-check.
+    val x135gScatterUri: Uri? = null,
+    val x135gScatterName: String = "Scatter File (manual GPT recovery, optional): Not Selected",
+    val x135gScatterInfoText: String = "",
+    val x135gScatterPartitions: List<MtkPartition> = emptyList(),
     // Gate 0 -- "Use EMI preloader from device": connection mode ("device" | "file"), the
     // BROM-fallback dialog, and the device preloader cached by "Save EMI preloader".
     val x135gEmiMode: String = "device",
@@ -2882,6 +2890,89 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         appendLog("X135G preloader file set: $name (it boots before the DA on the next Connect)")
     }
 
+    /** Manual GPT-recovery input (Gate 2): loads an MTK Android_scatter file and reports
+     *  what it contains, plus -- when a live DA session already exists -- a cross-check
+     *  against the connected device's actual reported user-area size. Read-only: this
+     *  never writes anything by itself, it only stocks x135gScatterPartitions for a later,
+     *  explicit recovery step. */
+    fun setX135gScatterUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val name = runCatching { queryDisplayName(uri) }.getOrNull() ?: uri.lastPathSegment ?: "scatter file"
+            val text = try {
+                openInputStreamOrThrow(uri).use { it.readBytes() }.toString(Charsets.UTF_8)
+            } catch (e: Exception) {
+                appendLog("X135G scatter file could not be read: ${e.message}")
+                return@launch
+            }
+            val parsed = try {
+                MtkScatterFile.parse(text)
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        x135gScatterUri = null,
+                        x135gScatterName = "Scatter File (manual GPT recovery, optional): Not Selected",
+                        x135gScatterInfoText = "",
+                        x135gScatterPartitions = emptyList()
+                    )
+                }
+                appendLog("X135G scatter file rejected: $name -- ${e.message}")
+                return@launch
+            }
+
+            // Pick the section that matches the live session's storage type when one
+            // exists; otherwise pick whichever section is non-empty (both parsed if the
+            // file covers both -- most MTK scatter files do).
+            val liveType = mtkDa?.storage?.type
+            val useUfs = when {
+                liveType != null -> liveType.equals("UFS", ignoreCase = true)
+                parsed.ufs.isNotEmpty() -> true
+                else -> false
+            }
+            val chosen = if (useUfs) parsed.ufs else parsed.emmc
+            val chosenLabel = if (useUfs) "UFS" else "EMMC"
+            val scatterParts = chosen.map { MtkPartition(it.name, it.startByte, it.sizeBytes) }
+            val span = parsed.impliedSpan(chosen)
+
+            val info = buildString {
+                append("Scatter: $name")
+                if (parsed.platform.isNotBlank()) append("  [${parsed.platform}]")
+                append("\nParsed: ${parsed.emmc.size} EMMC partitions, ${parsed.ufs.size} UFS partitions.")
+                append("\nUsing the $chosenLabel section (${chosen.size} partitions) -- implied user-area span: ${formatBytes(span)}.")
+                val liveUser = mtkDa?.storage?.userSize ?: 0L
+                if (liveUser > 0) {
+                    val deltaPct = if (liveUser > 0) kotlin.math.abs(span - liveUser) * 100.0 / liveUser else 100.0
+                    if (deltaPct < 1.0) {
+                        append("\nMatches the connected device's reported user area (${formatBytes(liveUser)}) -- this scatter is almost certainly for THIS exact unit.")
+                    } else {
+                        append(
+                            "\nDOES NOT match the connected device's reported user area (${formatBytes(liveUser)}, " +
+                                "%.1f%% off) -- do not use this file for recovery unless you are sure it is the right model.".format(deltaPct)
+                        )
+                    }
+                } else {
+                    append("\nNo live device session yet to cross-check against -- connect first, then reload this file to confirm it matches.")
+                }
+                val pgpt = chosen.firstOrNull { it.name.equals("pgpt", ignoreCase = true) }
+                if (pgpt != null) {
+                    append(
+                        "\npgpt (the GPT region itself): offset 0x${java.lang.Long.toHexString(pgpt.startByte)}, " +
+                            "size ${formatBytes(pgpt.sizeBytes)}."
+                    )
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    x135gScatterUri = uri,
+                    x135gScatterName = "Scatter File: $name",
+                    x135gScatterInfoText = info,
+                    x135gScatterPartitions = scatterParts
+                )
+            }
+            appendLog("X135G scatter file loaded: $name (${parsed.totalCount} partitions total, using $chosenLabel section)")
+            info.lineSequence().forEach { appendLog(it) }
+        }
+    }
+
     /** SLA BYPASS toggle (kept for the existing UI button -- the connect flow itself is
      *  now fully automatic in BOTH switch states: BROM runs the key database first and
      *  the DA upload retries on 0x1D0D; preloader mode skips the proactive challenge and
@@ -3281,8 +3372,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
         appendLog("Partition table : OK [${parts.size}]")
         // Gate 2 -- read-only GPT sanity checks + the partition-presence report the
         // service gates rely on. Zero writes.
+        // verifyGate2 / MtkGptVerify.verify never throw for a bad GPT -- every check reports
+        // its own OK/FAILED line below. This catch is only for a real transport failure while
+        // reading the raw primary/backup windows (readFlash IOException), not for GPT content.
         runCatching { verifyGate2(da, parts) }
-            .onFailure { appendLog("GPT verification : FAILED -- ${it.message}") }
+            .onFailure { appendLog("GPT verification : could not read the raw GPT windows -- ${it.message}") }
 
         // Read-only device-info pass (same order the reference tools show):
         // 1) SLA PROP straight from the agent -- DISABLED means no SLA gate is active.
