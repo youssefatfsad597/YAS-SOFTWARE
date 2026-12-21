@@ -259,6 +259,11 @@ class MainActivity : ComponentActivity() {
                         pendingX135gRaw = name
                         x135gRawImagePicker.launch(arrayOf("*/*"))
                     },
+                    onX135gTogglePartitionSelection = viewModel::x135gTogglePartitionSelection,
+                    onX135gSelectAllPartitions = viewModel::x135gSelectAllPartitions,
+                    onX135gClearPartitionSelection = viewModel::x135gClearPartitionSelection,
+                    onX135gEraseSelectedPartitions = viewModel::x135gEraseSelectedPartitions,
+                    onX135gBackupSelectedPartitions = viewModel::x135gBackupSelectedToCache,
                     onToggleEmbeddedFirmware = viewModel::setUseEmbeddedFirmware,
                     onForceBrom = viewModel::t509ForceBrom,
                     onFixHandshake = viewModel::t509FixHandshake,
