@@ -88,9 +88,23 @@ object MtkScatterFile {
     @Throws(ScatterException::class)
     private fun parseXml(text: String): ParseResult {
         val doc = try {
-            val factory = DocumentBuilderFactory.newInstance().apply {
-                isNamespaceAware = false
-                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+            val factory = DocumentBuilderFactory.newInstance()
+            factory.isNamespaceAware = false
+            // Best-effort XXE hardening: Android's bundled DocumentBuilderFactory (unlike
+            // desktop Xerces) does not recognise every Apache feature name and throws
+            // ParserConfigurationException on an unsupported one -- which must NOT abort
+            // parsing a perfectly valid local MTK scatter file. Each feature is therefore
+            // set independently and silently skipped if this platform rejects it.
+            listOf(
+                "http://apache.org/xml/features/nonvalidating/load-external-dtd" to false,
+                "http://xml.org/sax/features/external-general-entities" to false,
+                "http://xml.org/sax/features/external-parameter-entities" to false
+            ).forEach { (feature, value) ->
+                try {
+                    factory.setFeature(feature, value)
+                } catch (_: Exception) {
+                    // Unsupported on this platform -- ignore and keep going.
+                }
             }
             factory.newDocumentBuilder().parse(InputSource(StringReader(text)))
         } catch (e: Exception) {
