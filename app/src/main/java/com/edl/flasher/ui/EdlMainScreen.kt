@@ -1307,7 +1307,11 @@ private fun TopBar(
             Image(
                 painter = painterResource(id = R.drawable.yas_logo),
                 contentDescription = "YAS SOFTWARE logo",
-                modifier = Modifier.size(38.dp)
+                // v4.9.5: yas_logo.png is now the full opaque badge artwork (own rounded
+                // card + border + baked-in wordmark, no transparency) rather than a bare
+                // glyph -- clipped + bumped up slightly so it reads as a clean small icon
+                // next to the "YAS SOFTWARE" text instead of a busy miniature poster.
+                modifier = Modifier.size(42.dp).clip(RoundedCornerShape(10.dp))
             )
             Column {
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
