@@ -24,19 +24,19 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * v5.0 "exact glass" shell -- reproduces the Home / Devices / Tools / Console navigation from
- * the approved redesign preview (bottom nav, per-model drill-in page, per-tool action rows,
- * bilingual AR/EN toggle) on top of the existing [EdlMainScreen] tabs. No USB/protocol logic
- * lives here: every action below calls straight into the same callbacks EdlMainScreen already
- * wires to the ViewModel, or opens the matching real tab (tabContent) for anything that needs
- * file pickers, confirm dialogs or live progress.
+ * v5.0 "exact glass" shell -- the Home / Devices / Tools / Console navigation (bottom nav,
+ * bilingual AR/EN toggle) on top of the real [EdlMainScreen] tabs. No USB/protocol logic
+ * lives here and there are NO redirect-only model stubs: tapping a device or a tool opens
+ * the matching real tab (tabContent) directly -- the same page that owns the file pickers,
+ * confirm dialogs and live progress for that model.
  *
- * Technical content (tabContent / inspector / console: hex, tables, logs) is always force-LTR,
+ * Technical content (tabContent / console: hex, tables, logs) is always force-LTR,
  * independent of the AR/EN toggle below -- same rule EdlMainScreen already applies globally.
  */
 
@@ -51,9 +51,12 @@ internal fun YasShell(
     onConnectUsb: () -> Unit,
     onReadAdbInfo: () -> Unit,
     onAdbReboot: (String, String) -> Unit,
+    // Real 9008 Firehose factory reset -- the Home "Tools" quick action used to be a bare
+    // redirect into the bottom-nav Tools page; it now executes the actual operation.
+    onFactoryReset: () -> Unit,
     onClearLogs: () -> Unit,
     onStopTask: () -> Unit,
-    // v4.9.5: lets a caller (e.g. the post-connect overlay) jump the shell straight to a
+    // Lets a caller (e.g. the post-connect overlay) jump the shell straight to a
     // bottom-nav section -- 0 Home, 1 Devices, 2 Tools, 3 Console -- from outside, since
     // `nav` below is otherwise private rememberSaveable state. Consumed once via
     // onNavRequestHandled so it doesn't re-fire on recomposition/rotation.
@@ -65,18 +68,16 @@ internal fun YasShell(
     page: @Composable () -> Unit
 ) {
     var nav by rememberSaveable { mutableIntStateOf(0) }       // 0 Home, 1 Devices, 2 Tools, 3 Console
-    var detail by rememberSaveable { mutableIntStateOf(-1) }   // device detail page (index into `devices`)
     var opened by rememberSaveable { mutableStateOf(false) }   // a real tab (tabContent) is on screen
     LaunchedEffect(navRequest) {
         val target = navRequest ?: return@LaunchedEffect
         nav = target
         opened = false
-        detail = -1
         onNavRequestHandled()
     }
     var homeTools by rememberSaveable { mutableStateOf(false) }
     var chip by rememberSaveable { mutableIntStateOf(0) }
-    var expandedTool by rememberSaveable { mutableIntStateOf(-1) }
+    var confirmFactoryReset by rememberSaveable { mutableStateOf(false) }
     var arabic by rememberSaveable { mutableStateOf(false) }
     fun t(en: String, ar: String) = if (arabic) ar else en
 
@@ -91,19 +92,27 @@ internal fun YasShell(
     val anyConnected = devices.any { it.connected } || state.adbConnected
 
     fun open(tabIndex: Int) { onSelectTab(tabIndex); opened = true }
-    fun goHome() { nav = 0; opened = false; detail = -1 }
     fun back() = when {
         opened -> opened = false
-        detail >= 0 -> detail = -1
         nav != 0 -> nav = 0
         else -> Unit
     }
-    BackHandler(enabled = opened || detail >= 0 || nav != 0) { back() }
+    BackHandler(enabled = opened || nav != 0) { back() }
 
     fun infoField(key: String): String =
         state.x135gInfoText.lineSequence()
             .firstOrNull { ':' in it && it.substringBefore(':').contains(key, ignoreCase = true) }
             ?.substringAfter(':')?.trim()?.takeIf { it.isNotBlank() } ?: "--"
+
+    // Live detected-device label for the header indicator: the active protocol/mode for a
+    // real session, the USB kind for a detected-but-not-opened device, or empty when the
+    // bus is empty. Replaces the old hardcoded "MT6789" placeholder.
+    val detectedDevice: String = when {
+        anyConnected -> connModeLabel(state).ifBlank { "USB" }
+        state.usbAny -> state.usbKind.ifBlank { "USB" }
+        else -> ""
+    }
+    val idleDeviceLabel = t("No device", "لا يوجد جهاز")
 
     val direction = if (arabic) LayoutDirection.Rtl else LayoutDirection.Ltr
     CompositionLocalProvider(LocalLayoutDirection provides direction) {
@@ -115,12 +124,11 @@ internal fun YasShell(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 when {
-                    opened || detail >= 0 -> {
+                    opened -> {
                         IconChip(if (arabic) "\u203A" else "\u2039", onClick = ::back)
                         Spacer(Modifier.width(10.dp))
                         YText(
-                            if (detail >= 0) devices[detail].name
-                            else EXACT_TAB_TITLES.getOrElse(selectedTab) { "" },
+                            EXACT_TAB_TITLES.getOrElse(selectedTab) { "" },
                             size = 17.sp, weight = FontWeight.ExtraBold, color = Yas.Text
                         )
                     }
@@ -129,8 +137,10 @@ internal fun YasShell(
                             "YAS", size = 30.sp, weight = FontWeight.ExtraBold,
                             brush = Brush.linearGradient(listOf(Yas.Text, Color(0xFF9FD9EE)))
                         )
+                        // Version comes from YasVersion (BuildConfig) -- never a stale
+                        // hardcoded number; the connection mode lives in the device pill.
                         YText(
-                            "SOFTWARE \u00b7 ${connModeLabel(state)} \u00b7 v4.9.5",
+                            "SOFTWARE \u00b7 v${YasVersion.short}",
                             size = 11.sp, color = Yas.Muted, mono = true
                         )
                     }
@@ -142,9 +152,11 @@ internal fun YasShell(
                 Spacer(Modifier.weight(1f))
                 IconChip(if (arabic) "EN" else "AR") { arabic = !arabic }
                 Spacer(Modifier.width(8.dp))
-                ConnectionPill(
-                    connected = anyConnected,
-                    label = if (anyConnected) t("Connected", "\u0645\u062a\u0635\u0644") else t("Connect", "\u062a\u0648\u0635\u064a\u0644"),
+                // Live USB / connected device indicator (upper-right header region): shows
+                // the currently detected device, pulsing green while a session is open.
+                DevicePill(
+                    connected = detectedDevice.isNotEmpty(),
+                    label = detectedDevice.ifEmpty { idleDeviceLabel },
                     onClick = onConnectUsb
                 )
             }
@@ -152,35 +164,13 @@ internal fun YasShell(
             // ---------------- body ----------------
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 AnimatedContent(
-                    targetState = Triple(opened, detail, nav),
+                    targetState = Pair(opened, nav),
                     transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
                     label = "yas-shell-body"
-                ) { (isOpened, detailIdx, navIdx) ->
+                ) { (isOpened, navIdx) ->
                     when {
                         isOpened -> CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                             Box(Modifier.padding(horizontal = 10.dp)) { page() }
-                        }
-
-                        detailIdx >= 0 -> {
-                            val d = devices[detailIdx]
-                            Column(Modifier.fillMaxSize().padding(horizontal = 18.dp).verticalScroll(rememberScrollState())) {
-                                DeviceInfoCard(d.connected, ::t, ::infoField)
-                                Spacer(Modifier.height(14.dp))
-                                YText(
-                                    if (d.family == Family.MTK) t("X135G's own buttons", "\u0623\u0632\u0631\u0627\u0631 X135G")
-                                    else t("${d.name}'s own buttons", "\u0623\u0632\u0631\u0627\u0631 ${d.name}"),
-                                    size = 11.sp, color = Yas.Muted
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                deviceActionGrid(d.family, ::t).chunked(2).forEach { row ->
-                                    Row(Modifier.padding(bottom = 7.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                        row.forEach { (label, danger) ->
-                                            GridButton(label, danger, Modifier.weight(1f)) { open(d.tab) }
-                                        }
-                                        if (row.size == 1) Spacer(Modifier.weight(1f))
-                                    }
-                                }
-                            }
                         }
 
                         navIdx == 0 -> Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
@@ -197,58 +187,53 @@ internal fun YasShell(
                                 ActionRow(t("Reboot to Download Mode", "\u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644 \u0644\u0648\u0636\u0639 Download"), enabled = idle) { onAdbReboot("download", "Download Mode") }
                                 ActionRow(t("Reboot to Recovery", "\u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644 \u0644\u0648\u0636\u0639 Recovery"), enabled = idle) { onAdbReboot("recovery", "Recovery") }
                                 ActionRow(t("Reboot to EDL", "\u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644 \u0644\u0648\u0636\u0639 EDL"), enabled = idle) { onAdbReboot("edl", "EDL") }
-                                ActionRow(t("Factory Reset", "\u0636\u0628\u0637 \u0627\u0644\u0645\u0635\u0646\u0639"), danger = true) { nav = 2 }
+                                ActionRow(t("Factory Reset (9008)", "\u0636\u0628\u0637 \u0627\u0644\u0645\u0635\u0646\u0639 (9008)"), danger = true, enabled = idle) { confirmFactoryReset = true }
                             } else Column(Modifier.verticalScroll(rememberScrollState())) {
                                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     devices.forEachIndexed { i, dv -> SelectChip(dv.name, i == chip, dv.connected) { chip = i } }
                                 }
                                 Spacer(Modifier.height(16.dp))
-                                DeviceInfoCard(devices[chip].connected, ::t, ::infoField)
+                                DeviceInfoCard(
+                                    connected = devices[chip].connected,
+                                    modeText = connModeLabel(state).ifBlank { "USB" },
+                                    t = ::t, info = ::infoField
+                                )
                                 Spacer(Modifier.height(14.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    GridButton(t("Format", "\u0641\u0648\u0631\u0645\u0627\u062a"), danger = false, Modifier.weight(1f), primary = true) { detail = chip }
-                                    GridButton(t("Backup", "\u0646\u0633\u062e \u0627\u062d\u062a\u064a\u0627\u0637\u064a"), danger = false, Modifier.weight(1f)) { detail = chip }
-                                    GridButton(t("Erase", "\u0645\u0633\u062d"), danger = true, Modifier.weight(1f)) { detail = chip }
-                                }
+                                // Direct, real access: opens the model's own tab with its
+                                // genuine actions -- no intermediate button-shell page.
+                                GridButton(
+                                    t("Open ${devices[chip].name} tools", "\u0627\u0641\u062a\u062d \u0623\u062f\u0648\u0627\u062a ${devices[chip].name}"),
+                                    danger = false, Modifier.fillMaxWidth(), primary = true
+                                ) { open(devices[chip].tab) }
                             }
                         }
 
                         navIdx == 1 -> Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
-                            YText(
-                                t("4 supported families \u00b7 tap a device to open it", "\u0664 \u0623\u062c\u0647\u0632\u0629 \u0645\u062f\u0639\u0648\u0645\u0629 \u00b7 \u062f\u0648\u0633 \u0639\u0644\u0649 \u0627\u0644\u062c\u0647\u0627\u0632 \u0644\u0641\u062a\u062d\u0647"),
-                                size = 12.sp, color = Yas.Muted
-                            )
-                            Spacer(Modifier.height(12.dp))
                             Column(Modifier.verticalScroll(rememberScrollState())) {
                                 devices.forEachIndexed { i, d ->
                                     DeviceListRow(
                                         name = d.name,
                                         connected = d.connected,
                                         detailText = if (d.connected)
-                                            t("${connModeLabel(state)} \u00b7 tap to open", "${connModeLabel(state)} \u00b7 دوس للفتح")
+                                            t("${connModeLabel(state).ifBlank { "USB" }} \u00b7 tap to open", "${connModeLabel(state).ifBlank { "USB" }} \u00b7 \u062f\u0648\u0633 \u0644\u0644\u0641\u062a\u062d")
                                         else t("Waiting for device\u2026", "\u0641\u064a \u0627\u0646\u062a\u0638\u0627\u0631 \u0627\u0644\u062c\u0647\u0627\u0632\u2026")
-                                    ) { detail = i }
+                                    ) { open(d.tab) }
                                 }
+                                Spacer(Modifier.height(10.dp))
+                                // Device identity panel (IMEI / serial / model with COPY
+                                // badges) -- was wired into the shell but never rendered.
+                                inspector(Modifier.fillMaxWidth())
                             }
                         }
 
                         navIdx == 2 -> Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
                             Column(Modifier.verticalScroll(rememberScrollState())) {
-                                YText(t("Each tool has its own buttons \u2014 tap to open", "\u0644\u0643\u0644 \u0623\u062f\u0627\u0629 \u0623\u0632\u0631\u0627\u0631\u0647\u0627 \u0627\u0644\u062e\u0627\u0635\u0629 \u2014 \u062f\u0648\u0633 \u0644\u0644\u0641\u062a\u062d"), size = 12.sp, color = Yas.Muted)
-                                Spacer(Modifier.height(10.dp))
-                                EXACT_TOOLS.forEachIndexed { i, tool ->
-                                    ToolRow(t(tool.titleEn, tool.titleAr), t(tool.subEn, tool.subAr), expandedTool == i) {
-                                        expandedTool = if (expandedTool == i) -1 else i
-                                    }
-                                    if (expandedTool == i) Row(
-                                        Modifier.padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)
-                                    ) {
-                                        tool.buttons(::t).forEach { (label, danger) ->
-                                            GridButton(label, danger, Modifier.weight(1f)) { open(tool.tab) }
-                                        }
+                                EXACT_TOOLS.forEach { tool ->
+                                    ToolRow(t(tool.titleEn, tool.titleAr), t(tool.subEn, tool.subAr)) {
+                                        open(tool.tab)
                                     }
                                 }
-                                Spacer(Modifier.height(4.dp))
+                                Spacer(Modifier.height(8.dp))
                                 topBar()
                             }
                         }
@@ -259,7 +244,7 @@ internal fun YasShell(
             }
 
             // Live task banner: reachable from every page, never hidden behind a tab switch.
-            if (state.isBusy && !(nav == 3 && !opened && detail < 0)) {
+            if (state.isBusy && !(nav == 3 && !opened)) {
                 Row(
                     Modifier.fillMaxWidth().padding(14.dp, 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -268,7 +253,7 @@ internal fun YasShell(
                     Row(
                         Modifier.weight(1f).clip(Pill).background(Color(0x1A22D3EE))
                             .border(1.dp, Color(0x5922D3EE), Pill)
-                            .clickable { opened = false; detail = -1; nav = 3 }
+                            .clickable { opened = false; nav = 3 }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -293,12 +278,12 @@ internal fun YasShell(
                     Triple(t("Tools", "\u0627\u0644\u0623\u062f\u0648\u0627\u062a"), 2, NavGlyph.TOOLS),
                     Triple(t("Console", "\u0627\u0644\u0633\u062c\u0644"), 3, NavGlyph.CONSOLE)
                 ).forEach { (label, idx, glyph) ->
-                    val on = idx == nav && !opened && detail < 0
+                    val on = idx == nav && !opened
                     val tint = if (on) Yas.SkyText else Yas.Muted
                     Column(
                         Modifier.clip(RoundedCornerShape(14.dp))
                             .background(if (on) Yas.GlassFillStrong else Color.Transparent)
-                            .clickable { nav = idx; opened = false; detail = -1 }
+                            .clickable { nav = idx; opened = false }
                             .padding(horizontal = 14.dp, vertical = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
@@ -310,47 +295,50 @@ internal fun YasShell(
             }
         }
     }
+
+    if (confirmFactoryReset) {
+        YASConfirmDialog(
+            title = t("Factory reset?", "\u0636\u0628\u0637 \u0627\u0644\u0645\u0635\u0646\u0639\u061f"),
+            message = t(
+                "9008 Firehose factory reset. Requires the device in EDL with Firehose ready and the GPT read first (GPT Partitions tool). User data will be lost.",
+                "\u0636\u0628\u0637 \u0645\u0635\u0646\u0639 \u0639\u0628\u0631 9008 Firehose. \u064a\u0644\u0632\u0645 \u0623\u0646 \u064a\u0643\u0648\u0646 \u0627\u0644\u062c\u0647\u0627\u0632 \u0641\u064a EDL \u0648\u0627\u0644\u0640 Firehose \u062c\u0627\u0647\u0632\u064b\u0627 \u0648\u0642\u0631\u0627\u0621\u0629 GPT \u0623\u0648\u0644\u064b\u0627 (\u0623\u062f\u0627\u0629 \u0623\u0642\u0633\u0627\u0645 GPT). \u062c\u0645\u064a\u0639 \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0633\u064a\u062a\u0645 \u0645\u0633\u062d\u0647\u0627."
+            ),
+            confirmText = t("Factory Reset", "\u0636\u0628\u0637 \u0627\u0644\u0645\u0635\u0646\u0639"),
+            danger = true,
+            risk = t(
+                "The device goes back to factory state -- all data and apps are erased permanently.",
+                "\u0627\u0644\u062c\u0647\u0627\u0632 \u064a\u0639\u0648\u062f \u0644\u062d\u0627\u0644\u0629 \u0627\u0644\u0645\u0635\u0646\u0639 -- \u0643\u0644 \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0648\u0627\u0644\u062a\u0637\u0628\u064a\u0642\u0627\u062a \u062a\u062a\u0645\u0633\u062d \u0628\u0634\u0643\u0644 \u062f\u0627\u0626\u0645."
+            ),
+            onConfirm = {
+                confirmFactoryReset = false
+                onFactoryReset()
+            },
+            onDismiss = { confirmFactoryReset = false }
+        )
+    }
 }
 
 // =====================================================================================
-//  static data -- mirrors the approved preview 1:1 (deviceButtonSet / toolsData)
+//  static data -- mirrors the approved preview 1:1
 // =====================================================================================
 
 private val EXACT_TAB_TITLES = listOf("X216B", "X135G", "T505N", "T509", "Read GPT", "XML Flasher", "Samsung Odin", "MTP / ADB", "\u0627\u0644\u0634\u0631\u062d")
 
-private fun deviceActionGrid(family: Family, t: (String, String) -> String): List<Pair<String, Boolean>> = buildList {
-    if (family == Family.MTK) add(t("Read GPT", "\u0642\u0631\u0627\u0621\u0629 GPT") to false)
-    else add(t("Read Partitions", "\u0642\u0631\u0627\u0621\u0629 \u0627\u0644\u0623\u0642\u0633\u0627\u0645") to false)
-    if (family == Family.UNISOC) add(t("Flash", "\u0641\u0644\u0627\u0634") to false)
-    add(t("Erase FRP", "\u0645\u0633\u062d FRP") to true)
-    add(t("Format", "\u0641\u0648\u0631\u0645\u0627\u062a") to false)
-    add(t("Backup", "\u0646\u0633\u062e \u0627\u062d\u062a\u064a\u0627\u0637\u064a") to false)
-    add(t("Erase", "\u0645\u0633\u062d") to true)
-}
-
+/** Tools page: every entry opens its REAL tab directly (the tab owns the actual controls,
+ *  file pickers and confirm dialogs). The old per-tool dummy button rows and the
+ *  redirect-only "Erase FRP (9008)" entry are gone -- FRP/factory/power live in the
+ *  "Device Power & Service" card inside the GPT Partitions tool itself. */
 private class ShellTool(
     val titleEn: String, val titleAr: String,
     val subEn: String, val subAr: String,
-    val tab: Int,
-    val buttons: (t: (String, String) -> String) -> List<Pair<String, Boolean>>
+    val tab: Int
 )
 
 private val EXACT_TOOLS = listOf(
-    ShellTool("Read GPT / Partitions", "\u0642\u0631\u0627\u0621\u0629 GPT / \u0627\u0644\u0623\u0642\u0633\u0627\u0645", "Raw program / patch XML \u2022 X135G, X216B, T505N, T509", "\u0628\u0631\u0645\u062c\u0629 \u062e\u0627\u0645 / \u062a\u0639\u062f\u064a\u0644 XML", 4) { t ->
-        listOf(t("Read Table", "\u0642\u0631\u0627\u0621\u0629 \u0627\u0644\u062c\u062f\u0648\u0644") to false, t("Export GPT", "\u062a\u0635\u062f\u064a\u0631 GPT") to false)
-    },
-    ShellTool("XML Flasher", "\u0641\u0644\u0627\u0634\u0631 XML", "Raw program / patch XML", "\u0628\u0631\u0645\u062c\u0629 \u062e\u0627\u0645 / \u062a\u0639\u062f\u064a\u0644 XML", 5) { t ->
-        listOf(t("Select XML", "\u0627\u062e\u062a\u064a\u0627\u0631 XML") to false, t("Start Flash", "\u0628\u062f\u0621 \u0627\u0644\u0641\u0644\u0627\u0634") to false)
-    },
-    ShellTool("Samsung Odin", "\u0633\u0627\u0645\u0633\u0648\u0646\u062c Odin", "Download Mode", "\u0648\u0636\u0639 Download", 6) { t ->
-        listOf(t("Select Files", "\u0627\u062e\u062a\u064a\u0627\u0631 \u0627\u0644\u0645\u0644\u0641\u0627\u062a") to false, t("Start", "\u0627\u0628\u062f\u0623") to false)
-    },
-    ShellTool("MTP / ADB", "MTP / ADB", "Serial, CSC, Knox utilities", "\u0623\u062f\u0648\u0627\u062a Serial, CSC, Knox", 7) { t ->
-        listOf(t("Serial", "Serial") to false, t("CSC", "CSC") to false, t("Knox", "Knox") to false)
-    },
-    ShellTool("Erase FRP (9008)", "\u0645\u0633\u062d FRP (9008)", "Needs Firehose ready", "\u064a\u062d\u062a\u0627\u062c Firehose", 4) { t ->
-        listOf(t("Enable Firehose", "\u062a\u0641\u0639\u064a\u0644 Firehose") to false, t("Erase FRP", "\u0645\u0633\u062d FRP") to true)
-    }
+    ShellTool("GPT Partitions (9008 EDL)", "\u0623\u0642\u0633\u0627\u0645 GPT (9008 EDL)", "Loader \u00b7 GPT table \u00b7 power & service", "\u0627\u0644\u0644\u0648\u062f\u0631 \u00b7 \u062c\u062f\u0648\u0644 GPT \u00b7 \u0627\u0644\u0637\u0627\u0642\u0629 \u0648\u0627\u0644\u062e\u062f\u0645\u0629", 4),
+    ShellTool("XML Flasher", "\u0641\u0644\u0627\u0634\u0631 XML", "rawprogram / patch XML", "\u0628\u0631\u0645\u062c\u0629 \u062e\u0627\u0645 / \u062a\u0639\u062f\u064a\u0644 XML", 5),
+    ShellTool("Samsung Odin", "\u0633\u0627\u0645\u0633\u0648\u0646\u062c Odin", "Download Mode firmware flash", "\u0641\u0644\u0627\u0634 \u0641\u064a\u0631\u0645\u0648\u064a\u0631 \u0648\u0636\u0639 Download", 6),
+    ShellTool("MTP / ADB", "MTP / ADB", "Info \u00b7 reboots \u00b7 serial, CSC, Knox", "\u0645\u0639\u0644\u0648\u0645\u0627\u062a \u00b7 \u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644 \u00b7 Serial \u0648 CSC \u0648 Knox", 7)
 )
 
 private fun connModeLabel(s: EdlUiState): String = when {
@@ -360,7 +348,10 @@ private fun connModeLabel(s: EdlUiState): String = when {
     s.x135gConnected -> "MTK Preloader"
     s.adbConnected -> "ADB"
     s.usbAny -> s.usbKind.ifBlank { "USB" }
-    else -> "MT6789"
+    // Empty means "nothing detected" -- callers render their own localized idle label.
+    // The old hardcoded fallback here printed "MT6789" in the Home header even with no
+    // device on the bus.
+    else -> ""
 }
 
 // =====================================================================================
@@ -371,13 +362,21 @@ private fun connModeLabel(s: EdlUiState): String = when {
 @Composable
 private fun YText(
     text: String, size: androidx.compose.ui.unit.TextUnit, color: Color = Yas.Text,
-    weight: FontWeight = FontWeight.Normal, mono: Boolean = false, brush: Brush? = null
+    weight: FontWeight = FontWeight.Normal, mono: Boolean = false, brush: Brush? = null,
+    spacing: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
+    modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: androidx.compose.ui.text.style.TextOverflow = androidx.compose.ui.text.style.TextOverflow.Clip
 ) {
     androidx.compose.material3.Text(
         text, fontSize = size, fontWeight = weight,
         color = if (brush != null) Color.Unspecified else color,
         fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
-        style = if (brush != null) androidx.compose.ui.text.TextStyle(brush = brush) else androidx.compose.ui.text.TextStyle.Default
+        letterSpacing = spacing,
+        maxLines = maxLines,
+        overflow = overflow,
+        style = if (brush != null) androidx.compose.ui.text.TextStyle(brush = brush) else androidx.compose.ui.text.TextStyle.Default,
+        modifier = modifier
     )
 }
 
@@ -390,20 +389,23 @@ private fun IconChip(text: String, onClick: () -> Unit) {
     ) { YText(text, 12.sp, Yas.Text, FontWeight.Bold) }
 }
 
+/** Live USB / connected-device indicator. Green + pulsing while a session (or a detected
+ *  device) is present; quiet muted "No device" otherwise. Tap = connect / re-scan. */
 @Composable
-private fun ConnectionPill(connected: Boolean, label: String, onClick: () -> Unit) {
+private fun DevicePill(connected: Boolean, label: String, onClick: () -> Unit) {
     val color = if (connected) Yas.Success else Yas.Muted
     Row(
         Modifier.clip(Pill)
             .background(if (connected) Color(0x2410B981) else Yas.GlassFill)
             .border(1.dp, if (connected) Color(0x6610B981) else Yas.GlassBorder, Pill)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .widthIn(max = 170.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         PulseDot(color, pulsing = connected)
-        YText(label, 11.5.sp, color, FontWeight.Bold)
+        YText(label, 11.5.sp, if (connected) color else Yas.TextSoft, FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -456,7 +458,7 @@ private fun SelectChip(name: String, selected: Boolean, connected: Boolean, onCl
 }
 
 @Composable
-private fun DeviceInfoCard(connected: Boolean, t: (String, String) -> String, info: (String) -> String) {
+private fun DeviceInfoCard(connected: Boolean, modeText: String, t: (String, String) -> String, info: (String) -> String) {
     Column(
         Modifier.fillMaxWidth().clip(S20).background(Yas.GlassFillStrong).border(1.dp, Yas.GlassBorder, S20).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -467,7 +469,7 @@ private fun DeviceInfoCard(connected: Boolean, t: (String, String) -> String, in
             Box(
                 Modifier.clip(RoundedCornerShape(7.dp)).background(Color(0x2422D3EE)).border(1.dp, Color(0x5922D3EE), RoundedCornerShape(7.dp))
                     .padding(horizontal = 7.dp, vertical = 4.dp)
-            ) { YText(if (connected) "PRELOADER" else t("IDLE", "\u062e\u0627\u0645\u0644"), 9.5.sp, Yas.SkyText, FontWeight.ExtraBold) }
+            ) { YText(if (connected) modeText else t("IDLE", "\u062e\u0627\u0645\u0644"), 9.5.sp, Yas.SkyText, FontWeight.ExtraBold) }
         }
         if (!connected) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -515,12 +517,12 @@ private fun DeviceListRow(name: String, connected: Boolean, detailText: String, 
 }
 
 @Composable
-private fun ToolRow(title: String, subtitle: String, expanded: Boolean, onClick: () -> Unit) {
+private fun ToolRow(title: String, subtitle: String, onClick: () -> Unit) {
     val shape = RoundedCornerShape(20.dp)
     Column(
         Modifier.fillMaxWidth().padding(bottom = 7.dp).clip(shape)
-            .background(if (expanded) Yas.GlassFillStrong else Yas.GlassFill)
-            .border(1.dp, if (expanded) Yas.GlassBorderSoft else Yas.GlassBorder, shape)
+            .background(Yas.GlassFill)
+            .border(1.dp, Yas.GlassBorder, shape)
             .clickable(onClick = onClick).padding(16.dp)
     ) {
         YText(title, 14.sp, Yas.Text, FontWeight.Bold)

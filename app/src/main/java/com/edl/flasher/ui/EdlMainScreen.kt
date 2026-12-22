@@ -54,8 +54,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -633,7 +631,7 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
-private fun YASConfirmDialog(
+internal fun YASConfirmDialog(
     title: String,
     message: String,
     confirmText: String,
@@ -1076,7 +1074,12 @@ fun EdlMainScreen(
                 onRequestBatchErase = { confirmBatchErase = true },
                 onBackupPartition = onBackupPartition,
                 onFlashPartition = onFlashPartition,
-                onRequestErasePartition = { confirmEraseTarget = it }
+                onRequestErasePartition = { confirmEraseTarget = it },
+                // 9008 power / service controls, moved out of the top bar: they only make
+                // sense next to the partition tools that share the same Firehose session.
+                onResetDevice = onResetDevice,
+                onResetFrp = onResetFrp,
+                onFactoryReset = onFactoryReset
             )
             5 -> XmlFlasherTab(
                 state = state,
@@ -1148,11 +1151,12 @@ fun EdlMainScreen(
                 onConnectUsb = onConnectUsb,
                 onReadAdbInfo = onReadAdbInfo,
                 onAdbReboot = onAdbReboot,
+                onFactoryReset = onFactoryReset,
                 onClearLogs = onClearLogs,
                 onStopTask = onStopTask,
                 navRequest = shellNavRequest,
                 onNavRequestHandled = { shellNavRequest = null },
-                topBar = { TopBar(state, wide = true, onConnectUsb, onResetDevice, onResetFrp, onFactoryReset) { showGuide = true } },
+                topBar = { TopBar(state, onConnectUsb) { showGuide = true } },
                 inspector = { DeviceInspector(state, it) },
                 console = { ConsolePanel(state, onClearLogs, onStopTask, it) },
                 page = tabContent
@@ -1262,55 +1266,19 @@ private fun MidTaskPromptDialog(
 @Composable
 private fun TopBar(
     state: EdlUiState,
-    wide: Boolean,
     onConnectUsb: () -> Unit,
-    onResetDevice: (String) -> Unit,
-    onResetFrp: () -> Unit,
-    onFactoryReset: () -> Unit,
     onOpenGuide: () -> Unit
 ) {
     val mode = connMode(state)
-    var showFrpConfirm by remember { mutableStateOf(false) }
-    var showFactoryConfirm by remember { mutableStateOf(false) }
-
-    if (showFrpConfirm) {
-        YASConfirmDialog(
-            title = "Erase FRP?",
-            message = "Erase the FRP partition on the connected 9008 device?",
-            confirmText = "Erase FRP",
-            danger = true,
-            risk = "Removes Google account protection (FRP) only -- user data is not touched.",
-            onConfirm = {
-                showFrpConfirm = false
-                onResetFrp()
-            },
-            onDismiss = { showFrpConfirm = false }
-        )
-    }
-    if (showFactoryConfirm) {
-        YASConfirmDialog(
-            title = "Factory reset?",
-            message = "Factory reset the connected 9008 device? User data will be lost.",
-            confirmText = "Factory Reset",
-            danger = true,
-            risk = "The device goes back to factory state -- all data and apps are erased permanently.",
-            onConfirm = {
-                showFactoryConfirm = false
-                onFactoryReset()
-            },
-            onDismiss = { showFactoryConfirm = false }
-        )
-    }
 
     val brand: @Composable () -> Unit = {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Image(
                 painter = painterResource(id = R.drawable.yas_logo),
                 contentDescription = "YAS SOFTWARE logo",
-                // v4.9.5: yas_logo.png is now the full opaque badge artwork (own rounded
-                // card + border + baked-in wordmark, no transparency) rather than a bare
-                // glyph -- clipped + bumped up slightly so it reads as a clean small icon
-                // next to the "YAS SOFTWARE" text instead of a busy miniature poster.
+                // yas_logo.png is the full opaque badge artwork (own rounded card + border +
+                // baked-in wordmark, no transparency) -- clipped + bumped up slightly so it
+                // reads as a clean small icon next to the "YAS SOFTWARE" text.
                 modifier = Modifier.size(42.dp).clip(RoundedCornerShape(10.dp))
             )
             Column {
@@ -1318,102 +1286,49 @@ private fun TopBar(
                     YText("YAS", size = 15.sp, color = Yas.SkyText, weight = FontWeight.ExtraBold)
                     YText("SOFTWARE", size = 15.sp, weight = FontWeight.ExtraBold)
                 }
-                YText("v4.4  \u00B7  EDL / Odin / ADB", size = 10.sp, color = Yas.Muted, maxLines = 1)
+                // Version comes from YasVersion (BuildConfig.VERSION_NAME) so the bar can
+                // never print a stale hardcoded number again.
+                YText("v${YasVersion.short}  \u00B7  EDL / Odin / ADB", size = 10.sp, color = Yas.Muted, maxLines = 1)
             }
         }
     }
 
-    var showToolsMenu by remember { mutableStateOf(false) }
-
-    // v4.1 minimal top bar: the always-needed actions stay as direct buttons; the two
-    // 9008-only Firehose utilities live inside the TOOLS menu so the bar stays clean on
-    // every tab. The connection guide opens for the CURRENTLY selected tab (per-device,
-    // never generic).
+    // Minimal top bar: brand + live mode badge + USB summary + Re-scan + Guide. The 9008
+    // power / service controls (Reboot, Power Off, Erase FRP, Factory Reset) moved to the
+    // "Device Power & Service" card in the GPT Partitions tab -- they are 9008-only tools
+    // and they used to clutter every header and invite taps with no device attached.
     val toolbar: @Composable () -> Unit = {
         YASButton("Re-scan USB", onConnectUsb, style = BtnStyle.Secondary, compact = true, enabled = !state.isBusy)
-        YASButton("Reboot", { onResetDevice("reset") }, style = BtnStyle.Warning, compact = true, enabled = !state.isBusy)
-        YASButton("Power Off", { onResetDevice("off") }, style = BtnStyle.DangerSoft, compact = true, enabled = !state.isBusy)
-        Box {
-            YASButton("TOOLS \u25BE", { showToolsMenu = true }, style = BtnStyle.Secondary, compact = true)
-            DropdownMenu(
-                expanded = showToolsMenu,
-                onDismissRequest = { showToolsMenu = false }
-            ) {
-                DropdownMenuItem(
-                    text = { YText("Erase FRP (9008)", size = 12.sp, color = if (state.firehoseReady) Yas.DangerText else Yas.Muted) },
-                    enabled = state.firehoseReady && !state.isBusy,
-                    onClick = { showToolsMenu = false; showFrpConfirm = true }
-                )
-                DropdownMenuItem(
-                    text = { YText("Factory Reset (9008)", size = 12.sp, color = if (state.firehoseReady) Yas.DangerText else Yas.Muted) },
-                    enabled = state.firehoseReady && !state.isBusy,
-                    onClick = { showToolsMenu = false; showFactoryConfirm = true }
-                )
-            }
-        }
         YASButton("الدليل", onOpenGuide, style = BtnStyle.Ghost, compact = true)
     }
 
-    if (wide) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Yas.GlassFill)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        brand()
+        StatusBadge(mode.label, mode.color, pulsing = mode.live)
+        YText(
+            text = state.usbSummary,
+            size = 11.sp,
+            color = Yas.Muted,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        // Scroll (not on the outer Row -- it holds the weight(1f) summary text):
+        // at large font scales the fixed buttons could exceed the width and the last
+        // button (Guide) used to be clipped off the right edge.
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Yas.GlassFill)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            brand()
-            StatusBadge(mode.label, mode.color, pulsing = mode.live)
-            YText(
-                text = state.usbSummary,
-                size = 11.sp,
-                color = Yas.Muted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            // v4.4: scroll (not on the outer Row -- it holds the weight(1f) summary text).
-            // At large font scales the five fixed buttons can exceed 720 dp and the last
-            // button (Guide) used to be clipped off the right edge.
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                toolbar()
-            }
-        }
-    } else {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Yas.GlassFill)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            // v4.4: scrollable like the toolbar row below -- brand + badge are both fixed
-            // and at 2x font scale they exceeded a 320 dp phone and clipped the badge.
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                brand()
-                StatusBadge(mode.label, mode.color, pulsing = mode.live)
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                toolbar()
-                YText(state.usbSummary, size = 10.sp, color = Yas.Muted, maxLines = 1)
-            }
+            toolbar()
         }
     }
 }
@@ -1643,23 +1558,41 @@ private fun ConsolePanel(
         if (state.logs.isNotEmpty()) listState.animateScrollToItem(state.logs.size - 1)
     }
 
+    // Console redesign: one glass surface with a clear hierarchy --
+    //   [brand + version + mode] header  ->  terminal body  ->  task/progress footer.
+    // Every zone is separated by a hairline divider instead of nested boxes, and the
+    // terminal keeps the deep-navy fill for maximum log contrast.
     Column(
         modifier = modifier
+            .clip(S8)
             .background(Yas.Surface, S8)
             .border(1.dp, Yas.Border, S8)
     ) {
+        // ---------- header: brand mark, version, live mode, actions ----------
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // v4.4: the label + line-count used to be fixed-width children, so on a narrow
-            // portrait dock they pushed Stop/Copy/Clear past the right edge and "Clear" was
-            // clipped out of view. The count is now a flexible weighted text that truncates
-            // FIRST, so the three buttons always keep their full width and stay visible.
-            YText("CONSOLE", size = 11.sp, color = Yas.Muted, weight = FontWeight.Bold, spacing = 1.sp, maxLines = 1)
+            Image(
+                painter = painterResource(id = R.drawable.yas_logo),
+                contentDescription = "YAS SOFTWARE logo",
+                modifier = Modifier.size(24.dp).clip(RoundedCornerShape(6.dp))
+            )
+            Column(Modifier.weight(1f, fill = false)) {
+                YText("CONSOLE", size = 11.sp, color = Yas.Text, weight = FontWeight.ExtraBold, spacing = 1.sp, maxLines = 1)
+                YText(
+                    "v${YasVersion.short} \u00B7 ${connMode(state).label}",
+                    size = 9.sp,
+                    mono = true,
+                    color = Yas.SkyText,
+                    maxLines = 1
+                )
+            }
+            // The count truncates FIRST so the three buttons always keep their full width
+            // and stay visible on a narrow portrait dock.
             YText(
                 "${state.logs.size} lines",
                 size = 10.sp,
@@ -1670,7 +1603,7 @@ private fun ConsolePanel(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(Modifier.weight(1f))
-            // v4.3 Stop: force-stops the running operation; the console then reports
+            // Stop: force-stops the running operation; the console then reports
             // "stopped by the user". Enabled only while something is actually running.
             YASButton(
                 "\u23F9 Stop",
@@ -1687,28 +1620,33 @@ private fun ConsolePanel(
             )
             YASButton("Clear", onClearLogs, style = BtnStyle.Ghost, compact = true)
         }
+        YDivider()
 
+        // ---------- terminal body ----------
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
                 .background(Yas.Terminal, S6)
-                .border(1.dp, Yas.Border, S6)
-                .padding(8.dp)
+                .border(1.dp, Yas.GlassBorder, S6)
+                .padding(10.dp)
         ) {
             items(state.logs) { line ->
                 YText(
                     text = line,
                     size = 11.sp,
                     mono = true,
-                    color = logColor(line)
+                    color = logColor(line),
+                    modifier = Modifier.padding(bottom = 2.dp)
                 )
             }
         }
 
-        // Fixed footer: current task, busy/ready, progress and live throughput.
+        YDivider()
+
+        // ---------- footer: current task, busy/ready, progress and live throughput ----------
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2986,8 +2924,44 @@ private fun ReadGptTab(
     onRequestBatchErase: () -> Unit,
     onBackupPartition: (PartitionEntry) -> Unit,
     onFlashPartition: (PartitionEntry) -> Unit,
-    onRequestErasePartition: (PartitionEntry) -> Unit
+    onRequestErasePartition: (PartitionEntry) -> Unit,
+    // 9008 power / service controls (moved from the top bar).
+    onResetDevice: (String) -> Unit,
+    onResetFrp: () -> Unit,
+    onFactoryReset: () -> Unit
 ) {
+    var showFrpConfirm by remember { mutableStateOf(false) }
+    var showFactoryConfirm by remember { mutableStateOf(false) }
+
+    if (showFrpConfirm) {
+        YASConfirmDialog(
+            title = "Erase FRP?",
+            message = "Erase the FRP partition on the connected 9008 device?",
+            confirmText = "Erase FRP",
+            danger = true,
+            risk = "Removes Google account protection (FRP) only -- user data is not touched.",
+            onConfirm = {
+                showFrpConfirm = false
+                onResetFrp()
+            },
+            onDismiss = { showFrpConfirm = false }
+        )
+    }
+    if (showFactoryConfirm) {
+        YASConfirmDialog(
+            title = "Factory reset?",
+            message = "Factory reset the connected 9008 device? User data will be lost.",
+            confirmText = "Factory Reset",
+            danger = true,
+            risk = "The device goes back to factory state -- all data and apps are erased permanently.",
+            onConfirm = {
+                showFactoryConfirm = false
+                onFactoryReset()
+            },
+            onDismiss = { showFactoryConfirm = false }
+        )
+    }
+
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         YASCard {
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -3129,6 +3103,56 @@ private fun ReadGptTab(
             // floor under it so the GPT sections are always visible, on any screen size.
             modifier = Modifier.weight(1f).heightIn(min = 220.dp)
         )
+
+        // Device Power & Service -- the 9008-only power controls, moved here from the old
+        // top bar so they live in the same tool as the Firehose session they depend on.
+        // Color-coded by function: amber = power state, red = destructive service ops.
+        YASCard(
+            title = "Device Power & Service",
+            subtitle = "9008 EDL \u00B7 Firehose \u00B7 FRP \u00B7 Factory"
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                StatusBadge("Firehose", if (state.firehoseReady) Yas.Success else Yas.Idle)
+                StatusBadge("GPT", if (state.partitions.isNotEmpty()) Yas.Success else Yas.Idle)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                YASButton(
+                    "Reboot",
+                    { onResetDevice("reset") },
+                    Modifier.weight(1f),
+                    style = BtnStyle.Warning,
+                    enabled = !state.isBusy
+                )
+                YASButton(
+                    "Power Off",
+                    { onResetDevice("off") },
+                    Modifier.weight(1f),
+                    style = BtnStyle.DangerSoft,
+                    enabled = !state.isBusy
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                YASButton(
+                    "Erase FRP (9008)",
+                    { showFrpConfirm = true },
+                    Modifier.weight(1f),
+                    style = BtnStyle.DangerSoft,
+                    enabled = state.firehoseReady && !state.isBusy
+                )
+                YASButton(
+                    "Factory Reset (9008)",
+                    { showFactoryConfirm = true },
+                    Modifier.weight(1f),
+                    style = BtnStyle.Danger,
+                    enabled = state.firehoseReady && !state.isBusy
+                )
+            }
+        }
     }
 }
 
@@ -4669,20 +4693,20 @@ private val EXPLAIN_SECTIONS: List<ExplainSection> = listOf(
 """.trimIndent()
     ),
     ExplainSection(
-        title = "الشريط العلوي (Re-scan USB / Reboot / Power Off / TOOLS)",
+        title = "الشريط العلوي (Re-scan USB / الدليل)",
         body = """
-الأزرار دي فوق في كل التبويبات، وكلها بتشتغل في وضع EDL (9008) بس.
+الشريط العلوي في كل التبويبات فيه زرارين بس:
 
-## "Reboot" و"Power Off"
-بيبعتوا أمر الطاقة عن طريق بروتوكول EDL. الزرارين شكلهم شغال حتى لو الجهاز مش في EDL -- لكن لو ضغطتهم برّه EDL هيسجلوا خطأ في اللوج من غير ما يحصل حاجة فعليًا. استخدمهم بعد "Upload Loader + Read GPT" أو أي عملية بترفع اللودر تلقائي.
-
-## "Erase FRP" و"Factory Reset" (جوه قائمة TOOLS)
-نفس الشرط (EDL + جدول الأقسام مقروء)، بس دول فعلًا متعطلين (رمادي) لحد ما الشرط يتحقق.
-• "Erase FRP": بتتشال حماية حساب جوجل (FRP) بس، من غير ما يتمسح الباقي.
-• "Factory Reset": الجهاز بيترجع لإعدادات المصنع وبتتمسح كل بياناته.
+## "Re-scan USB"
+بيلقط أي جهاز اتوصّل جديد (9008 / Download Mode / BROM / MTP / ADB) من غير ما تفصل الكابل. مؤشر الجهاز المتصل بيظهر جنب اللوجو -- أخضر وبيلمع لما يكون فيه اتصال شغال.
 
 ## زرار "الدليل"
 بيفتح دليل توصيل مخصوص لكل تبويب: خطوات التوصيل بالرسم المتحرك والتحذيرات الخاصة بالجهاز اللي انت واقف عليه.
+
+## "Reboot" و"Power Off" و"Erase FRP" و"Factory Reset"
+الأزرار دي اتنقلت كلها لتبويب Read GPT في كارت "Device Power & Service" -- كلها بتشتغل في وضع EDL (9008) بس. "Reboot" و"Power Off" بيبعتوا أمر الطاقة عن طريق بروتوكول EDL، و"Erase FRP" و"Factory Reset" متعطلين (رمادي) لحد ما Firehose يبقى READY وجدول الأقسام يكون مقروء.
+• "Erase FRP": بتتشال حماية حساب جوجل (FRP) بس، من غير ما يتمسح الباقي.
+• "Factory Reset": الجهاز بيترجع لإعدادات المصنع وبتتمسح كل بياناته.
 """.trimIndent()
     ),
     ExplainSection(

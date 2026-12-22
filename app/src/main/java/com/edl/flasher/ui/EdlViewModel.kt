@@ -190,7 +190,9 @@ data class EdlUiState(
     val currentTask: String = "Ready",
     val progress: Float = 0f,
     val transferSpeedMbps: Double = 0.0,
-    val logs: List<String> = listOf("YAS SOFTWARE v4.4")
+    // Boot header line: always the real build version (YasVersion.short), never a stale
+    // hardcoded string -- previously this printed "v4.4" while the build was v4.9.x.
+    val logs: List<String> = listOf("YAS SOFTWARE v${YasVersion.short}  \u00B7  EDL / Odin / ADB")
 )
 
 /**
@@ -406,7 +408,11 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearLogs() {
-        _uiState.update { it.copy(logs = emptyList()) }
+        // Keep one identity line after a clear so the console never renders fully blank
+        // and always states the exact build it is running.
+        _uiState.update {
+            it.copy(logs = listOf("[${timeFormat.format(Date())}] YAS SOFTWARE v${YasVersion.short} -- log cleared"))
+        }
     }
 
     /** Firmware no longer ships inside the APK -- every file (X216B/T505N/T509) now streams
