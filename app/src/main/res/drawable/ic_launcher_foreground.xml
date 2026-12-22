@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v4.9.5: yas_logo.png is now the full badge artwork (its own rounded-square card,
-     border glow and "YAS SOFTWARE" wordmark baked in, fully opaque, no alpha) rather than
-     a bare transparent glyph, so it is no longer inset 20% over the background layer:
-     that doubled the rounded-corner/border look and shrank the wordmark to illegible size.
-     0% inset lets it fill the adaptive-icon canvas; the launcher's own mask (circle,
-     squircle, rounded square, etc) still clips it per device/launcher as usual. -->
+<!-- v5.1: yas_logo.png at 0% inset put its own border, circuit-trace corners and the
+     "YAS SOFTWARE" wordmark right at the edge of the adaptive-icon canvas -- every circular
+     or squircle launcher mask (the vast majority of OEM launchers) then clips its safe
+     content to the center ~66% of that canvas, cutting the border off unevenly and
+     chopping the wordmark text in half. yas_logo_icon_fg.png is a pre-built, pre-feathered
+     crop of just the "YAS" + wrench glyph, already centered and sized to sit fully inside
+     that safe zone with transparent margins, so no launcher mask can crop it. -->
 <inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:drawable="@drawable/yas_logo"
+    android:drawable="@drawable/yas_logo_icon_fg"
     android:inset="0%" />
