@@ -65,14 +65,12 @@ class MtkUsbTransport(
     val pid: Int get() = device?.productId ?: 0
     val maxInPacketSize: Int get() = epIn?.maxPacketSize ?: 512
 
-    /** Every attached MediaTek BROM / preloader / DA port (EDL and Samsung Download excluded). */
+    /** Every attached MediaTek BROM / preloader / DA port. EDL (Qualcomm) and Samsung
+     *  Download Mode ports are never returned here simply because they are a different
+     *  USB vendor ID (0x0E8D is MediaTek-only) -- the other tabs' ports are filtered out
+     *  by the MTK_VID check below, not by a separate exclusion rule. */
     fun findMtkDevices(): List<UsbDevice> {
-        return usbManager.deviceList.values.filter { dev ->
-            if (dev.vendorId != MTK_VID) return@filter false
-            // Never touch the ports the other tabs own.
-            if (dev.vendorId == EdlUsbTransport.QCOM_VID && dev.productId == EdlUsbTransport.EDL_PID) return@filter false
-            dev.vendorId == MTK_VID
-        }
+        return usbManager.deviceList.values.filter { dev -> dev.vendorId == MTK_VID }
     }
 
     /** Asks for USB permission once through the shared requester (no-op when already granted). */
