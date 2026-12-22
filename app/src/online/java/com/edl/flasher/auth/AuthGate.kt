@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -33,23 +34,26 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.edl.flasher.R
+import com.edl.flasher.ui.YasVersion
+import androidx.compose.foundation.text.KeyboardActions
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import java.time.Duration
 import java.util.Locale
 
-/** Dark, techy palette shared across the gate screens (mirrors the in-app theme). */
+/** Dark, techy palette shared across the gate screens -- values are kept in sync with the
+ *  in-app Yas tokens (EdlMainScreen.kt) so login / splash / app are one brand. */
 private object Yas {
-    val Bg = Color(0xFF05070A)
-    val BgGlowTop = Color(0xFF101C33)
-    val Surface = Color(0xFF121722)
-    val SurfaceHi = Color(0xFF182030)
-    val Border = Color(0xFF232D3F)
-    val BorderStrong = Color(0xFF334155)
+    val Bg = Color(0xFF060A13)
+    val BgGlowTop = Color(0xFF0D1830)
+    val Surface = Color(0xFF0C1322)
+    val SurfaceHi = Color(0xFF121B2E)
+    val Border = Color(0xFF1D2942)
+    val BorderStrong = Color(0xFF2C3E63)
 
-    val Primary = Color(0xFF2563EB)
-    val Sky = Color(0xFF0284C7)
-    val SkyText = Color(0xFF38BDF8)
+    val Primary = Color(0xFF0891B2)
+    val Sky = Color(0xFF0EA5E9)
+    val SkyText = Color(0xFF22D3EE)
     val Danger = Color(0xFFDC2626)
     val DangerText = Color(0xFFF87171)
     val Warning = Color(0xFFD97706)
@@ -59,6 +63,12 @@ private object Yas {
     val Text = Color(0xFFF1F5F9)
     val TextSoft = Color(0xFFCBD5E1)
     val Muted = Color(0xFF64748B)
+
+    // Glass tokens -- same translucent surfaces the running app renders over GlassBackdrop.
+    val GlassFillStrong = Color(0x1AFFFFFF)
+    val GlassBorder = Color(0x1AFFFFFF)
+    val BlobSky = Color(0xFF0EA5E9)
+    val BlobViolet = Color(0xFF7C3AED)
 }
 
 @Composable
@@ -74,6 +84,7 @@ fun AuthGate(
     var authorized by remember { mutableStateOf(false) }
     var enteredApp by remember { mutableStateOf(false) }
     var checking by remember { mutableStateOf(true) }
+    var verifying by remember { mutableStateOf(false) }
     var registerMode by remember { mutableStateOf(false) }
     var forgotMode by remember { mutableStateOf(false) }
     var email by remember { mutableStateOf(service.email()) }
@@ -95,6 +106,10 @@ fun AuthGate(
     var cpError by remember { mutableStateOf(false) }
 
     fun verify() {
+        // Re-entry guard: the auto-verify on launch, the "إعادة التحقق" retry button and the
+        // stale-session fallback all funnel through here -- two concurrent verify runs used
+        // to race on license/message/checking and leave the gate in a half-finished state.
+        if (verifying) return
         // Refuse to run against a re-signed/repackaged build or a mismatched applicationId.
         val sigOk = TamperGuard.verifySigningCertificate(context)
         val appIdOk = TamperGuard.applicationIdMatches(context)
@@ -134,28 +149,35 @@ fun AuthGate(
             scope.launch { runCatching { service.reportTamper(reason) } }
             return
         }
+        verifying = true
         checking = true
         scope.launch {
-            val result = if (!service.hasSession() && service.canAutoSignIn()) {
-                try {
-                    service.signInWithRememberedSession()
-                } catch (_: Exception) {
-                    // Remembered refresh token no longer valid (expired, revoked, or
-                    // already rotated by a sign-in elsewhere) -- forget it and fall back
-                    // to the normal e-mail/password form instead of retrying forever.
-                    service.forgetRememberedSession()
-                    rememberMe = false
-                    LicenseService.License(false, "signed_out", null, "")
+            try {
+                val result = if (!service.hasSession() && service.canAutoSignIn()) {
+                    try {
+                        service.signInWithRememberedSession()
+                    } catch (_: Exception) {
+                        // Remembered refresh token no longer valid (expired, revoked, or
+                        // already rotated by a sign-in elsewhere) -- forget it and fall back
+                        // to the normal e-mail/password form instead of retrying forever.
+                        service.forgetRememberedSession()
+                        rememberMe = false
+                        LicenseService.License(false, "signed_out", null, "انتهت الجلسة المحفوظة — سجّل الدخول مرة أخرى.")
+                    }
+                } else {
+                    service.authorize()
                 }
-            } else {
-                service.authorize()
+                license = result
+                if (result.status == "device_banned") banned = true
+                authorized = result.active
+                message = result.message
+                isError = !result.active
+            } finally {
+                // The flag pair MUST clear even if the service layer throws unexpectedly,
+                // otherwise the gate stays stuck on "جارٍ التحقق من الترخيص..." forever.
+                verifying = false
+                checking = false
             }
-            license = result
-            if (result.status == "device_banned") banned = true
-            authorized = result.active
-            message = result.message
-            isError = !result.active
-            checking = false
         }
     }
 
@@ -265,6 +287,7 @@ fun AuthGate(
                 authorized = false
                 enteredApp = false
                 license = null
+                password = ""   // never keep the old password in the form after a sign-out
                 message = "تم تسجيل الخروج."
                 isError = false
             }
@@ -318,6 +341,7 @@ fun AuthGate(
             service.forgetRememberedSession()
             rememberMe = false
             license = null
+            password = ""
             message = "تم تسجيل الخروج."
             isError = false
         },
@@ -340,6 +364,7 @@ fun AuthGate(
                             message = result.message.ifBlank { if (result.active) "تم التحقق من الترخيص." else "الحساب غير مفعّل أو انتهت مدة الترخيص." }
                             isError = !result.active
                             authorized = result.active
+                            if (result.active) password = ""   // clear the secret as soon as it is no longer needed
                         }
                     }
                 } catch (e: Exception) {
@@ -352,7 +377,8 @@ fun AuthGate(
     )
 }
 
-/** Shared dark/techy backdrop: soft radial glow over a near-black background. */
+/** Shared backdrop: the same deep-navy radial gradient + soft accent blobs the running app
+ *  draws behind every screen (GlassBackdrop), so the gate and the app read as one product. */
 @Composable
 private fun GateScaffold(content: @Composable ColumnScope.() -> Unit) {
     MaterialTheme(colorScheme = darkColorScheme(background = Yas.Bg, surface = Yas.Surface, primary = Yas.Primary)) {
@@ -366,15 +392,37 @@ private fun GateScaffold(content: @Composable ColumnScope.() -> Unit) {
                         radius = 1600f
                     )
                 )
-                .padding(20.dp),
-            contentAlignment = Alignment.Center
         ) {
-            Column(
-                Modifier.fillMaxWidth().widthIn(max = 460.dp).verticalScroll(rememberScrollState()),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                content = content
+            // Decorative accent blobs -- same language as the in-app glass backdrop.
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.radialGradient(
+                        listOf(Yas.BlobSky.copy(alpha = 0.10f), Color.Transparent),
+                        center = Offset(1500f, 200f), radius = 950f
+                    )
+                )
             )
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.radialGradient(
+                        listOf(Yas.BlobViolet.copy(alpha = 0.08f), Color.Transparent),
+                        center = Offset(150f, 2100f), radius = 1050f
+                    )
+                )
+            )
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .padding(20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().widthIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    content = content
+                )
+            }
         }
     }
 }
@@ -413,15 +461,17 @@ private fun BrandHeader(subtitle: String) {
 
 @Composable
 private fun TechCard(content: @Composable ColumnScope.() -> Unit) {
+    // Glass card: translucent fill + hairline border over the blob backdrop, matching the
+    // in-app YASCard language (was an opaque elevated Surface that read as a different app).
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        color = Yas.Surface,
-        border = BorderStroke(1.dp, Yas.Border),
-        tonalElevation = 6.dp,
-        shadowElevation = 10.dp
+        shape = RoundedCornerShape(20.dp),
+        color = Yas.GlassFillStrong,
+        border = BorderStroke(1.dp, Yas.GlassBorder),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp
     ) {
-        Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(14.dp), content = content)
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(13.dp), content = content)
     }
 }
 
@@ -797,14 +847,17 @@ private fun LoginScreen(
                 unfocusedContainerColor = Yas.SurfaceHi
             )
 
+            val emailValid = android.util.Patterns.EMAIL_ADDRESS.matcher(email.trim()).matches()
+            val canSubmit = !checking && emailValid && (forgotMode || password.length >= 8)
+
             OutlinedTextField(
                 value = email,
                 onValueChange = onEmailChange,
                 label = { Text("البريد الإلكتروني") },
                 singleLine = true,
-                isError = isError && email.isBlank(),
+                isError = (isError && email.isBlank()) || (email.isNotBlank() && !emailValid),
                 leadingIcon = { Icon(Icons.Filled.Email, contentDescription = null, tint = Yas.Muted) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
                 shape = RoundedCornerShape(14.dp),
                 colors = fieldColors,
                 modifier = Modifier.fillMaxWidth()
@@ -828,6 +881,9 @@ private fun LoginScreen(
                             )
                         }
                     },
+                    // Done on the keyboard submits the form instead of doing nothing.
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (canSubmit) onSubmit() }),
                     shape = RoundedCornerShape(14.dp),
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
@@ -869,7 +925,6 @@ private fun LoginScreen(
                 )
             }
 
-            val canSubmit = !checking && email.contains("@") && (forgotMode || password.length >= 8)
             Button(
                 enabled = canSubmit,
                 onClick = onSubmit,
@@ -915,6 +970,15 @@ private fun LoginScreen(
             style = MaterialTheme.typography.bodySmall,
             color = Yas.Muted,
             textAlign = TextAlign.Center
+        )
+
+        // Brand footer -- the exact running build, same string the app header shows.
+        Text(
+            "YAS SOFTWARE \u00b7 v${YasVersion.short}",
+            style = MaterialTheme.typography.labelSmall,
+            color = Yas.Muted,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
         )
     }
 }
