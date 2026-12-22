@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- v5.1: yas_logo.png at 0% inset put its own border, circuit-trace corners and the
-     "YAS SOFTWARE" wordmark right at the edge of the adaptive-icon canvas -- every circular
+     "YAS SOFTWARE" wordmark right at the edge of the adaptive-icon canvas - every circular
      or squircle launcher mask (the vast majority of OEM launchers) then clips its safe
      content to the center ~66% of that canvas, cutting the border off unevenly and
      chopping the wordmark text in half. yas_logo_icon_fg.png is a pre-built, pre-feathered
