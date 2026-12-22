@@ -939,6 +939,9 @@ fun EdlMainScreen(
     onClearAllOdinSlots: () -> Unit = {}
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    // v4.9.5: one-shot request to jump YasShell's bottom nav (0 Home..3 Console) from here;
+    // see onConnected below and YasShell's navRequest/onNavRequestHandled parameters.
+    var shellNavRequest by remember { mutableStateOf<Int?>(null) }
     var confirmEraseTarget by remember { mutableStateOf<PartitionEntry?>(null) }
     var confirmBatchErase by remember { mutableStateOf(false) }
     // v4.1 additions: per-tab connection guide sheet + connect overlay with a 30s countdown.
@@ -1002,7 +1005,8 @@ fun EdlMainScreen(
             0 -> ServiceTab(
                 state = state,
                 onRunX216BWipeAndWrite = onRunX216BWipeAndWrite,
-                onAdbShell = { cmd -> knoxRunner(cmd, null) }
+                onAdbShell = { cmd -> knoxRunner(cmd, null) },
+                onKnoxQr = { knoxQrTarget = KnoxQrTarget.X216B }
             )
             1 -> X135GTab(
                 state = state,
@@ -1123,7 +1127,8 @@ fun EdlMainScreen(
                 onShowInfoPopup = onShowInfoPopup,
                 onMtpFormatAt = onMtpFormatAt,
                 onRemoveKnoxDns = { knoxRunner(X216B_ADB_COMMAND, null) },
-                onKnoxQrT505n = { knoxQrTarget = KnoxQrTarget.T505N }
+                onKnoxQrT505n = { knoxQrTarget = KnoxQrTarget.T505N },
+                onKnoxQrX216b = { knoxQrTarget = KnoxQrTarget.X216B }
             )
             else -> ExplainTab()
         }
@@ -1145,6 +1150,8 @@ fun EdlMainScreen(
                 onAdbReboot = onAdbReboot,
                 onClearLogs = onClearLogs,
                 onStopTask = onStopTask,
+                navRequest = shellNavRequest,
+                onNavRequestHandled = { shellNavRequest = null },
                 topBar = { TopBar(state, wide = true, onConnectUsb, onResetDevice, onResetFrp, onFactoryReset) { showGuide = true } },
                 inspector = { DeviceInspector(state, it) },
                 console = { ConsolePanel(state, onClearLogs, onStopTask, it) },
@@ -1169,6 +1176,7 @@ fun EdlMainScreen(
     knoxQrTarget?.let { target ->
         ProvisioningSheet(
             deviceTitle = "${target.device} — إزالة Knox",
+            qrRes = target.qrRes,
             onDismiss = { knoxQrTarget = null },
             onEnableAdb = {
                 val script = target.script
@@ -1192,10 +1200,9 @@ fun EdlMainScreen(
             onClose = { connectOverlay = null },
             onConnected = {
                 connectOverlay = null
-                // Successful connect -> straight into the live session: open the console
-                // dock (phone layout) so the protocol log is the first thing on screen.
-                dockTab = 0
-                dockExpanded = true
+                // Successful connect -> straight into the live session: jump YasShell to its
+                // Console section (nav index 3) so the protocol log is the first thing on screen.
+                shellNavRequest = 3
             }
         )
     }
@@ -1926,18 +1933,26 @@ private val T505N_KNOX_ADB_COMMAND = """
 """.trimIndent().replace("\n", " ")
 
 /** The devices whose Remove-Knox button opens the YAS-Provisioning QR sheet first:
- *  the QR installs "Alliance Shield" on the tablet as Device Owner during first-time setup,
- *  which is what makes the ADB-based Knox removal clean (setup wizard skipped, ADB enabled). */
-private enum class KnoxQrTarget(val device: String, val model: String, val script: String) {
-    T505N("T505N", "SM-T505N", T505N_KNOX_ADB_COMMAND),
-    T509("T509", "SM-T509", T509_ADB_COMMAND)
+ *  the QR installs "Alliance Shield" on the device as Device Owner during first-time setup,
+ *  which is what makes the ADB-based Knox removal clean (setup wizard skipped, ADB enabled).
+ *
+ *  [qrRes] is deliberately per-target rather than one shared drawable: T505N/T509 keep the
+ *  original YAS-Provisioning QR, while X216B uses a distinct Alliance Shield QR image (its
+ *  payload differs from the tablet one, so it must NOT be folded into the same drawable). */
+private enum class KnoxQrTarget(val device: String, val model: String, val script: String, val qrRes: Int) {
+    T505N("T505N", "SM-T505N", T505N_KNOX_ADB_COMMAND, R.drawable.yas_provisioning_qr),
+    T509("T509", "SM-T509", T509_ADB_COMMAND, R.drawable.yas_provisioning_qr),
+    X216B("X216B", "SM-X216B", X216B_ADB_COMMAND, R.drawable.yas_provisioning_qr_x216b)
 }
 
 @Composable
 private fun ServiceTab(
     state: EdlUiState,
     onRunX216BWipeAndWrite: () -> Unit,
-    onAdbShell: (String) -> Unit
+    onAdbShell: (String) -> Unit,
+    // v4.9.5: opens the Alliance Shield QR provisioning sheet (KnoxQrTarget.X216B) as an
+    // alternative to the plain ADB confirm dialog below -- same script, QR-first onboarding.
+    onKnoxQr: (() -> Unit)? = null
 ) {
     var showKnoxConfirm by remember { mutableStateOf(false) }
 
@@ -2014,6 +2029,16 @@ private fun ServiceTab(
                 enabled = !state.isBusy,
                 large = true
             )
+            if (onKnoxQr != null) {
+                YASButton(
+                    text = "Remove Knox (QR) — Alliance Shield",
+                    onClick = onKnoxQr,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = BtnStyle.Secondary,
+                    enabled = !state.isBusy,
+                    large = true
+                )
+            }
         }
     }
 }
@@ -4249,7 +4274,10 @@ private fun AdbMtpTab(
     // same YAS-Provisioning QR sheet the T505N tab uses (Device Owner enrollment ->
     // setup wizard skipped + ADB enabled), then runs the full T505N checklist.
     onRemoveKnoxDns: (() -> Unit)? = null,
-    onKnoxQrT505n: (() -> Unit)? = null
+    onKnoxQrT505n: (() -> Unit)? = null,
+    // v4.9.5: X216B's own Alliance Shield QR flow (KnoxQrTarget.X216B) -- distinct QR image
+    // from T505N/T509's, same Device-Owner-provisioning -> Remove-Knox pattern.
+    onKnoxQrX216b: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var showFormatMtpConfirm by remember { mutableStateOf(false) }
@@ -4455,8 +4483,18 @@ private fun AdbMtpTab(
                 )
                 if (onKnoxQrT505n != null) {
                     YASButton(
-                        "Remove Knox (QR)",
+                        "Remove Knox (QR) — T505N/T509",
                         { onKnoxQrT505n?.invoke() },
+                        modifier = Modifier.fillMaxWidth(),
+                        style = BtnStyle.Danger,
+                        enabled = !state.isBusy,
+                        large = true
+                    )
+                }
+                if (onKnoxQrX216b != null) {
+                    YASButton(
+                        "Remove Knox (QR) — Alliance Shield",
+                        { onKnoxQrX216b?.invoke() },
                         modifier = Modifier.fillMaxWidth(),
                         style = BtnStyle.Danger,
                         enabled = !state.isBusy,
@@ -5712,6 +5750,7 @@ private fun GuideSheet(tabIndex: Int, onDismiss: () -> Unit) {
 @Composable
 private fun ProvisioningSheet(
     deviceTitle: String,
+    qrRes: Int,
     onDismiss: () -> Unit,
     onEnableAdb: () -> Unit
 ) {
@@ -5743,7 +5782,7 @@ private fun ProvisioningSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
-                        painter = painterResource(R.drawable.yas_provisioning_qr),
+                        painter = painterResource(qrRes),
                         contentDescription = "Alliance Shield provisioning QR",
                         modifier = Modifier
                             .widthIn(max = 320.dp)

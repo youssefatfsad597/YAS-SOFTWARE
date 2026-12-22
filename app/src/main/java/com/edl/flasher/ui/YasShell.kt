@@ -53,6 +53,12 @@ internal fun YasShell(
     onAdbReboot: (String, String) -> Unit,
     onClearLogs: () -> Unit,
     onStopTask: () -> Unit,
+    // v4.9.5: lets a caller (e.g. the post-connect overlay) jump the shell straight to a
+    // bottom-nav section -- 0 Home, 1 Devices, 2 Tools, 3 Console -- from outside, since
+    // `nav` below is otherwise private rememberSaveable state. Consumed once via
+    // onNavRequestHandled so it doesn't re-fire on recomposition/rotation.
+    navRequest: Int? = null,
+    onNavRequestHandled: () -> Unit = {},
     topBar: @Composable () -> Unit,
     inspector: @Composable (Modifier) -> Unit,
     console: @Composable (Modifier) -> Unit,
@@ -61,6 +67,13 @@ internal fun YasShell(
     var nav by rememberSaveable { mutableIntStateOf(0) }       // 0 Home, 1 Devices, 2 Tools, 3 Console
     var detail by rememberSaveable { mutableIntStateOf(-1) }   // device detail page (index into `devices`)
     var opened by rememberSaveable { mutableStateOf(false) }   // a real tab (tabContent) is on screen
+    LaunchedEffect(navRequest) {
+        val target = navRequest ?: return@LaunchedEffect
+        nav = target
+        opened = false
+        detail = -1
+        onNavRequestHandled()
+    }
     var homeTools by rememberSaveable { mutableStateOf(false) }
     var chip by rememberSaveable { mutableIntStateOf(0) }
     var expandedTool by rememberSaveable { mutableIntStateOf(-1) }
@@ -151,7 +164,7 @@ internal fun YasShell(
                         detailIdx >= 0 -> {
                             val d = devices[detailIdx]
                             Column(Modifier.fillMaxSize().padding(horizontal = 18.dp).verticalScroll(rememberScrollState())) {
-                                DeviceInfoCard(d.connected, t, ::infoField)
+                                DeviceInfoCard(d.connected, ::t, ::infoField)
                                 Spacer(Modifier.height(14.dp))
                                 YText(
                                     if (d.family == Family.MTK) t("X135G's own buttons", "\u0623\u0632\u0631\u0627\u0631 X135G")
@@ -159,7 +172,7 @@ internal fun YasShell(
                                     size = 11.sp, color = Yas.Muted
                                 )
                                 Spacer(Modifier.height(8.dp))
-                                deviceActionGrid(d.family, t).chunked(2).forEach { row ->
+                                deviceActionGrid(d.family, ::t).chunked(2).forEach { row ->
                                     Row(Modifier.padding(bottom = 7.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                         row.forEach { (label, danger) ->
                                             GridButton(label, danger, Modifier.weight(1f)) { open(d.tab) }
@@ -190,7 +203,7 @@ internal fun YasShell(
                                     devices.forEachIndexed { i, dv -> SelectChip(dv.name, i == chip, dv.connected) { chip = i } }
                                 }
                                 Spacer(Modifier.height(16.dp))
-                                DeviceInfoCard(devices[chip].connected, t, ::infoField)
+                                DeviceInfoCard(devices[chip].connected, ::t, ::infoField)
                                 Spacer(Modifier.height(14.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     GridButton(t("Format", "\u0641\u0648\u0631\u0645\u0627\u062a"), danger = false, Modifier.weight(1f), primary = true) { detail = chip }
@@ -230,7 +243,7 @@ internal fun YasShell(
                                     if (expandedTool == i) Row(
                                         Modifier.padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)
                                     ) {
-                                        tool.buttons(t).forEach { (label, danger) ->
+                                        tool.buttons(::t).forEach { (label, danger) ->
                                             GridButton(label, danger, Modifier.weight(1f)) { open(tool.tab) }
                                         }
                                     }
