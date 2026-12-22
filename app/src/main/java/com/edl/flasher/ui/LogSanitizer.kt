@@ -14,7 +14,11 @@ object LogSanitizer {
         "^total bytes", "^applying \\d+ disk patches", "^patches applied", "^embedded .*firmware detected",
         "^using embedded images", "^loading embedded", "^sparse image", "^verifying write", "^erase check",
         "^re-negotiating", "^no reply to", "^usb link dropped", "^recognized:", "^lun \\d+: read",
-        "^found '.*' ->", "^\\[\\d+/\\d+\\]", "^\\[unlock", "^\\[format\\]", "^\\s*reply:", "^wrote ", "^serial (before|after)", "device still connected", "\\bAT[+!#]", "^sending ", "^flashing raw userdata", "^reboot command sent\\.?$", "^welcome to .*embedded"
+        "^found '.*' ->", "^\\[\\d+/\\d+\\]", "^\\[unlock", "^\\[format\\]", "^\\s*reply:", "^wrote ", "^serial (before|after)", "device still connected", "\\bAT[+!#]", "^sending ", "^flashing raw userdata", "^reboot command sent\\.?$", "^welcome to .*embedded",
+        // Raw shell/ADB command chatter -- the console shows the result of a step, never the
+        // literal command line that produced it (adb shell ..., pm ..., getprop ..., $ ...).
+        "^\\$\\s*(adb|pm|am|svc|settings|getprop|setprop|service|dumpsys|input)\\b",
+        "^(running|executing|exec)[:\\s]+(adb|pm|am|svc|settings)\\b"
     ).map { Regex(it, RegexOption.IGNORE_CASE) }
 
     private val rewrites: List<Pair<Regex, String>> = listOf(

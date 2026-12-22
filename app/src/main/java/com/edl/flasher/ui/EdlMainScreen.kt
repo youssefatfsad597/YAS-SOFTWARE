@@ -76,10 +76,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
@@ -154,46 +156,92 @@ internal val S20 = RoundedCornerShape(20.dp)
 internal val Pill = RoundedCornerShape(999.dp)
 
 // =====================================================================================
-//  v4.4 glass backdrop -- deep navy radial gradient + three softly blurred accent
-//  blobs, matching the "Redesign Concept" artboards (Main / Devices / Odin / Console /
-//  Read GPT). Purely decorative: drawn once behind the whole app, every existing
-//  screen and dialog keeps working unchanged on top of it.
+//  v5.2 LIVING glass backdrop -- deep navy radial gradient + four softly blurred accent
+//  blobs that slowly drift, breathe and shift hue (independent periods so the motion
+//  never looks mechanically synced), instead of sitting frozen in one spot like the old
+//  v4.4 backdrop. Still purely decorative and still drawn once behind the whole app --
+//  every existing screen and dialog keeps working unchanged on top of it. Only the blob
+//  position/alpha/color are animated; the blur radius and base gradient stops stay fixed
+//  since animating blur is expensive on Android and buys nothing visually here.
 // =====================================================================================
 
 @Composable
 private fun GlassBackdrop(modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) {
+    val infinite = rememberInfiniteTransition(label = "yas-bg-live")
+
+    @Composable
+    fun floatAnim(from: Float, to: Float, periodMs: Int, label: String) = infinite.animateFloat(
+        initialValue = from,
+        targetValue = to,
+        animationSpec = infiniteRepeatable(tween(periodMs, easing = LinearEasing), RepeatMode.Reverse),
+        label = label
+    )
+
+    val cyanX by floatAnim(-70f, -10f, 9000, "cyanX")
+    val cyanY by floatAnim(-90f, -40f, 11000, "cyanY")
+    val cyanHue by floatAnim(0f, 1f, 7000, "cyanHue")
+
+    val violetX by floatAnim(-90f, -30f, 13000, "violetX")
+    val violetY by floatAnim(260f, 200f, 10000, "violetY")
+    val violetHue by floatAnim(0f, 1f, 8500, "violetHue")
+
+    val greenX by floatAnim(60f, 110f, 12000, "greenX")
+    val greenY by floatAnim(-60f, -10f, 9500, "greenY")
+    val greenHue by floatAnim(0f, 1f, 7800, "greenHue")
+
+    // Fourth accent blob (warm amber <-> pink), purely for a richer, more colorful mix --
+    // kept small and faint so it adds warmth without competing with the cyan brand color.
+    val amberAlpha by floatAnim(0.08f, 0.20f, 6500, "amberAlpha")
+    val amberScale by floatAnim(0.9f, 1.15f, 8200, "amberScale")
+    val amberHue by floatAnim(0f, 1f, 9800, "amberHue")
+
+    val baseShift by floatAnim(0f, 1f, 16000, "baseShift")
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0xFF121B36), Color(0xFF070A14), Color(0xFF03050A))
+                    colors = listOf(
+                        lerp(Color(0xFF121B36), Color(0xFF17213F), baseShift),
+                        Color(0xFF070A14),
+                        Color(0xFF03050A)
+                    )
                 )
             )
     ) {
         Box(
             Modifier
                 .size(260.dp)
-                .offset(x = (-70).dp, y = (-90).dp)
+                .offset(x = cyanX.dp, y = cyanY.dp)
                 .align(Alignment.TopEnd)
                 .blur(80.dp)
-                .background(Yas.BlobCyan.copy(alpha = 0.30f), CircleShape)
+                .background(lerp(Yas.BlobCyan, Yas.BlobSky, cyanHue).copy(alpha = 0.30f), CircleShape)
         )
         Box(
             Modifier
                 .size(230.dp)
-                .offset(x = (-90).dp, y = 260.dp)
+                .offset(x = violetX.dp, y = violetY.dp)
                 .align(Alignment.TopStart)
                 .blur(80.dp)
-                .background(Yas.BlobViolet.copy(alpha = 0.22f), CircleShape)
+                .background(lerp(Yas.BlobViolet, Color(0xFFEC4899), violetHue).copy(alpha = 0.22f), CircleShape)
         )
         Box(
             Modifier
                 .size(220.dp)
-                .offset(x = 60.dp, y = (-60).dp)
+                .offset(x = greenX.dp, y = greenY.dp)
                 .align(Alignment.BottomEnd)
                 .blur(90.dp)
-                .background(Yas.BlobGreen.copy(alpha = 0.14f), CircleShape)
+                .background(lerp(Yas.BlobGreen, Color(0xFF22D3EE), greenHue).copy(alpha = 0.14f), CircleShape)
+        )
+        Box(
+            Modifier
+                .size(190.dp)
+                .scale(amberScale)
+                .align(Alignment.BottomStart)
+                .offset(x = (-50).dp, y = 40.dp)
+                .blur(85.dp)
+                .background(lerp(Color(0xFFF59E0B), Color(0xFFF43F5E), amberHue).copy(alpha = amberAlpha), CircleShape)
         )
         content()
     }
@@ -799,16 +847,18 @@ private fun groupInfo(text: String): List<InfoGroup> {
 }
 
 private fun logColor(line: String): Color = when {
-    line.contains("ERROR", ignoreCase = true) || line.contains("FAILED", ignoreCase = true) -> Yas.DangerText
-    line.contains("SKIPPED", ignoreCase = true) ||
-        line.contains("WARN", ignoreCase = true) ||
-        line.contains("not installed", ignoreCase = true) -> Yas.WarningText
-    line.endsWith("— done") ||
-        line.contains("Successfully", ignoreCase = true) ||
-        line.contains("FINISHED") ||
-        line.contains("completed successfully", ignoreCase = true) -> Yas.Success
-    line.contains("getprop") ||
-        line.contains("STEP") || line.contains("LUN") || line.contains("GPT") -> Yas.SkyText
+    // Clear, important-first color hierarchy: a technician scanning the console should be
+    // able to tell "bad" from "good" from "just progress" at a glance, in either language.
+    line.contains("✗") || line.contains("ERROR", ignoreCase = true) ||
+        line.contains("FAILED", ignoreCase = true) || line.contains("فشل") -> Yas.DangerText
+    line.contains("SKIPPED", ignoreCase = true) || line.contains("WARN", ignoreCase = true) ||
+        line.contains("not installed", ignoreCase = true) ||
+        line.contains("تخطي") || line.contains("تم تخطي") -> Yas.WarningText
+    line.contains("✓") || line.endsWith("— done") ||
+        line.contains("Successfully", ignoreCase = true) || line.contains("FINISHED") ||
+        line.contains("completed successfully", ignoreCase = true) ||
+        line.contains("تم تعطيله") || line.contains("مكتمل") -> Yas.Success
+    line.contains("STEP") || line.contains("GPT") -> Yas.SkyText
     else -> Color(0xFFB6C2D4)
 }
 
@@ -1154,6 +1204,7 @@ fun EdlMainScreen(
                 onFactoryReset = onFactoryReset,
                 onClearLogs = onClearLogs,
                 onStopTask = onStopTask,
+                onShowGuide = { tab -> selectedTab = tab; showGuide = true },
                 navRequest = shellNavRequest,
                 onNavRequestHandled = { shellNavRequest = null },
                 topBar = { TopBar(state, onConnectUsb) { showGuide = true } },
@@ -1274,12 +1325,12 @@ private fun TopBar(
     val brand: @Composable () -> Unit = {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Image(
-                painter = painterResource(id = R.drawable.yas_logo),
+                painter = painterResource(id = R.drawable.yas_logo_icon_fg),
                 contentDescription = "YAS SOFTWARE logo",
-                // yas_logo.png is the full opaque badge artwork (own rounded card + border +
-                // baked-in wordmark, no transparency) -- clipped + bumped up slightly so it
-                // reads as a clean small icon next to the "YAS SOFTWARE" text.
-                modifier = Modifier.size(42.dp).clip(RoundedCornerShape(10.dp))
+                // v5.1: the glyph-only crop (no baked-in "YAS SOFTWARE" wordmark, transparent
+                // margins) instead of the full square badge -- next to the actual "YAS
+                // SOFTWARE" text it used to show a second, illegible copy of the same words.
+                modifier = Modifier.size(42.dp)
             )
             Column {
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1577,9 +1628,9 @@ private fun ConsolePanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Image(
-                painter = painterResource(id = R.drawable.yas_logo),
+                painter = painterResource(id = R.drawable.yas_logo_icon_fg),
                 contentDescription = "YAS SOFTWARE logo",
-                modifier = Modifier.size(24.dp).clip(RoundedCornerShape(6.dp))
+                modifier = Modifier.size(24.dp)
             )
             Column(Modifier.weight(1f, fill = false)) {
                 YText("CONSOLE", size = 11.sp, color = Yas.Text, weight = FontWeight.ExtraBold, spacing = 1.sp, maxLines = 1)

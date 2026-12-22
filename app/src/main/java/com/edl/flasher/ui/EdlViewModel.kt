@@ -5088,9 +5088,12 @@ class EdlViewModel(application: Application) : AndroidViewModel(application) {
                             else "باكدج ${i + 1}/${steps.size}: $pkg — تم تعطيله ✓"
                         )
                     } else {
+                        // v5.1: never echo the raw shell command itself to the console --
+                        // only a plain, numbered step result (✓ / ✗). The technician needs
+                        // to know whether step N worked, not the literal adb command run.
                         appendLog(
-                            if (hadError) "خطوة ${i + 1}/${steps.size}: ${step.take(72)} — فشلت ✗"
-                            else "خطوة ${i + 1}/${steps.size}: ${step.take(72)} ✓"
+                            if (hadError) "خطوة ${i + 1}/${steps.size}: فشلت ✗"
+                            else "خطوة ${i + 1}/${steps.size}: تم تنفيذها ✓"
                         )
                     }
                 }

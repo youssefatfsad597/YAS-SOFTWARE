@@ -5,6 +5,8 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.*
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -56,6 +58,9 @@ internal fun YasShell(
     onFactoryReset: () -> Unit,
     onClearLogs: () -> Unit,
     onStopTask: () -> Unit,
+    // Opens the per-device/per-tool connection guide sheet (GuideSheet) for the given tab
+    // index without leaving Home -- the "دليل التوصيل" quick button next to each device.
+    onShowGuide: (Int) -> Unit = {},
     // Lets a caller (e.g. the post-connect overlay) jump the shell straight to a
     // bottom-nav section -- 0 Home, 1 Devices, 2 Tools, 3 Console -- from outside, since
     // `nav` below is otherwise private rememberSaveable state. Consumed once via
@@ -165,7 +170,17 @@ internal fun YasShell(
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 AnimatedContent(
                     targetState = Pair(opened, nav),
-                    transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
+                    // v5.1: a plain crossfade let the outgoing and incoming pages render on
+                    // top of each other for a frame whenever their heights differed, which
+                    // read as "stuck together". A small, direction-aware slide (toward the
+                    // new tab + a quick fade) keeps the two pages visually separated the
+                    // whole time and makes the switch read as one page replacing another.
+                    transitionSpec = {
+                        val forward = targetState.second >= initialState.second
+                        val dx = if (forward) 36 else -36
+                        (slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { dx } + fadeIn(tween(220)))
+                            .togetherWith(slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) { -dx / 2 } + fadeOut(tween(140)))
+                    },
                     label = "yas-shell-body"
                 ) { (isOpened, navIdx) ->
                     when {
@@ -182,11 +197,15 @@ internal fun YasShell(
                             Spacer(Modifier.height(14.dp))
                             if (homeTools) Column(Modifier.verticalScroll(rememberScrollState())) {
                                 val idle = !state.isBusy
-                                ActionRow(t("Read ADB Info", "\u0642\u0631\u0627\u0621\u0629 \u0645\u0639\u0644\u0648\u0645\u0627\u062a ADB"), enabled = idle) { onReadAdbInfo() }
+                                // Two clearly-labeled entry points into the MTP / ADB tool (tab 7):
+                                // "MTP" (plain USB connection, no debugging needed) and "ADB"
+                                // (reads ADB info over USB debugging) -- no extra explanation text,
+                                // just the two labels so it's obvious which is which.
+                                ActionRow(t("MTP", "MTP")) { open(7) }
+                                ActionRow(t("ADB", "ADB"), enabled = idle) { onReadAdbInfo() }
                                 ActionRow(t("Reboot", "\u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644"), enabled = idle) { onAdbReboot("", "Normal Reboot") }
                                 ActionRow(t("Reboot to Download Mode", "\u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644 \u0644\u0648\u0636\u0639 Download"), enabled = idle) { onAdbReboot("download", "Download Mode") }
                                 ActionRow(t("Reboot to Recovery", "\u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644 \u0644\u0648\u0636\u0639 Recovery"), enabled = idle) { onAdbReboot("recovery", "Recovery") }
-                                ActionRow(t("Reboot to EDL", "\u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644 \u0644\u0648\u0636\u0639 EDL"), enabled = idle) { onAdbReboot("edl", "EDL") }
                                 ActionRow(t("Factory Reset (9008)", "\u0636\u0628\u0637 \u0627\u0644\u0645\u0635\u0646\u0639 (9008)"), danger = true, enabled = idle) { confirmFactoryReset = true }
                             } else Column(Modifier.verticalScroll(rememberScrollState())) {
                                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -199,26 +218,30 @@ internal fun YasShell(
                                     t = ::t, info = ::infoField
                                 )
                                 Spacer(Modifier.height(14.dp))
-                                // Direct, real access: opens the model's own tab with its
-                                // genuine actions -- no intermediate button-shell page.
-                                GridButton(
-                                    t("Open ${devices[chip].name} tools", "\u0627\u0641\u062a\u062d \u0623\u062f\u0648\u0627\u062a ${devices[chip].name}"),
-                                    danger = false, Modifier.fillMaxWidth(), primary = true
-                                ) { open(devices[chip].tab) }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    // Direct, real access: opens the model's own tab with its
+                                    // genuine actions -- no intermediate button-shell page.
+                                    GridButton(
+                                        t("Open ${devices[chip].name} tools", "\u0627\u0641\u062a\u062d \u0623\u062f\u0648\u0627\u062a ${devices[chip].name}"),
+                                        danger = false, Modifier.weight(1f), primary = true
+                                    ) { open(devices[chip].tab) }
+                                    // "دليل التوصيل": opens the same per-device connection guide
+                                    // sheet used elsewhere (how to get this exact model into its
+                                    // flashing mode) right from Home, without opening the tab.
+                                    GridButton(
+                                        t("Connection Guide", "\u062f\u0644\u064a\u0644 \u0627\u0644\u062a\u0648\u0635\u064a\u0644"),
+                                        danger = false, Modifier.weight(1f), primary = false
+                                    ) { onShowGuide(devices[chip].tab) }
+                                }
                             }
                         }
 
                         navIdx == 1 -> Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
                             Column(Modifier.verticalScroll(rememberScrollState())) {
-                                devices.forEachIndexed { i, d ->
-                                    DeviceListRow(
-                                        name = d.name,
-                                        connected = d.connected,
-                                        detailText = if (d.connected)
-                                            t("${connModeLabel(state).ifBlank { "USB" }} \u00b7 tap to open", "${connModeLabel(state).ifBlank { "USB" }} \u00b7 \u062f\u0648\u0633 \u0644\u0644\u0641\u062a\u062d")
-                                        else t("Waiting for device\u2026", "\u0641\u064a \u0627\u0646\u062a\u0638\u0627\u0631 \u0627\u0644\u062c\u0647\u0627\u0632\u2026")
-                                    ) { open(d.tab) }
-                                }
+                                // v5.1: the small status line under each device name (mode /
+                                // "waiting for device") was redundant clutter next to the ON/--
+                                // badge, which already says the same thing at a glance -- removed.
+                                devices.forEachIndexed { i, d -> DeviceListRow(name = d.name, connected = d.connected) { open(d.tab) } }
                                 Spacer(Modifier.height(10.dp))
                                 // Device identity panel (IMEI / serial / model with COPY
                                 // badges) -- was wired into the shell but never rendered.
@@ -338,7 +361,15 @@ private val EXACT_TOOLS = listOf(
     ShellTool("GPT Partitions (9008 EDL)", "\u0623\u0642\u0633\u0627\u0645 GPT (9008 EDL)", "Loader \u00b7 GPT table \u00b7 power & service", "\u0627\u0644\u0644\u0648\u062f\u0631 \u00b7 \u062c\u062f\u0648\u0644 GPT \u00b7 \u0627\u0644\u0637\u0627\u0642\u0629 \u0648\u0627\u0644\u062e\u062f\u0645\u0629", 4),
     ShellTool("XML Flasher", "\u0641\u0644\u0627\u0634\u0631 XML", "rawprogram / patch XML", "\u0628\u0631\u0645\u062c\u0629 \u062e\u0627\u0645 / \u062a\u0639\u062f\u064a\u0644 XML", 5),
     ShellTool("Samsung Odin", "\u0633\u0627\u0645\u0633\u0648\u0646\u062c Odin", "Download Mode firmware flash", "\u0641\u0644\u0627\u0634 \u0641\u064a\u0631\u0645\u0648\u064a\u0631 \u0648\u0636\u0639 Download", 6),
-    ShellTool("MTP / ADB", "MTP / ADB", "Info \u00b7 reboots \u00b7 serial, CSC, Knox", "\u0645\u0639\u0644\u0648\u0645\u0627\u062a \u00b7 \u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644 \u00b7 Serial \u0648 CSC \u0648 Knox", 7)
+    ShellTool("MTP / ADB", "MTP / ADB", "Info \u00b7 reboots \u00b7 serial, CSC, Knox", "\u0645\u0639\u0644\u0648\u0645\u0627\u062a \u00b7 \u0625\u0639\u0627\u062f\u0629 \u062a\u0634\u063a\u064a\u0644 \u00b7 Serial \u0648 CSC \u0648 Knox", 7),
+    // Full tool guide: how to enter the flashing/EDL mode for every supported model, how to
+    // leave EDL again, and a searchable explanation of every button -- was previously only
+    // reachable as a hidden tab, now it lives together with the rest of the Tools page.
+    ShellTool(
+        "Guide \u00b7 how to flash each model", "\u0627\u0644\u0634\u0631\u062d \u00b7 \u0627\u0632\u0627\u064a \u062a\u062f\u062e\u0644 \u0648\u0636\u0639 \u0627\u0644\u0641\u0644\u0627\u0634/EDL \u0644\u0643\u0644 \u0645\u0648\u062f\u064a\u0644",
+        "Every button, every device mode, FAQ", "\u0643\u0644 \u0632\u0631\u0627\u0631 \u0648\u0643\u0644 \u0648\u0636\u0639 \u0648\u0627\u0644\u0623\u0633\u0626\u0644\u0629 \u0627\u0644\u0634\u0627\u0626\u0639\u0629",
+        8
+    )
 )
 
 private fun connModeLabel(s: EdlUiState): String = when {
@@ -494,25 +525,23 @@ private fun InfoLine(tint: Color, label: String, value: String) {
 }
 
 @Composable
-private fun DeviceListRow(name: String, connected: Boolean, detailText: String, onClick: () -> Unit) {
+private fun DeviceListRow(name: String, connected: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(20.dp)
-    Column(
+    Row(
         Modifier.fillMaxWidth().padding(bottom = 9.dp).clip(shape)
             .background(if (connected) Color(0x240EA5E9) else Yas.GlassFill)
             .border(1.dp, if (connected) Color(0x735ED3F3) else Yas.GlassBorder, shape)
-            .clickable(onClick = onClick).padding(16.dp)
+            .clickable(onClick = onClick).padding(16.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            YText(name, 14.sp, Yas.Text, FontWeight.ExtraBold)
-            Box(
-                Modifier.clip(RoundedCornerShape(7.dp))
-                    .background(if (connected) Color(0x2910B981) else Yas.GlassFill)
-                    .border(1.dp, if (connected) Color(0x6610B981) else Yas.GlassBorder, RoundedCornerShape(7.dp))
-                    .padding(horizontal = 7.dp, vertical = 3.dp)
-            ) { YText(if (connected) "ON" else "--", 9.5.sp, if (connected) Yas.Success else Yas.Muted, FontWeight.ExtraBold) }
-        }
-        Spacer(Modifier.height(5.dp))
-        YText(detailText, 11.sp, Yas.Muted, mono = true)
+        YText(name, 14.sp, Yas.Text, FontWeight.ExtraBold)
+        Box(
+            Modifier.clip(RoundedCornerShape(7.dp))
+                .background(if (connected) Color(0x2910B981) else Yas.GlassFill)
+                .border(1.dp, if (connected) Color(0x6610B981) else Yas.GlassBorder, RoundedCornerShape(7.dp))
+                .padding(horizontal = 7.dp, vertical = 3.dp)
+        ) { YText(if (connected) "ON" else "--", 9.5.sp, if (connected) Yas.Success else Yas.Muted, FontWeight.ExtraBold) }
     }
 }
 
