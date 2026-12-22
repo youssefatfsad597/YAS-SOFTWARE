@@ -5,6 +5,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -429,9 +430,11 @@ private fun GateScaffold(content: @Composable ColumnScope.() -> Unit) {
 
 @Composable
 private fun BrandHeader(subtitle: String) {
-    // The logo artwork already carries its own glow and rounded-square border, so it is
-    // shown large and unclipped — a soft halo behind it adds depth without boxing it in
-    // or cropping it the way an extra circular frame would.
+    // v5.1: yas_logo.png already bakes in its own "YAS SOFTWARE" wordmark, so showing the
+    // full badge here and then the same words again right below it read as a duplicated,
+    // slightly off brand mark. yas_logo_icon_fg.png is the glyph-only crop (just "YAS" +
+    // the wrench, transparent margins) -- paired with the headline text below it, this is
+    // the same icon-then-name layout used by the rest of the app and its launcher icon.
     Box(contentAlignment = Alignment.Center) {
         Box(
             Modifier
@@ -439,9 +442,9 @@ private fun BrandHeader(subtitle: String) {
                 .background(Brush.radialGradient(listOf(Yas.SkyText.copy(alpha = 0.30f), Color.Transparent)))
         )
         Image(
-            painter = painterResource(id = R.drawable.yas_logo),
+            painter = painterResource(id = R.drawable.yas_logo_icon_fg),
             contentDescription = "YAS SOFTWARE",
-            modifier = Modifier.size(108.dp)
+            modifier = Modifier.size(112.dp)
         )
     }
     Spacer(Modifier.height(2.dp))
@@ -925,15 +928,26 @@ private fun LoginScreen(
                 )
             }
 
-            Button(
-                enabled = canSubmit,
-                onClick = onSubmit,
-                modifier = Modifier.fillMaxWidth().height(50.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Yas.Primary, contentColor = Color.White, disabledContainerColor = Yas.SurfaceHi)
+            // v5.1: the same vertical cyan gradient the rest of the app uses for its one
+            // "primary" accent (YASButton / GridButton in EdlMainScreen.kt / YasShell.kt),
+            // instead of a flat Material button color -- so the login screen's main action
+            // reads as the same tool, not a generic default-styled screen bolted onto it.
+            val submitShape = RoundedCornerShape(14.dp)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .clip(submitShape)
+                    .background(
+                        if (canSubmit) Brush.verticalGradient(listOf(Yas.Sky, Yas.Primary))
+                        else Brush.verticalGradient(listOf(Yas.SurfaceHi, Yas.SurfaceHi))
+                    )
+                    .clickable(enabled = canSubmit, onClick = onSubmit),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
                     if (checking) "جارٍ المعالجة..." else if (forgotMode) "إرسال رابط الاستعادة" else if (registerMode) "إنشاء حساب" else "تسجيل الدخول",
+                    color = if (canSubmit) Color.White else Yas.Muted,
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp
                 )

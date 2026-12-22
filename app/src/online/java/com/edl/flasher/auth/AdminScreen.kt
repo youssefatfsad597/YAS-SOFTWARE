@@ -164,7 +164,7 @@ fun AdminScreen(service: AdminService, onBack: () -> Unit) {
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowForward, contentDescription = "رجوع", tint = AdminColors.TextSoft) }
-                    Image(painter = painterResource(id = R.drawable.yas_logo), contentDescription = null, modifier = Modifier.size(34.dp))
+                    Image(painter = painterResource(id = R.drawable.yas_logo_icon_fg), contentDescription = null, modifier = Modifier.size(34.dp))
                     Column(Modifier.weight(1f)) {
                         Text("لوحة الإدارة", style = MaterialTheme.typography.titleLarge, color = AdminColors.Text, fontWeight = FontWeight.Bold)
                         Text("YAS SOFTWARE", style = MaterialTheme.typography.labelSmall, color = AdminColors.Muted)
